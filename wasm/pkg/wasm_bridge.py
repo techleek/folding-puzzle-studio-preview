@@ -17,8 +17,12 @@ import uuid
 
 from PIL import Image
 
-from .engine import PuzzleDesign, generate_puzzle, verify_puzzle
-from .guide import build_sequential_folding_guide
+from .engine import PuzzleDesign, generate_puzzle, get_topology, verify_puzzle
+from .guide import (
+    build_sequential_folding_guide,
+    extract_hidden_layer_edges,
+    extract_pocket_insertion_overlay,
+)
 from .renderer import (
     PrintOptions,
     prepare_square_base_image,
@@ -147,6 +151,7 @@ def img_to_data_url(img: Image.Image, max_side: int = 960, fmt: str = "PNG") -> 
 def serialize_design_with_guide(design: PuzzleDesign) -> Dict[str, Any]:
     """Serialize ``PuzzleDesign`` alongside expanded sequential guide steps & states."""
     guide = build_sequential_folding_guide(design)
+    topo = get_topology(design.sim_grid)
     design_payload = design.to_dict()
     design_payload["guide_expanded"] = guide.is_expanded
     design_payload["guide_steps"] = [
@@ -164,8 +169,30 @@ def serialize_design_with_guide(design: PuzzleDesign) -> Dict[str, Any]:
             "description": st.description,
             "crease_line": [list(p) for p in st.crease_endpoints_grid(design.grid_size, design.subgrid)],
             "crease_segments": [[list(a), list(b), pol] for a, b, pol in st.crease_segments],
+            "hidden_edges": (
+                [
+                    [list(a), list(b)]
+                    for a, b in extract_hidden_layer_edges(
+                        topo, guide.states_by_step[idx], subgrid=design.subgrid
+                    )
+                ]
+                if st.fold_type not in ("turn_over", "rotate")
+                else []
+            ),
+            "pocket_outline": (
+                extract_pocket_insertion_overlay(
+                    topo,
+                    guide.states_by_step[idx],
+                    guide.states_by_step[idx + 1],
+                    st.moved_tri_ids,
+                    st.fold_type,
+                    subgrid=design.subgrid,
+                )
+                if (st.fold_type not in ("turn_over", "rotate") and idx + 1 < len(guide.states_by_step))
+                else {"slots": [], "boundary_edges": [], "buried_creases": []}
+            ),
         }
-        for st in guide.steps
+        for idx, st in enumerate(guide.steps)
     ]
     design_payload["guide_states"] = [
         [

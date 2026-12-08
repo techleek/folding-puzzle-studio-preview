@@ -1,16 +1,23 @@
 """Adversarial deductive difficulty scorer & visual clue analyzer for FoldingPuzzle.
 
-Evaluates each generated puzzle through the eyes of a solver rather than counting
+Evaluates each generated puzzle from the solver's perspective rather than counting
 structural features alone:
-  1. Visual Clue Analyzer (`analyze_visual_clues`): classifies every interior sheet
-     edge into forced color clues (`front<->back`, discontinuous picture seams),
-     zero-cue stealth creases (`gray<->gray`, `back<->back`, continuous `front`),
-     and decoy color boundaries (`front<->gray` or `back<->gray` that remain flat).
+  1. Visual Clue Analyzer (`analyze_visual_clues`): partitions every true crease
+     (`nz1 != nz2`) into three mutually exclusive visual classes:
+       - `forced_clue_edges`: `front<->back` creases (`{1, 2}`) that reveal both a
+         front/back color contrast and a guaranteed fold hinge.
+       - `boundary_clue_edges`: `front/back<->gray` creases (`{1, 0}` or `{2, 0}`)
+         where a visible color edge sits directly on an actual fold line.
+       - `stealth_creases`: hidden same-role creases (`gray<->gray`, `{0, 0}`) that
+         show no color discontinuity at all on the unfolded sheet.
+     Non-creases (`nz1 == nz2`) bridging different roles (`{1, 0}` or `{2, 0}`) are
+     counted as `decoy_seams` because they look identical to `boundary_clue_edges`
+     on the unfolded square yet remain completely flat.
   2. Blind Greedy Human Solver (`simulate_greedy_human_solver`): attempts to solve
      the unfolded sheet using whole-packet straight folds guided only by visual
      clues, intact picture continuity, and exact whole-packet exposure invariants.
-     Detects both intuitive solvability (`easy`/`medium`) and unintended simple-fold
-     shortcuts on `hard`/`expert`/`master` candidates.
+     Detects intuitive solvability (`easy`/`medium`), budget exhaustion vs. true
+     dead-ends, and unintended simple-fold shortcuts on advanced candidates.
   3. Calibrated Deductive Difficulty Scorer (`evaluate_deductive_difficulty`):
      combines solver resistance, clue stealth, decoy density, fragmentation,
      orientations, and structural technique depth into a 0-100 rating & grade.
@@ -20,13 +27,77 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .cp_solver import extract_folded_edges
 from .engine import SheetTopology, TriangleState, get_topology
 
 if TYPE_CHECKING:
     from .engine import PuzzleDesign
+
+
+# Single-source solver budget defaults and per-tier adversarial evaluation presets.
+# Keeping uniform (12, 8, 60) bounds across all five tiers guarantees that `hard`
+# never evaluates candidates with a narrower beam than default, preventing
+# shortcut-solvable layouts from being falsely scored as solver-defeating.
+DEFAULT_SOLVER_BEAM_WIDTH = 12
+DEFAULT_SOLVER_MAX_DEPTH = 8
+DEFAULT_SOLVER_MAX_NODES = 60
+
+ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
+    "easy": {
+        "pool_limit": 10,
+        "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
+        "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
+        "max_nodes": DEFAULT_SOLVER_MAX_NODES,
+        "score_band": 14.0,
+        "cp_target": 0,
+    },
+    "medium": {
+        "pool_limit": 8,
+        "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
+        "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
+        "max_nodes": DEFAULT_SOLVER_MAX_NODES,
+        "score_band": 14.0,
+        "cp_target": 0,
+    },
+    "hard": {
+        "pool_limit": 10,
+        "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
+        "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
+        "max_nodes": DEFAULT_SOLVER_MAX_NODES,
+        "score_band": 14.0,
+        "cp_target": 0,
+    },
+    "expert": {
+        "pool_limit": 8,
+        "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
+        "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
+        "max_nodes": DEFAULT_SOLVER_MAX_NODES,
+        "score_band": 14.0,
+        "cp_target": 3,
+    },
+    "master": {
+        "pool_limit": 6,
+        "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
+        "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
+        "max_nodes": DEFAULT_SOLVER_MAX_NODES,
+        "score_band": 14.0,
+        "cp_target": 3,
+    },
+}
+
+# Greedy solver heuristic weights (calibrated for unit_scale = 256 / num_tris)
+_CLUE_WEIGHT_FRONT_SEAM = 3       # broken picture continuity across adjacent front tris
+_CLUE_WEIGHT_FRONT_BACK = 3       # front<->back crease line weight
+_CLUE_WEIGHT_COLOR_BOUNDARY = 1   # front/back<->gray color transition line weight
+_HEUR_ALIGNED_FRONT_WEIGHT = 4.0  # reward front tris snapped into dominant target frame
+_HEUR_BACK_ALIGNED_WEIGHT = 2.5   # reward back tris aligned opposite front normal
+_HEUR_OUTSIDE_PENALTY = 2.0       # penalize tris outside the target frame bbox
+_HEUR_FOOTPRINT_PENALTY = 1.5     # reward compacting distinct overlap footprint count
+_BORDER_LINE_BONUS = 10.0         # prefer folds along dominant target frame boundaries
+_CLUE_LINE_BONUS_SCALE = 1.2      # per-unit bonus for unfolded visual clue alignment
+_CLUE_LINE_BONUS_CAP = 8          # cap line clue bonus so picture continuity dominates
 
 
 # Dihedral symmetry group D4 as 2x2 integer matrices (r00, r01, r10, r11)
@@ -86,6 +157,7 @@ def _infer_d4_from_verts(
 def _verts2x_to_pos4x(
     verts_2x: Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]],
 ) -> Tuple[int, int]:
+    """Return exact 4x-scaled integer centroid of a 2x-scaled right triangle."""
     v0, v1, v2 = verts_2x
     d01 = (v0[0] - v1[0]) ** 2 + (v0[1] - v1[1]) ** 2
     d12 = (v1[0] - v2[0]) ** 2 + (v1[1] - v2[1]) ** 2
@@ -99,53 +171,86 @@ def _verts2x_to_pos4x(
     return ((a[0] + b[0] + 2 * c[0]) // 2, (a[1] + b[1] + 2 * c[1]) // 2)
 
 
+def _design_uses_advanced_technique(design: PuzzleDesign) -> bool:
+    """Single source of truth for whether a design uses any non-simple or half-grid technique."""
+    m = design.metrics
+    return bool(
+        m.subset_folds > 0
+        or m.pocket_tucks > 0
+        or m.inside_reverses > 0
+        or m.compound_folds > 0
+        or m.cp_collapses > 0
+        or m.half_grid_folds > 0
+    )
+
+
 @dataclass(frozen=True)
 class VisualClueReport:
-    """Breakdown of visual crease giveaways, stealth folds, and decoy seams."""
+    """Three-way partition of true creases plus non-crease decoy color seams."""
 
     true_creases: int
     forced_clue_edges: int
-    front_back_clue_edges: int
-    picture_seam_edges: int
-    clue_reveal_ratio: float
+    boundary_clue_edges: int
     stealth_creases: int
-    stealth_crease_ratio: float
     decoy_seams: int
+    clue_reveal_ratio: float
+    stealth_crease_ratio: float
 
     def to_dict(self) -> Dict[str, object]:
         return {
             "true_creases": self.true_creases,
             "forced_clue_edges": self.forced_clue_edges,
-            "front_back_clue_edges": self.front_back_clue_edges,
-            "picture_seam_edges": self.picture_seam_edges,
-            "clue_reveal_ratio": round(self.clue_reveal_ratio, 4),
+            "boundary_clue_edges": self.boundary_clue_edges,
             "stealth_creases": self.stealth_creases,
-            "stealth_crease_ratio": round(self.stealth_crease_ratio, 4),
             "decoy_seams": self.decoy_seams,
+            "clue_reveal_ratio": round(self.clue_reveal_ratio, 4),
+            "stealth_crease_ratio": round(self.stealth_crease_ratio, 4),
         }
 
 
 @dataclass(frozen=True)
 class HumanSolverReport:
-    """Result of blind whole-packet greedy search trying to solve the puzzle."""
+    """Result of blind whole-packet greedy search on the unfolded puzzle clue state.
+
+    Attributes:
+        greedy_solved: True iff a whole-packet simple fold sequence solved the sheet.
+        greedy_solution_steps: Step count of the whole-packet solution if solved.
+        nodes_expanded: Number of beam search states expanded before termination.
+        backtracks: Estimated exploration overhead (`max(0, nodes - depth) + dead_branches`).
+        dead_ends: Count of physically invalid states or zero-outside traps pruned.
+        uses_advanced_design: True iff `design` uses non-simple folds or half-grid creases.
+        bypasses_intended_technique: True if solved cleanly despite an advanced design.
+        shorter_simple_solution: True if solved in strictly fewer steps than `design.steps`.
+        has_simple_shortcut: True if either `bypasses_intended_technique` or `shorter_simple_solution`.
+        requires_advanced_technique: True iff the simple solver failed AND design uses advanced tech.
+        budget_exhausted: True iff search hit depth or node limits before exhausting branches.
+    """
 
     greedy_solved: bool
-    simple_shortcut_steps: Optional[int]
-    nodes_explored: int
+    greedy_solution_steps: Optional[int]
+    nodes_expanded: int
     backtracks: int
-    dead_end_traps: int
-    requires_advanced_technique: bool
+    dead_ends: int
+    uses_advanced_design: bool
+    bypasses_intended_technique: bool
+    shorter_simple_solution: bool
     has_simple_shortcut: bool
+    requires_advanced_technique: bool
+    budget_exhausted: bool
 
     def to_dict(self) -> Dict[str, object]:
         return {
             "greedy_solved": self.greedy_solved,
-            "simple_shortcut_steps": self.simple_shortcut_steps,
-            "nodes_explored": self.nodes_explored,
+            "greedy_solution_steps": self.greedy_solution_steps,
+            "nodes_expanded": self.nodes_expanded,
             "backtracks": self.backtracks,
-            "dead_end_traps": self.dead_end_traps,
-            "requires_advanced_technique": self.requires_advanced_technique,
+            "dead_ends": self.dead_ends,
+            "uses_advanced_design": self.uses_advanced_design,
+            "bypasses_intended_technique": self.bypasses_intended_technique,
+            "shorter_simple_solution": self.shorter_simple_solution,
             "has_simple_shortcut": self.has_simple_shortcut,
+            "requires_advanced_technique": self.requires_advanced_technique,
+            "budget_exhausted": self.budget_exhausted,
         }
 
 
@@ -170,7 +275,7 @@ class DeductiveDifficultyReport:
 
 
 def grade_deductive_score(score: float) -> str:
-    """Map a 0-100 deductive difficulty score into a human-readable tier grade."""
+    """Map a 0-100 deductive difficulty score into one of six named difficulty grades."""
     if score < 25.0:
         return "Gentle"
     if score < 42.0:
@@ -190,14 +295,21 @@ def analyze_visual_clues_raw(
     back_ids: Set[int],
     final_state: Sequence[TriangleState],
 ) -> VisualClueReport:
-    """Classify all interior sheet edges by visual cue strength vs. ground-truth creases."""
+    """Partition true creases into forced, boundary-clue, and stealth classes plus decoys.
+
+    Conserves `forced_clue_edges + boundary_clue_edges + stealth_creases == true_creases`:
+      - True crease (`nz1 != nz2`):
+        - `{1, 2}` (front<->back): `forced_clue_edges`
+        - `{1, 0}` or `{2, 0}` (front/back<->gray): `boundary_clue_edges`
+        - `{r, r}` (typically gray<->gray): `stealth_creases`
+      - Non-crease (`nz1 == nz2`) with `role1 != role2`: `decoy_seams`
+    """
     true_creases = extract_folded_edges(topo, final_state)
     front_set = set(front_map.keys())
     back_set = set(back_ids)
 
     forced_clue_edges = 0
-    front_back_clue_edges = 0
-    picture_seam_edges = 0
+    boundary_clue_edges = 0
     stealth_creases = 0
     decoy_seams = 0
 
@@ -206,36 +318,26 @@ def analyze_visual_clues_raw(
         r2 = 1 if t2 in front_set else (2 if t2 in back_set else 0)
         is_crease = eid in true_creases
 
-        is_fb = (r1 == 1 and r2 == 2) or (r1 == 2 and r2 == 1)
-        is_seam = False
-        if r1 == 1 and r2 == 1:
-            if len(set(front_map[t1]) & set(front_map[t2])) < 2:
-                is_seam = True
-
-        if is_fb or is_seam:
-            if is_crease:
+        if is_crease:
+            if (r1 == 1 and r2 == 2) or (r1 == 2 and r2 == 1):
                 forced_clue_edges += 1
-                if is_fb:
-                    front_back_clue_edges += 1
-                else:
-                    picture_seam_edges += 1
-        elif r1 == r2:
-            if is_crease:
+            elif r1 != r2:
+                boundary_clue_edges += 1
+            else:
                 stealth_creases += 1
-        else:
-            if not is_crease:
-                decoy_seams += 1
+        elif r1 != r2:
+            decoy_seams += 1
 
     denom = max(1, len(true_creases))
+    reveal_weighted = forced_clue_edges + 0.5 * boundary_clue_edges
     return VisualClueReport(
         true_creases=len(true_creases),
         forced_clue_edges=forced_clue_edges,
-        front_back_clue_edges=front_back_clue_edges,
-        picture_seam_edges=picture_seam_edges,
-        clue_reveal_ratio=round(forced_clue_edges / denom, 4),
+        boundary_clue_edges=boundary_clue_edges,
         stealth_creases=stealth_creases,
-        stealth_crease_ratio=round(stealth_creases / denom, 4),
         decoy_seams=decoy_seams,
+        clue_reveal_ratio=round(reveal_weighted / denom, 4),
+        stealth_crease_ratio=round(stealth_creases / denom, 4),
     )
 
 
@@ -250,55 +352,50 @@ def analyze_visual_clues(design: PuzzleDesign) -> VisualClueReport:
     )
 
 
-def simulate_greedy_human_solver(
-    design: PuzzleDesign,
-    beam_width: int = 10,
-    max_depth: int = 8,
-    max_nodes: int = 55,
-) -> HumanSolverReport:
-    """Run a blind whole-packet human-strategy search without access to `design.steps`.
+@dataclass(frozen=True)
+class _GreedySolverContext:
+    """Precomputed geometry, role lookup, and visual clue metadata for greedy solving.
 
-    Guides search purely by:
-      - Unfolded visual boundaries (`clue_line_weight`) and picture continuity
-        (`intact_front_edges` cannot be torn apart).
-      - Dominant picture anchor alignment (`best_f`, `best_ox`, `best_oy`).
-      - Exact whole-packet physical invariants (front/back collision rejection and
-        permanent outward exposure of printed Side A on front/back pieces).
+    Coordinate convention:
+      - Vertex coordinates in `SheetTopology.init_verts_2x` use `2x` integer scale.
+      - Triangle centroids (`px`, `py`, `t_pos_x`, `t_pos_y`) use `4x` integer scale so
+        every quarter-square triangle centroid is strictly integer.
+      - A fold line parameterized by `param` corresponds to `p4 = 4 * param` and reflects
+        points via `p8 - c` (`p8 = 8 * param`) for V/H folds and `y + p4`/`x - p4` (D1) or
+        `p4 - y`/`p4 - x` (D2) for 45-degree diagonals.
     """
+
+    num_tris: int
+    span_4x: int
+    unit_scale: float
+    front_ids: Tuple[int, ...]
+    back_ids: Tuple[int, ...]
+    n_front: int
+    n_back: int
+    t_pos_x: Tuple[int, ...]
+    t_pos_y: Tuple[int, ...]
+    t_inv_u2t: Tuple[int, ...]
+    intact_front_edges: Tuple[Tuple[int, int], ...]
+    clue_line_weight: Dict[Tuple[str, int], int]
+    all_lines: Tuple[Tuple[str, int], ...]
+    init_px: Tuple[int, ...]
+    init_py: Tuple[int, ...]
+    init_d4: Tuple[int, ...]
+    init_z: Tuple[int, ...]
+
+
+def _build_solver_context(design: PuzzleDesign) -> _GreedySolverContext:
     sim_n = design.sim_grid
     sim_m = design.sim_target
     span_4x = 4 * sim_m
     topo = get_topology(sim_n)
     init = design.states_by_step[0]
     T = len(init)
-
-    if design.subgrid > 1:
-        step_inc = design.subgrid
-        eff_width = min(beam_width, 5)
-        eff_depth = min(max_depth, 6)
-        eff_max_nodes = min(max_nodes, 18)
-    elif sim_n > 10:
-        step_inc = 1
-        eff_width = min(beam_width, 5)
-        eff_depth = min(max_depth, 6)
-        eff_max_nodes = min(max_nodes, 18)
-    elif sim_n > 8:
-        step_inc = 1
-        eff_width = min(beam_width, 8)
-        eff_depth = min(max_depth, 7)
-        eff_max_nodes = min(max_nodes, 36)
-    else:
-        step_inc = 1
-        eff_width = beam_width
-        eff_depth = max_depth
-        eff_max_nodes = max_nodes
+    step_inc = design.subgrid if design.subgrid > 1 else 1
 
     front_map = design.front_tri_to_target
-    front_ids = list(front_map.keys())
-    back_ids = list(design.back_tri_ids)
-    n_front = len(front_ids)
-    n_back = len(back_ids)
-    unit_scale = 256.0 / max(1, T)
+    front_ids = tuple(front_map.keys())
+    back_ids = tuple(design.back_tri_ids)
 
     role = [0] * T
     for tid in front_ids:
@@ -350,15 +447,15 @@ def simulate_greedy_human_solver(
                 ):
                     intact_front_edges.append((t1, t2))
                     continue
-            clue_line_weight[lkey] += 3
+            clue_line_weight[lkey] += _CLUE_WEIGHT_FRONT_SEAM
             if lkey[0] in ("D1", "D2"):
                 has_diag_clue = True
         elif (r1 == 1 and r2 == 2) or (r1 == 2 and r2 == 1):
-            clue_line_weight[lkey] += 3
+            clue_line_weight[lkey] += _CLUE_WEIGHT_FRONT_BACK
             if lkey[0] in ("D1", "D2"):
                 has_diag_clue = True
         elif r1 != r2:
-            clue_line_weight[lkey] += 1
+            clue_line_weight[lkey] += _CLUE_WEIGHT_COLOR_BOUNDARY
             if lkey[0] in ("D1", "D2"):
                 has_diag_clue = True
 
@@ -371,205 +468,232 @@ def simulate_greedy_human_solver(
             cand_line_set.add(("D1", p))
         for p in range(step_inc, 2 * sim_n, step_inc):
             cand_line_set.add(("D2", p))
-    all_lines = sorted(cand_line_set)
 
-    init_px = tuple(ts.pos_4x[0] for ts in init)
-    init_py = tuple(ts.pos_4x[1] for ts in init)
-    init_d4 = (0,) * T
-    init_z = tuple(ts.z for ts in init)
-
-    def eval_state(
-        px: Tuple[int, ...],
-        py: Tuple[int, ...],
-        d4: Tuple[int, ...],
-        zs: Tuple[int, ...],
-    ) -> Optional[Tuple[bool, float, int, Tuple[int, int, int, int], int]]:
-        front_pos: Dict[Tuple[int, int], int] = {}
-        for tid in front_ids:
-            pos = (px[tid], py[tid])
-            if pos in front_pos:
-                return None
-            front_pos[pos] = tid
-
-        back_pos: Dict[Tuple[int, int], int] = {}
-        for tid in back_ids:
-            pos = (px[tid], py[tid])
-            if pos in back_pos:
-                return None
-            back_pos[pos] = tid
-
-        top_z: Dict[Tuple[int, int], int] = {}
-        top_i: Dict[Tuple[int, int], int] = {}
-        bot_z: Dict[Tuple[int, int], int] = {}
-        bot_i: Dict[Tuple[int, int], int] = {}
-        for i in range(T):
-            pos = (px[i], py[i])
-            z = zs[i]
-            tz = top_z.get(pos)
-            if tz is None:
-                top_z[pos] = z
-                top_i[pos] = i
-                bot_z[pos] = z
-                bot_i[pos] = i
-            else:
-                if z > tz:
-                    top_z[pos] = z
-                    top_i[pos] = i
-                if z < bot_z[pos]:
-                    bot_z[pos] = z
-                    bot_i[pos] = i
-
-        for pos, tid in front_pos.items():
-            nz = _D4_DET[d4[tid]]
-            if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
-                return None
-        for pos, tid in back_pos.items():
-            nz = _D4_DET[d4[tid]]
-            if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
-                return None
-
-        frame_counts: Counter[Tuple[int, int, int]] = Counter()
-        for tid in front_ids:
-            f = _D4_MUL[d4[tid]][t_inv_u2t[tid]]
-            m = _D4_MATS[f]
-            tx, ty = t_pos_x[tid], t_pos_y[tid]
-            ox = px[tid] - (m[0] * tx + m[1] * ty)
-            oy = py[tid] - (m[2] * tx + m[3] * ty)
-            frame_counts[(f, ox, oy)] += 1
-        (best_f, best_ox, best_oy), aligned_front = frame_counts.most_common(1)[0]
-        bm = _D4_MATS[best_f]
-        front_nz = _D4_DET[best_f]
-
-        c2x = bm[0] * span_4x + bm[1] * span_4x + best_ox
-        c2y = bm[2] * span_4x + bm[3] * span_4x + best_oy
-        tx0, tx1 = (best_ox, c2x) if best_ox < c2x else (c2x, best_ox)
-        ty0, ty1 = (best_oy, c2y) if best_oy < c2y else (c2y, best_oy)
-
-        outside = 0
-        for i in range(T):
-            x, y = px[i], py[i]
-            if x < tx0 or x > tx1 or y < ty0 or y > ty1:
-                outside += 1
-
-        back_ok = 0
-        for (x, y), tid in back_pos.items():
-            if tx0 <= x <= tx1 and ty0 <= y <= ty1 and _D4_DET[d4[tid]] == -front_nz:
-                back_ok += 1
-
-        npos = len(top_i)
-        solved = (
-            outside == 0
-            and npos == n_front
-            and aligned_front == n_front
-            and back_ok == n_back
-        )
-        h = unit_scale * (
-            aligned_front * 4.0
-            + back_ok * 2.5
-            - outside * 2.0
-            - npos * 1.5
-        )
-        sig = (outside, npos, aligned_front, back_ok, hash((px, py, zs)))
-        return solved, h, outside, (tx0, tx1, ty0, ty1), sig
-
-    def apply_whole_fold(
-        px: Tuple[int, ...],
-        py: Tuple[int, ...],
-        d4: Tuple[int, ...],
-        zs: Tuple[int, ...],
-        kind: str,
-        param: int,
-        valley: bool,
-    ) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]]:
-        p4 = 4 * param
-        pos_side: List[int] = []
-        neg_side: List[int] = []
-        if kind == "V":
-            for i in range(T):
-                if px[i] > p4:
-                    pos_side.append(i)
-                else:
-                    neg_side.append(i)
-        elif kind == "H":
-            for i in range(T):
-                if py[i] > p4:
-                    pos_side.append(i)
-                else:
-                    neg_side.append(i)
-        elif kind == "D1":
-            for i in range(T):
-                if (px[i] - py[i]) > p4:
-                    pos_side.append(i)
-                else:
-                    neg_side.append(i)
-        else:
-            for i in range(T):
-                if (px[i] + py[i]) > p4:
-                    pos_side.append(i)
-                else:
-                    neg_side.append(i)
-
-        if not pos_side or not neg_side:
-            return None
-        moving = pos_side if len(pos_side) <= len(neg_side) else neg_side
-        mset = set(moving)
-        for t1, t2 in intact_front_edges:
-            if (t1 in mset) != (t2 in mset):
-                return None
-
-        npx = list(px)
-        npy = list(py)
-        nd4 = list(d4)
-        nzs = list(zs)
-        rtab = _KIND_REF_TABLE[kind]
-        p8 = 8 * param
-
-        if kind == "V":
-            for i in moving:
-                npx[i] = p8 - px[i]
-                nd4[i] = rtab[d4[i]]
-        elif kind == "H":
-            for i in moving:
-                npy[i] = p8 - py[i]
-                nd4[i] = rtab[d4[i]]
-        elif kind == "D1":
-            for i in moving:
-                npx[i] = py[i] + p4
-                npy[i] = px[i] - p4
-                nd4[i] = rtab[d4[i]]
-        else:
-            for i in moving:
-                npx[i] = p4 - py[i]
-                npy[i] = p4 - px[i]
-                nd4[i] = rtab[d4[i]]
-
-        max_z = max(zs)
-        min_z = min(zs)
-        if valley:
-            for i in moving:
-                nzs[i] = 2 * max_z + 1 - zs[i]
-        else:
-            for i in moving:
-                nzs[i] = 2 * min_z - 1 - zs[i]
-        uniq_z = sorted(set(nzs))
-        zmap = {zv: idx for idx, zv in enumerate(uniq_z)}
-        return (tuple(npx), tuple(npy), tuple(nd4), tuple(zmap[zv] for zv in nzs))
-
-    uses_advanced = (
-        any(s.is_subset or s.fold_type != "simple" for s in design.steps)
-        or design.metrics.half_grid_folds > 0
+    return _GreedySolverContext(
+        num_tris=T,
+        span_4x=span_4x,
+        unit_scale=256.0 / max(1, T),
+        front_ids=front_ids,
+        back_ids=back_ids,
+        n_front=len(front_ids),
+        n_back=len(back_ids),
+        t_pos_x=tuple(t_pos_x),
+        t_pos_y=tuple(t_pos_y),
+        t_inv_u2t=tuple(t_inv_u2t),
+        intact_front_edges=tuple(intact_front_edges),
+        clue_line_weight=dict(clue_line_weight),
+        all_lines=tuple(sorted(cand_line_set)),
+        init_px=tuple(ts.pos_4x[0] for ts in init),
+        init_py=tuple(ts.pos_4x[1] for ts in init),
+        init_d4=(0,) * T,
+        init_z=tuple(ts.z for ts in init),
     )
 
-    s0 = eval_state(init_px, init_py, init_d4, init_z)
+
+def _evaluate_solver_state(
+    ctx: _GreedySolverContext,
+    px: Tuple[int, ...],
+    py: Tuple[int, ...],
+    d4: Tuple[int, ...],
+    zs: Tuple[int, ...],
+) -> Optional[Tuple[bool, float, int, Tuple[int, int, int, int], int]]:
+    """Verify Side A/B exposure invariants and compute greedy alignment heuristic."""
+    front_pos: Dict[Tuple[int, int], int] = {}
+    for tid in ctx.front_ids:
+        pos = (px[tid], py[tid])
+        if pos in front_pos:
+            return None
+        front_pos[pos] = tid
+
+    back_pos: Dict[Tuple[int, int], int] = {}
+    for tid in ctx.back_ids:
+        pos = (px[tid], py[tid])
+        if pos in back_pos:
+            return None
+        back_pos[pos] = tid
+
+    top_z: Dict[Tuple[int, int], int] = {}
+    top_i: Dict[Tuple[int, int], int] = {}
+    bot_z: Dict[Tuple[int, int], int] = {}
+    bot_i: Dict[Tuple[int, int], int] = {}
+    for i in range(ctx.num_tris):
+        pos = (px[i], py[i])
+        z = zs[i]
+        tz = top_z.get(pos)
+        if tz is None:
+            top_z[pos] = z
+            top_i[pos] = i
+            bot_z[pos] = z
+            bot_i[pos] = i
+        else:
+            if z > tz:
+                top_z[pos] = z
+                top_i[pos] = i
+            if z < bot_z[pos]:
+                bot_z[pos] = z
+                bot_i[pos] = i
+
+    for pos, tid in front_pos.items():
+        nz = _D4_DET[d4[tid]]
+        if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
+            return None
+    for pos, tid in back_pos.items():
+        nz = _D4_DET[d4[tid]]
+        if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
+            return None
+
+    frame_counts: Counter[Tuple[int, int, int]] = Counter()
+    for tid in ctx.front_ids:
+        f = _D4_MUL[d4[tid]][ctx.t_inv_u2t[tid]]
+        m = _D4_MATS[f]
+        tx, ty = ctx.t_pos_x[tid], ctx.t_pos_y[tid]
+        ox = px[tid] - (m[0] * tx + m[1] * ty)
+        oy = py[tid] - (m[2] * tx + m[3] * ty)
+        frame_counts[(f, ox, oy)] += 1
+    (best_f, best_ox, best_oy), aligned_front = frame_counts.most_common(1)[0]
+    bm = _D4_MATS[best_f]
+    front_nz = _D4_DET[best_f]
+
+    c2x = bm[0] * ctx.span_4x + bm[1] * ctx.span_4x + best_ox
+    c2y = bm[2] * ctx.span_4x + bm[3] * ctx.span_4x + best_oy
+    tx0, tx1 = (best_ox, c2x) if best_ox < c2x else (c2x, best_ox)
+    ty0, ty1 = (best_oy, c2y) if best_oy < c2y else (c2y, best_oy)
+
+    outside = 0
+    for i in range(ctx.num_tris):
+        x, y = px[i], py[i]
+        if x < tx0 or x > tx1 or y < ty0 or y > ty1:
+            outside += 1
+
+    back_ok = 0
+    for (x, y), tid in back_pos.items():
+        if tx0 <= x <= tx1 and ty0 <= y <= ty1 and _D4_DET[d4[tid]] == -front_nz:
+            back_ok += 1
+
+    npos = len(top_i)
+    solved = (
+        outside == 0
+        and npos == ctx.n_front
+        and aligned_front == ctx.n_front
+        and back_ok == ctx.n_back
+    )
+    h = ctx.unit_scale * (
+        aligned_front * _HEUR_ALIGNED_FRONT_WEIGHT
+        + back_ok * _HEUR_BACK_ALIGNED_WEIGHT
+        - outside * _HEUR_OUTSIDE_PENALTY
+        - npos * _HEUR_FOOTPRINT_PENALTY
+    )
+    sig = hash((px, py, zs))
+    return solved, h, outside, (tx0, tx1, ty0, ty1), sig
+
+
+def _apply_whole_packet_fold(
+    ctx: _GreedySolverContext,
+    px: Tuple[int, ...],
+    py: Tuple[int, ...],
+    d4: Tuple[int, ...],
+    zs: Tuple[int, ...],
+    kind: str,
+    param: int,
+    valley: bool,
+) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]]:
+    """Fold the smaller half-plane packet across `(kind, param)` if no picture seam tears."""
+    T = ctx.num_tris
+    p4 = 4 * param
+    pos_side: List[int] = []
+    neg_side: List[int] = []
+    if kind == "V":
+        for i in range(T):
+            (pos_side if px[i] > p4 else neg_side).append(i)
+    elif kind == "H":
+        for i in range(T):
+            (pos_side if py[i] > p4 else neg_side).append(i)
+    elif kind == "D1":
+        for i in range(T):
+            (pos_side if (px[i] - py[i]) > p4 else neg_side).append(i)
+    else:
+        for i in range(T):
+            (pos_side if (px[i] + py[i]) > p4 else neg_side).append(i)
+
+    if not pos_side or not neg_side:
+        return None
+    moving = pos_side if len(pos_side) <= len(neg_side) else neg_side
+    mset = set(moving)
+    for t1, t2 in ctx.intact_front_edges:
+        if (t1 in mset) != (t2 in mset):
+            return None
+
+    npx = list(px)
+    npy = list(py)
+    nd4 = list(d4)
+    nzs = list(zs)
+    rtab = _KIND_REF_TABLE[kind]
+    p8 = 8 * param
+
+    if kind == "V":
+        for i in moving:
+            npx[i] = p8 - px[i]
+            nd4[i] = rtab[d4[i]]
+    elif kind == "H":
+        for i in moving:
+            npy[i] = p8 - py[i]
+            nd4[i] = rtab[d4[i]]
+    elif kind == "D1":
+        for i in moving:
+            npx[i] = py[i] + p4
+            npy[i] = px[i] - p4
+            nd4[i] = rtab[d4[i]]
+    else:
+        for i in moving:
+            npx[i] = p4 - py[i]
+            npy[i] = p4 - px[i]
+            nd4[i] = rtab[d4[i]]
+
+    max_z = max(zs)
+    min_z = min(zs)
+    if valley:
+        for i in moving:
+            nzs[i] = 2 * max_z + 1 - zs[i]
+    else:
+        for i in moving:
+            nzs[i] = 2 * min_z - 1 - zs[i]
+    uniq_z = sorted(set(nzs))
+    zmap = {zv: idx for idx, zv in enumerate(uniq_z)}
+    return (tuple(npx), tuple(npy), tuple(nd4), tuple(zmap[zv] for zv in nzs))
+
+
+def simulate_greedy_human_solver(
+    design: PuzzleDesign,
+    beam_width: int = DEFAULT_SOLVER_BEAM_WIDTH,
+    max_depth: int = DEFAULT_SOLVER_MAX_DEPTH,
+    max_nodes: int = DEFAULT_SOLVER_MAX_NODES,
+) -> HumanSolverReport:
+    """Run a blind whole-packet human-strategy search without access to `design.steps`.
+
+    Guides search purely by:
+      - Unfolded visual boundaries (`clue_line_weight`) and picture continuity
+        (`intact_front_edges` cannot be torn apart).
+      - Dominant picture anchor alignment (`best_f`, `best_ox`, `best_oy`).
+      - Exact whole-packet physical invariants (front/back collision rejection and
+        permanent outward exposure of printed Side A on front/back pieces).
+    """
+    ctx = _build_solver_context(design)
+    uses_advanced = _design_uses_advanced_technique(design)
+
+    s0 = _evaluate_solver_state(ctx, ctx.init_px, ctx.init_py, ctx.init_d4, ctx.init_z)
     if s0 is None:
         return HumanSolverReport(
             greedy_solved=False,
-            simple_shortcut_steps=None,
-            nodes_explored=0,
+            greedy_solution_steps=None,
+            nodes_expanded=0,
             backtracks=0,
-            dead_end_traps=1,
-            requires_advanced_technique=True,
+            dead_ends=1,
+            uses_advanced_design=uses_advanced,
+            bypasses_intended_technique=False,
+            shorter_simple_solution=False,
             has_simple_shortcut=False,
+            requires_advanced_technique=uses_advanced,
+            budget_exhausted=False,
         )
 
     visited: Set[int] = {s0[4]}
@@ -581,22 +705,24 @@ def simulate_greedy_human_solver(
             Optional[Tuple[str, int]],
             Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
         ]
-    ] = [(s0[1], s0[2], s0[3], None, (init_px, init_py, init_d4, init_z))]
+    ] = [(s0[1], s0[2], s0[3], None, (ctx.init_px, ctx.init_py, ctx.init_d4, ctx.init_z))]
 
-    nodes_explored = 0
-    traps = 0
+    nodes_expanded = 0
+    dead_ends = 0
     dead_branches = 0
-    sol_steps: Optional[int] = None
     best_depth_reached = 0
+    budget_exhausted = False
 
-    for depth in range(1, eff_depth + 1):
-        if nodes_explored >= eff_max_nodes:
+    for depth in range(1, max_depth + 1):
+        if nodes_expanded >= max_nodes:
+            budget_exhausted = True
             break
         next_cands = []
         for _, _, cur_box, last_line, (px, py, d4, zs) in beam:
-            if nodes_explored >= eff_max_nodes:
+            if nodes_expanded >= max_nodes:
+                budget_exhausted = True
                 break
-            nodes_explored += 1
+            nodes_expanded += 1
             if depth - 1 > best_depth_reached:
                 best_depth_reached = depth - 1
             tx0, tx1, ty0, ty1 = cur_box
@@ -604,7 +730,7 @@ def simulate_greedy_human_solver(
             by0, by1 = min(py), max(py)
             had_child = False
 
-            for kind, param in all_lines:
+            for kind, param in ctx.all_lines:
                 if (kind, param) == last_line:
                     continue
                 p4 = 4 * param
@@ -617,7 +743,7 @@ def simulate_greedy_human_solver(
                 if kind == "D2" and not (bx0 + by0 < p4 < bx1 + by1):
                     continue
 
-                cw = clue_line_weight.get((kind, param), 0)
+                cw = ctx.clue_line_weight.get((kind, param), 0)
                 if depth == 1 and kind in ("D1", "D2") and cw == 0:
                     continue
                 on_border = (
@@ -626,72 +752,85 @@ def simulate_greedy_human_solver(
                 )
 
                 for valley in (True, False):
-                    res = apply_whole_fold(px, py, d4, zs, kind, param, valley)
+                    res = _apply_whole_packet_fold(ctx, px, py, d4, zs, kind, param, valley)
                     if res is None:
                         continue
-                    ev = eval_state(*res)
+                    ev = _evaluate_solver_state(ctx, *res)
                     if ev is None:
-                        traps += 1
+                        dead_ends += 1
                         continue
                     solved, h, nout, nbox, nsig = ev
                     if solved:
-                        sol_steps = depth
-                        backtracks = max(0, nodes_explored - depth) + dead_branches
-                        has_shortcut = bool(uses_advanced or sol_steps < len(design.steps))
+                        backtracks = max(0, nodes_expanded - depth) + dead_branches
+                        bypasses = uses_advanced
+                        shorter = depth < len(design.steps)
                         return HumanSolverReport(
                             greedy_solved=True,
-                            simple_shortcut_steps=sol_steps,
-                            nodes_explored=nodes_explored,
+                            greedy_solution_steps=depth,
+                            nodes_expanded=nodes_expanded,
                             backtracks=backtracks,
-                            dead_end_traps=traps,
+                            dead_ends=dead_ends,
+                            uses_advanced_design=uses_advanced,
+                            bypasses_intended_technique=bypasses,
+                            shorter_simple_solution=shorter,
+                            has_simple_shortcut=(bypasses or shorter),
                             requires_advanced_technique=False,
-                            has_simple_shortcut=has_shortcut,
+                            budget_exhausted=False,
                         )
                     if nsig in visited:
                         continue
                     if nout == 0:
-                        traps += 1
+                        dead_ends += 1
                         visited.add(nsig)
                         continue
                     had_child = True
-                    bonus = (10.0 if on_border else 0.0) + min(cw, 8) * 1.2
+                    bonus = (
+                        (_BORDER_LINE_BONUS if on_border else 0.0)
+                        + min(cw, _CLUE_LINE_BONUS_CAP) * _CLUE_LINE_BONUS_SCALE
+                    )
                     next_cands.append((h + bonus, nout, nbox, (kind, param), nsig, res))
 
             if not had_child:
                 dead_branches += 1
 
-        if not next_cands:
+        if budget_exhausted or not next_cands:
             break
         next_cands.sort(key=lambda item: item[0], reverse=True)
         new_beam = []
-        for score, nout, nbox, lkey, nsig, res in next_cands:
+        for score, _, nbox, lkey, nsig, res in next_cands:
             if nsig in visited:
                 continue
             visited.add(nsig)
-            new_beam.append((score, nout, nbox, lkey, res))
-            if len(new_beam) >= eff_width:
+            new_beam.append((score, 0, nbox, lkey, res))
+            if len(new_beam) >= beam_width:
                 break
         if not new_beam:
             break
         beam = new_beam
+        if depth == max_depth:
+            budget_exhausted = True
 
-    backtracks = max(0, nodes_explored - best_depth_reached) + dead_branches
+    backtracks = max(0, nodes_expanded - best_depth_reached) + dead_branches
     return HumanSolverReport(
         greedy_solved=False,
-        simple_shortcut_steps=None,
-        nodes_explored=nodes_explored,
+        greedy_solution_steps=None,
+        nodes_expanded=nodes_expanded,
         backtracks=backtracks,
-        dead_end_traps=traps,
-        requires_advanced_technique=uses_advanced,
+        dead_ends=dead_ends,
+        uses_advanced_design=uses_advanced,
+        bypasses_intended_technique=False,
+        shorter_simple_solution=False,
         has_simple_shortcut=False,
+        requires_advanced_technique=uses_advanced,
+        budget_exhausted=budget_exhausted,
     )
 
 
 def evaluate_deductive_difficulty(
     design: PuzzleDesign,
-    beam_width: int = 10,
-    max_depth: int = 8,
-    max_nodes: int = 55,
+    beam_width: int = DEFAULT_SOLVER_BEAM_WIDTH,
+    max_depth: int = DEFAULT_SOLVER_MAX_DEPTH,
+    max_nodes: int = DEFAULT_SOLVER_MAX_NODES,
 ) -> DeductiveDifficultyReport:
     """Compute adversarial solver resistance, visual clue stealth, and a 0-100 rating."""
     vc = analyze_visual_clues(design)
@@ -702,33 +841,33 @@ def evaluate_deductive_difficulty(
         max_nodes=max_nodes,
     )
     m = design.metrics
-    uses_advanced = (
-        any(s.is_subset or s.fold_type != "simple" for s in design.steps)
-        or m.half_grid_folds > 0
-    )
 
     # 1. Solver resistance & backtracking (0-36 pts)
     if not sr.greedy_solved:
-        if uses_advanced:
-            if sr.nodes_explored <= 3:
+        if sr.uses_advanced_design:
+            # Rapid whole-packet contradiction (<= 3 nodes) gets full 36 pts;
+            # budget-bounded deep dead-ends scale cleanly from 30..36 pts.
+            if sr.nodes_expanded <= 3:
                 solver_pts = 36.0
             else:
-                solver_pts = 30.0 + min(6.0, 1.5 + 0.03 * sr.backtracks + 0.004 * sr.dead_end_traps)
+                solver_pts = 30.0 + min(6.0, 1.5 + 0.03 * sr.backtracks + 0.004 * sr.dead_ends)
         else:
-            solver_pts = 22.0 + min(5.0, 0.06 * sr.backtracks + 0.003 * sr.dead_end_traps)
+            solver_pts = 22.0 + min(5.0, 0.06 * sr.backtracks + 0.003 * sr.dead_ends)
     else:
         raw_pts = (
-            min(14.0, (sr.simple_shortcut_steps or 1) * 1.9)
+            min(14.0, (sr.greedy_solution_steps or 1) * 1.9)
             + min(10.0, sr.backtracks * 0.22)
-            + min(6.0, sr.dead_end_traps * 0.008)
+            + min(6.0, sr.dead_ends * 0.008)
         )
         if sr.has_simple_shortcut:
-            solver_pts = max(12.0, min(raw_pts, 26.0) - 2.0)
+            # Strict penalty with zero floor inversion so shortcuts always score lower
+            # than equivalent honest solves and stay bounded below unsolved layouts.
+            solver_pts = max(0.0, min(raw_pts, 24.0) - 4.0)
         else:
             solver_pts = raw_pts
 
-    # 2. Clue stealth & decoy density (0-20 pts)
-    reveal_pts = max(0.0, min(9.0, (0.45 - vc.clue_reveal_ratio) * 28.0))
+    # 2. Clue stealth & decoy density (0-20 pts; calibrated to 3-class reveal ratio)
+    reveal_pts = max(0.0, min(9.0, (0.68 - vc.clue_reveal_ratio) * 24.0))
     stealth_pts = min(5.5, vc.stealth_crease_ratio * 13.0)
     decoy_pts = min(5.5, (vc.decoy_seams / max(1, design.subgrid)) * 0.20)
 
@@ -740,13 +879,13 @@ def evaluate_deductive_difficulty(
 
     # 4. Origami technique depth (0-28 pts)
     diag_pts = min(4.0, m.diagonal_folds * 1.5)
-    adv_seq_pts = min(6.0, m.subset_folds * 2.5 + m.pocket_tucks * 3.5 + m.inside_reverses * 4.0)
-    compound_pts = min(9.0, m.compound_folds * 7.5)
+    adv_seq_pts = min(6.0, m.subset_folds * 2.0 + m.pocket_tucks * 3.0 + m.inside_reverses * 3.5)
+    compound_pts = min(13.0, m.compound_folds * 10.5)
     is_cyc = any(
         s.fold_type == "cp_collapse" and bool(s.compound_params and s.compound_params.get("is_cyclic"))
         for s in design.steps
     )
-    cp_pts = (14.0 if is_cyc else 8.5) if m.cp_collapses > 0 else 0.0
+    cp_pts = (16.5 if is_cyc else 12.0) if m.cp_collapses > 0 else 0.0
     hg_pts = (10.0 + min(4.0, m.half_grid_folds * 0.8)) if m.half_grid_folds > 0 else 0.0
     tech_pts = min(28.0, diag_pts + adv_seq_pts + max(compound_pts, cp_pts) + hg_pts)
 
@@ -768,22 +907,30 @@ def adversarial_rerank_adjustment(
     difficulty: str,
     is_interlocked: bool = False,
 ) -> float:
-    """Return tier-specific score adjustment for top-K candidate reranking."""
+    """Return tier-specific score adjustment for top-K candidate reranking.
+
+    Rewards intuitive low-backtrack solves on `easy`/`medium` while penalizing
+    simple-fold shortcuts and rewarding stealthier low-reveal crease layouts on
+    `hard`/`expert`/`master`.
+    """
     sr = report.solver
     vc = report.visual_clues
     diff = difficulty.lower()
 
     if diff == "easy":
+        # Prefer clearly intuitive puzzles solvable without deep backtracking
         sol_adj = 6.0 if sr.greedy_solved else -8.0
         clarity_adj = -min(6.0, sr.backtracks * 0.12) + min(4.0, vc.clue_reveal_ratio * 12.0)
         return sol_adj + clarity_adj
 
     if diff == "medium":
+        # Prefer puzzles that still yield to simple whole-packet logic after some searching
         if sr.greedy_solved:
-            return 6.0 + min(5.0, sr.backtracks * 0.12 + sr.dead_end_traps * 0.005)
+            return 6.0 + min(5.0, sr.backtracks * 0.12 + sr.dead_ends * 0.005)
         return -2.0 + min(3.0, sr.backtracks * 0.05)
 
     if diff == "hard":
+        # Reward non-shortcut candidates; strongly demote unintended simple shortcuts
         if not sr.greedy_solved:
             sol_adj = 8.0
         elif sr.has_simple_shortcut:
@@ -791,7 +938,7 @@ def adversarial_rerank_adjustment(
         else:
             sol_adj = min(4.0, sr.backtracks * 0.08)
         stealth_adj = min(
-            4.0, vc.stealth_crease_ratio * 6.0 + max(0.0, (0.30 - vc.clue_reveal_ratio) * 10.0)
+            4.0, vc.stealth_crease_ratio * 6.0 + max(0.0, (0.52 - vc.clue_reveal_ratio) * 10.0)
         )
         return sol_adj + stealth_adj
 
@@ -803,18 +950,18 @@ def adversarial_rerank_adjustment(
         else:
             sol_adj = 0.0
         stealth_adj = min(
-            5.0, vc.stealth_crease_ratio * 6.0 + max(0.0, (0.30 - vc.clue_reveal_ratio) * 12.0)
+            5.0, vc.stealth_crease_ratio * 6.0 + max(0.0, (0.52 - vc.clue_reveal_ratio) * 10.0)
         )
         return sol_adj + stealth_adj
 
     # master
     if not sr.greedy_solved:
-        sol_adj = 10.0
+        sol_adj = 10.0 + (8.0 if is_interlocked else 0.0)
     elif sr.has_simple_shortcut:
         sol_adj = -22.0
     else:
         sol_adj = 0.0
     stealth_adj = min(
-        5.0, vc.stealth_crease_ratio * 6.0 + max(0.0, (0.30 - vc.clue_reveal_ratio) * 12.0)
+        5.0, vc.stealth_crease_ratio * 6.0 + max(0.0, (0.52 - vc.clue_reveal_ratio) * 10.0)
     )
     return sol_adj + stealth_adj

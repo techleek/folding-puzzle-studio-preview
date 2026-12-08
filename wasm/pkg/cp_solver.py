@@ -23,12 +23,14 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import math
 import random
-from typing import TYPE_CHECKING, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from .engine import (
     FoldStep,
+    PuzzleDesign,
     SheetTopology,
     TriangleState,
+    _build_design_from_steps,
     _d4_apply_pt_f,
     check_mesh_isometry,
     check_non_crossing,
@@ -38,10 +40,8 @@ from .engine import (
     initial_sheet_state,
     reflect_2x,
     reflect_4x,
+    verify_puzzle,
 )
-
-if TYPE_CHECKING:
-    from .engine import PuzzleDesign
 
 
 # Exact 8-direction angle lookup (degrees in [0, 360)) for quarter-square mesh vectors
@@ -80,6 +80,7 @@ class LayerOrderSolution:
     is_interlocked: bool
     shift_grid: Tuple[int, int]
     flip_orientation: bool
+    root_tri: int = 0
 
 
 def _edge_unit_dir_2x(p: Tuple[int, int], q: Tuple[int, int]) -> Tuple[int, int]:
@@ -89,6 +90,18 @@ def _edge_unit_dir_2x(p: Tuple[int, int], q: Tuple[int, int]) -> Tuple[int, int]
     if g <= 0:
         return (0, 0)
     return (dx // g, dy // g)
+
+
+def _has_diagonal_edges(topo: SheetTopology, folded_edges: FrozenSet[int]) -> bool:
+    """Return True if any crease edge in `folded_edges` is non-orthogonal (45-degree diagonal)."""
+    for eid in folded_edges:
+        t1, _ = topo.edges[eid]
+        ia, ib = topo.edge_v_idx_t1[eid]
+        pa = topo.init_verts_2x[t1][ia]
+        pb = topo.init_verts_2x[t1][ib]
+        if pa[0] != pb[0] and pa[1] != pb[1]:
+            return True
+    return False
 
 
 def edges_from_segments(
@@ -465,6 +478,7 @@ def solve_layer_order(
     prefer_cyclic: bool = False,
     max_solutions: int = 6,
     node_limit: int = 35000,
+    work_limit: int = 2_000_000,
     rng: Optional[random.Random] = None,
 ) -> List[LayerOrderSolution]:
     """Solve valid 3D non-crossing layer orderings for a 2D flat-foldable CreasePattern."""
@@ -510,7 +524,7 @@ def solve_layer_order(
     seg_hinges: Dict[Tuple[Tuple[Tuple[int, int], Tuple[int, int]], int], Set[Tuple[int, int]]] = defaultdict(set)
     seg_bridges: Dict[Tuple[Tuple[int, int], Tuple[int, int]], Set[int]] = defaultdict(set)
     folded_face_edges: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-    edge_pair_list: List[Tuple[int, int, int, int]] = []  # (eid, f_pos, f_neg, vert_ids...)
+    edge_pair_list: List[Tuple[int, int, int]] = []  # (eid, f_pos, f_neg)
 
     for eid, (t1, t2) in enumerate(topo.edges):
         va, vb = topo.edge_v_idx_t1[eid]
@@ -532,33 +546,32 @@ def solve_layer_order(
             lo, hi = (f1, f2) if f1 < f2 else (f2, f1)
             folded_face_edges[(lo, hi)].append(eid)
             f_pos, f_neg = (f1, f2) if face_nz[f1] > 0 else (f2, f1)
-            edge_pair_list.append((eid, f_pos, f_neg, 0))
+            edge_pair_list.append((eid, f_pos, f_neg))
 
     # Index interior vertices for fast incremental Maekawa pruning
     g2 = 2 * topo.grid_size
-    vert_edges: Dict[Tuple[int, int], List[Tuple[int, int, int]]] = defaultdict(list)
-    for eid, f_pos, f_neg, _ in edge_pair_list:
+    vert_edges: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+    for eid, f_pos, f_neg in edge_pair_list:
         t1, _ = topo.edges[eid]
         ia, ib = topo.edge_v_idx_t1[eid]
         pa = topo.init_verts_2x[t1][ia]
         pb = topo.init_verts_2x[t1][ib]
         if 0 < pa[0] < g2 and 0 < pa[1] < g2:
-            vert_edges[pa].append((f_pos, f_neg, 1))
+            vert_edges[pa].append((f_pos, f_neg))
         if 0 < pb[0] < g2 and 0 < pb[1] < g2:
-            vert_edges[pb].append((f_pos, f_neg, 1))
+            vert_edges[pb].append((f_pos, f_neg))
 
-    verts_by_pair: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
-    vert_inc_list: List[List[Tuple[int, int, int]]] = []
-    for v_idx, inc in enumerate(vert_edges.values()):
-        # Deduplicate edges that map to identical (f_pos, f_neg) orientation polarity? No, count each crease segment edge!
+    verts_by_pair: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    vert_inc_list: List[List[Tuple[int, int]]] = []
+    for inc in vert_edges.values():
         vid = len(vert_inc_list)
         vert_inc_list.append(inc)
         seen_vp: Set[Tuple[int, int]] = set()
-        for f_pos, f_neg, _ in inc:
+        for f_pos, f_neg in inc:
             p = (f_pos, f_neg) if f_pos < f_neg else (f_neg, f_pos)
             if p not in seen_vp:
                 seen_vp.add(p)
-                verts_by_pair[p].append((vid, 0))
+                verts_by_pair[p].append(vid)
 
     # 3. Collect CSP constraints over active face pairs (a < b)
     eq_adj: Dict[Tuple[int, int], Set[Tuple[Tuple[int, int], int]]] = defaultdict(set)
@@ -606,9 +619,12 @@ def solve_layer_order(
     seen_triples: Set[Tuple[int, int, int]] = set()
     for s_idx, st in enumerate(unique_stacks):
         m = len(st)
+        expand_triples = m <= 24
         for i in range(m):
             for j in range(i + 1, m):
                 stacks_by_pair[(st[i], st[j])].append(s_idx)
+                if not expand_triples:
+                    continue
                 for k in range(j + 1, m):
                     t3 = (st[i], st[j], st[k])
                     if t3 not in seen_triples:
@@ -621,6 +637,8 @@ def solve_layer_order(
     # val[a][b] == +1 means face a sits BELOW face b (z[a] < z[b]); -1 means z[a] > z[b]
     val = [[0] * num_faces for _ in range(num_faces)]
     trail: List[Tuple[int, int]] = []
+    work = [0]
+    budget_hit = [False]
 
     def _assign(a: int, b: int, v: int) -> bool:
         cur = val[a][b]
@@ -634,18 +652,26 @@ def solve_layer_order(
     def _propagate(start_idx: int) -> bool:
         idx = start_idx
         while idx < len(trail):
+            work[0] += 1
+            if work[0] >= work_limit:
+                budget_hit[0] = True
+                return False
             u, v = trail[idx]
             idx += 1
             a, b = (u, v) if u < v else (v, u)
             ab = val[a][b]
 
             # A. Bridge-hinge equalities
-            for (p, q), sgn in eq_adj.get((a, b), ()):
+            eqs = eq_adj.get((a, b), ())
+            work[0] += len(eqs)
+            for (p, q), sgn in eqs:
                 if not _assign(p, q, ab * sgn):
                     return False
 
             # B. Local stack 3-cycle prevention
-            for x, y, z in triples_by_pair.get((a, b), ()):
+            tlist = triples_by_pair.get((a, b), ())
+            work[0] += len(tlist)
+            for x, y, z in tlist:
                 xy, yz, xz = val[x][y], val[y][z], val[x][z]
                 if xy and yz and xy == yz and not _assign(x, z, xy):
                     return False
@@ -655,7 +681,9 @@ def solve_layer_order(
                     return False
 
             # C. Hinge-hinge non-interleaving
-            for h_idx in hh_by_pair.get((a, b), ()):
+            h_idxs = hh_by_pair.get((a, b), ())
+            work[0] += len(h_idxs)
+            for h_idx in h_idxs:
                 (ha, hb), (hc, hd) = hh_list[h_idx]
                 for A, B, C, D in ((ha, hb, hc, hd), (hc, hd, ha, hb)):
                     ac, cb = val[A][C], val[C][B]
@@ -682,15 +710,25 @@ def solve_layer_order(
                             if not _assign(A, C, cb if want_between else -cb):
                                 return False
 
-            # D. Top/bottom visibility propagation on affected stacks
+            # D. Top/bottom visibility propagation on affected stacks (with early exit)
             for s_idx in stacks_by_pair.get((a, b), ()):
                 st = unique_stacks[s_idx]
+                work[0] += len(st)
+                if work[0] >= work_limit:
+                    budget_hit[0] = True
+                    return False
                 if require_top_nz is not None:
-                    top_cands = [
-                        f
-                        for f in st
-                        if face_nz[f] == require_top_nz and not any(val[f][g] == 1 for g in st if g != f)
-                    ]
+                    top_cands: List[int] = []
+                    for f in st:
+                        if face_nz[f] == require_top_nz:
+                            work[0] += len(st)
+                            if work[0] >= work_limit:
+                                budget_hit[0] = True
+                                return False
+                            if not any(val[f][g] == 1 for g in st if g != f):
+                                top_cands.append(f)
+                                if len(top_cands) >= 2:
+                                    break
                     if not top_cands:
                         return False
                     if len(top_cands) == 1:
@@ -699,11 +737,17 @@ def solve_layer_order(
                             if g != w and not _assign(g, w, 1):
                                 return False
                 if require_bottom_nz is not None:
-                    bot_cands = [
-                        f
-                        for f in st
-                        if face_nz[f] == require_bottom_nz and not any(val[g][f] == 1 for g in st if g != f)
-                    ]
+                    bot_cands: List[int] = []
+                    for f in st:
+                        if face_nz[f] == require_bottom_nz:
+                            work[0] += len(st)
+                            if work[0] >= work_limit:
+                                budget_hit[0] = True
+                                return False
+                            if not any(val[g][f] == 1 for g in st if g != f):
+                                bot_cands.append(f)
+                                if len(bot_cands) >= 2:
+                                    break
                     if not bot_cands:
                         return False
                     if len(bot_cands) == 1:
@@ -713,12 +757,14 @@ def solve_layer_order(
                                 return False
 
             # E. Incremental Maekawa check on fully decided interior vertices
-            for vid, _ in verts_by_pair.get((a, b), ()):
+            vids = verts_by_pair.get((a, b), ())
+            work[0] += len(vids)
+            for vid in vids:
                 inc = vert_inc_list[vid]
                 m_cnt = 0
                 v_cnt = 0
                 all_set = True
-                for fp, fn, _ in inc:
+                for fp, fn in inc:
                     rel = val[fp][fn]
                     if rel == 0:
                         all_set = False
@@ -874,6 +920,7 @@ def solve_layer_order(
             is_interlocked=interlocked,
             shift_grid=shift_grid,
             flip_orientation=flip_orientation,
+            root_tri=root_tri,
         )
 
     def _done_collecting() -> bool:
@@ -882,9 +929,13 @@ def solve_layer_order(
         return (len(cyclic_solutions) + len(acyclic_solutions)) >= max_solutions
 
     def _dfs() -> None:
-        if _done_collecting() or nodes[0] >= node_limit:
+        if _done_collecting() or nodes[0] >= node_limit or budget_hit[0]:
             return
         nodes[0] += 1
+        work[0] += 1
+        if work[0] >= work_limit:
+            budget_hit[0] = True
+            return
 
         pick: Optional[Tuple[int, int]] = None
         for a, b in ordered_pairs:
@@ -907,7 +958,7 @@ def solve_layer_order(
             if _assign(a, b, ch) and _propagate(mark):
                 _dfs()
             _undo(mark)
-            if _done_collecting() or nodes[0] >= node_limit:
+            if _done_collecting() or nodes[0] >= node_limit or budget_hit[0]:
                 return
 
     _dfs()
@@ -947,6 +998,7 @@ def build_cp_collapse_step(
         "mv_str": mv_str,
         "is_cyclic": sol.is_cyclic,
         "flip_orientation": sol.flip_orientation,
+        "root_tri": sol.root_tri,
         "shift_grid": [sol.shift_grid[0], sol.shift_grid[1]],
         "z_mode": z_mode,
         "layer_z": layer_z,
@@ -1011,6 +1063,10 @@ def verify_cp_collapse_step(
         mv_str = str(cp["mv_str"])
         is_cyclic = bool(cp["is_cyclic"])
         flip_orient = bool(cp["flip_orientation"])
+        raw_root = cp.get("root_tri", 0)
+        if isinstance(raw_root, bool):
+            return None
+        root_tri = int(raw_root)  # type: ignore[arg-type]
         sx, sy = int(cp["shift_grid"][0]), int(cp["shift_grid"][1])  # type: ignore[index]
         z_mode = str(cp["z_mode"])
         layer_z = [int(z) for z in cp["layer_z"]]  # type: ignore[index]
@@ -1018,6 +1074,8 @@ def verify_cp_collapse_step(
         return None
 
     if topo.grid_size != sim_grid or len(prev_state) != topo.num_tris:
+        return None
+    if not (0 <= root_tri < topo.num_tris):
         return None
     # Verify prev_state matches the unfolded Coxeter triangulation (up to z rank 0)
     if any(prev_state[t].verts_2x != topo.init_verts_2x[t] or prev_state[t].nz != 1 for t in range(topo.num_tris)):
@@ -1035,7 +1093,7 @@ def verify_cp_collapse_step(
     folded_2d = fold_crease_pattern_2d(
         topo,
         folded_edges,
-        root_tri=0,
+        root_tri=root_tri,
         flip_orientation=flip_orient,
         center_in_grid=False,
         shift_grid=(sx, sy),
@@ -1054,12 +1112,40 @@ def verify_cp_collapse_step(
             for t in range(topo.num_tris)
         ]
     elif z_mode == "tri":
-        if len(layer_z) != topo.num_tris:
+        if not is_cyclic or len(layer_z) != topo.num_tris:
             return None
         nxt_state = [
             TriangleState(t, verts[t], pos4[t], layer_z[t], nzs[t])
             for t in range(topo.num_tris)
         ]
+        # Independently verify that no global topological ordering of rigid faces exists
+        pos_stacks: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+        for ts in nxt_state:
+            pos_stacks[ts.pos_4x].append((ts.z, face_of[ts.tri_id]))
+        face_adj: List[Set[int]] = [set() for _ in range(num_faces)]
+        indeg = [0] * num_faces
+        for items in pos_stacks.values():
+            items.sort(key=lambda item: item[0])
+            for idx_item in range(len(items) - 1):
+                z_lo, f_lo = items[idx_item]
+                z_hi, f_hi = items[idx_item + 1]
+                if z_lo == z_hi or f_lo == f_hi:
+                    return None
+                if f_hi not in face_adj[f_lo]:
+                    face_adj[f_lo].add(f_hi)
+                    indeg[f_hi] += 1
+        q = deque(f for f in range(num_faces) if indeg[f] == 0)
+        visited = 0
+        while q:
+            u = q.popleft()
+            visited += 1
+            for w in face_adj[u]:
+                indeg[w] -= 1
+                if indeg[w] == 0:
+                    q.append(w)
+        actual_cyclic = visited != num_faces
+        if actual_cyclic != is_cyclic:
+            return None
     else:
         return None
 
@@ -1264,14 +1350,30 @@ def _fujimoto_diamond_folded_edges(
                 nnz[t] = -cur_nz[t]
         return nv, np4, nnz
 
-    if ox > x0:
-        verts, pos4, nzs = _ref2d(verts, pos4, nzs, "V", ox, -1)
-    if ox + sim_target < x1:
-        verts, pos4, nzs = _ref2d(verts, pos4, nzs, "V", ox + sim_target, 1)
-    if oy > y0:
-        verts, pos4, nzs = _ref2d(verts, pos4, nzs, "H", oy, -1)
-    if oy + sim_target < y1:
-        verts, pos4, nzs = _ref2d(verts, pos4, nzs, "H", oy + sim_target, 1)
+    for _ in range(16):
+        xs = [p[0] >> 2 for p in pos4]
+        ys = [p[1] >> 2 for p in pos4]
+        cx0, cx1 = min(xs), max(xs) + 1
+        cy0, cy1 = min(ys), max(ys) + 1
+        if cx0 >= ox and cx1 <= ox + sim_target and cy0 >= oy and cy1 <= oy + sim_target:
+            break
+        if ox > cx0:
+            verts, pos4, nzs = _ref2d(verts, pos4, nzs, "V", ox, -1)
+        elif ox + sim_target < cx1:
+            verts, pos4, nzs = _ref2d(verts, pos4, nzs, "V", ox + sim_target, 1)
+        elif oy > cy0:
+            verts, pos4, nzs = _ref2d(verts, pos4, nzs, "H", oy, -1)
+        elif oy + sim_target < cy1:
+            verts, pos4, nzs = _ref2d(verts, pos4, nzs, "H", oy + sim_target, 1)
+
+    xs = [p[0] >> 2 for p in pos4]
+    ys = [p[1] >> 2 for p in pos4]
+    cx0, cx1 = min(xs), max(xs) + 1
+    cy0, cy1 = min(ys), max(ys) + 1
+    if (cx1 - cx0) != sim_target or (cy1 - cy0) != sim_target:
+        return None
+    if cx0 < ox or cx1 > ox + sim_target or cy0 < oy or cy1 > oy + sim_target:
+        return None
 
     return frozenset(eid for eid, (t1, t2) in enumerate(topo.edges) if nzs[t1] != nzs[t2])
 
@@ -1279,7 +1381,13 @@ def _fujimoto_diamond_folded_edges(
 def generate_puzzle_from_crease_pattern(
     grid_size: int,
     target_size: int,
-    segments_or_edges,
+    segments_or_edges: Union[
+        CreasePattern,
+        FrozenSet[int],
+        Set[int],
+        Sequence[int],
+        Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
+    ],
     *,
     subgrid: int = 1,
     difficulty: str = "expert",
@@ -1288,22 +1396,36 @@ def generate_puzzle_from_crease_pattern(
     fixed_mv: Optional[Dict[int, str]] = None,
     prefer_cyclic: bool = False,
     flip_orientation: Optional[bool] = None,
+    work_limit: int = 2_000_000,
 ) -> Optional[PuzzleDesign]:
     """Generate and verify a complete single-step PuzzleDesign from a 2D Crease Pattern."""
-    from .engine import _build_design_from_steps, verify_puzzle
-
     sub = max(1, subgrid)
     sim_grid = grid_size * sub
     sim_target = target_size * sub
     topo = get_topology(sim_grid)
     init_state = initial_sheet_state(sim_grid)
 
-    if isinstance(segments_or_edges, (set, frozenset)):
-        folded_edges = frozenset(segments_or_edges)
+    if isinstance(segments_or_edges, CreasePattern):
+        if segments_or_edges.grid_size != sim_grid:
+            return None
+        folded_edges = frozenset(segments_or_edges.folded_edges)
+        if fixed_mv is None and segments_or_edges.mv_assignment:
+            fixed_mv = segments_or_edges.mv_assignment
+        if cp_name == "custom" and segments_or_edges.name:
+            cp_name = segments_or_edges.name
+    elif isinstance(segments_or_edges, (set, frozenset)):
+        folded_edges = frozenset(int(e) for e in segments_or_edges)
+    elif (
+        isinstance(segments_or_edges, Sequence)
+        and not isinstance(segments_or_edges, (str, bytes))
+        and len(segments_or_edges) > 0
+        and isinstance(segments_or_edges[0], int)
+    ):
+        folded_edges = frozenset(int(e) for e in segments_or_edges)  # type: ignore[arg-type]
     else:
-        folded_edges = edges_from_segments(topo, segments_or_edges)
+        folded_edges = edges_from_segments(topo, segments_or_edges)  # type: ignore[arg-type]
 
-    if not folded_edges:
+    if not folded_edges or any(e < 0 or e >= len(topo.edges) for e in folded_edges):
         return None
 
     rng = random.Random(seed)
@@ -1322,6 +1444,7 @@ def generate_puzzle_from_crease_pattern(
             prefer_cyclic=prefer_cyclic,
             max_solutions=4,
             node_limit=25000,
+            work_limit=work_limit,
             rng=rng,
         )
         for sol in sols:
@@ -1353,6 +1476,14 @@ def generate_puzzle_from_crease_pattern(
         ]
         if cyc_found:
             found = cyc_found
+    else:
+        acyc_found = [
+            d
+            for d in found
+            if not (d.steps[0].compound_params and d.steps[0].compound_params.get("is_cyclic"))
+        ]
+        if acyc_found:
+            found = acyc_found
     return max(
         found,
         key=lambda d: (
@@ -1375,10 +1506,9 @@ def generate_cp_candidates(
     rng: random.Random,
     seen_signatures: Set[Tuple[int, FrozenSet[int], FrozenSet[int]]],
     existing_designs: Sequence[PuzzleDesign] = (),
+    allow_diagonal: bool = True,
 ) -> List[PuzzleDesign]:
     """Produce verified CSP Crease-Pattern candidates (cyclic, interlocked & re-layered)."""
-    from .engine import _build_design_from_steps
-
     init_state = initial_sheet_state(sim_grid)
     results: List[PuzzleDesign] = []
 
@@ -1389,7 +1519,7 @@ def generate_cp_candidates(
         max_sols: int = 3,
         node_limit: int = 12000,
     ) -> None:
-        if not fe or not check_kawasaki(topo, fe):
+        if not fe or (not allow_diagonal and _has_diagonal_edges(topo, fe)) or not check_kawasaki(topo, fe):
             return
         flip_order = [False, True] if rng.random() < 0.5 else [True, False]
         for flp in flip_order:
@@ -1460,7 +1590,7 @@ def generate_cp_candidates(
         _try_solve_fe(fe_cyc, "4-Way Pinwheel", prefer_cyc=True, max_sols=3, node_limit=cat_limit)
 
     # 2. Blintz-Cross & Asymmetric Half-Blintz-Cross (exact when sim_grid == 2*sim_target & even)
-    if sim_grid == 2 * sim_target and sim_target % 2 == 0 and subgrid == 1:
+    if allow_diagonal and sim_grid == 2 * sim_target and sim_target % 2 == 0 and subgrid == 1:
         _try_solve_fe(
             _d4_fe(_cp_blintz_cross_segs(sim_grid, half_blintz=False)),
             "Blintz-Cross",
@@ -1477,7 +1607,7 @@ def generate_cp_candidates(
         )
 
     # 3. Kawasaki Miter Windmill (4-corner and asymmetric 2-corner, supports half-grid offsets!)
-    if margin >= 2:
+    if allow_diagonal and margin >= 2:
         if subgrid > 1 and margin >= 8:
             m2_segs = _cp_miter_windmill_segs(sim_grid, 3, 5, sim_target, corners=2)
             if m2_segs:
@@ -1495,21 +1625,22 @@ def generate_cp_candidates(
                 _try_solve_fe(_d4_fe(m_segs), label, prefer_cyc=False, max_sols=2, node_limit=cat_limit)
 
     # 4. Unified Fujimoto Diamond Twist (on N >= 2M + 2 grids like 10x10->4x4, 8x8->3x3)
-    if sim_grid - 2 >= 2 * sim_target and subgrid == 1:
+    if allow_diagonal and sim_grid - 2 >= 2 * sim_target and subgrid == 1:
         cx, cy = sim_grid // 2, sim_grid // 2
         fe_tw = _fujimoto_diamond_folded_edges(topo, sim_grid, sim_target, cx, cy, r=1)
         if fe_tw is not None:
             _try_solve_fe(fe_tw, "Fujimoto Diamond Twist", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
 
     # 5. CSP Re-Layering of up to 1 existing compound design into alternate non-crossing overlaps
-    comp_existing = [
-        d
-        for d in existing_designs
-        if d.subgrid == subgrid and d.metrics.compound_folds > 0
-    ]
-    if comp_existing:
-        src_design = comp_existing[seed % len(comp_existing)]
-        fe_relayer = extract_folded_edges(topo, src_design.states_by_step[-1])
-        _try_solve_fe(fe_relayer, "CSP Re-Layered Molecule", prefer_cyc=False, max_sols=2, node_limit=2500)
+    if allow_diagonal:
+        comp_existing = [
+            d
+            for d in existing_designs
+            if d.subgrid == subgrid and d.metrics.compound_folds > 0
+        ]
+        if comp_existing:
+            src_design = comp_existing[seed % len(comp_existing)]
+            fe_relayer = extract_folded_edges(topo, src_design.states_by_step[-1])
+            _try_solve_fe(fe_relayer, "CSP Re-Layered Molecule", prefer_cyc=False, max_sols=2, node_limit=2500)
 
     return results

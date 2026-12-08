@@ -36,6 +36,8 @@ from .engine import (
 from .guide import (
     SequentialGuide,
     build_sequential_folding_guide,
+    extract_hidden_layer_edges,
+    extract_pocket_insertion_overlay,
     verify_sequential_guide,
 )
 from .perspective3d import (
@@ -83,7 +85,9 @@ __all__ = [
     "compute_subset_flap_candidates",
     "evaluate_deductive_difficulty",
     "extract_folded_edges",
+    "extract_hidden_layer_edges",
     "extract_mv_assignment",
+    "extract_pocket_insertion_overlay",
     "fold_crease_pattern_2d",
     "generate_puzzle",
     "generate_puzzle_from_crease_pattern",

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import heapq
 import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -53,7 +54,7 @@ _DEFAULT_PROGRESS: Dict[str, float] = {
 
 def should_render_3d(step: Optional[FoldStep]) -> bool:
     """Return True if `step` is a complex fold that benefits from a 3D perspective view."""
-    if step is None:
+    if step is None or step.fold_type == "rotate":
         return False
     return step.fold_type in COMPLEX_3D_FOLD_TYPES
 
@@ -158,6 +159,11 @@ class Tri3D:
     is_lifted_pocket: bool
     z_sort_layer: float
     border_edges: Tuple[bool, bool, bool]  # Which of edges (0-1, 1-2, 2-0) are structural/outer edges
+    draw_pass: int = 1
+    stack_rank: float = 0.0
+    plane_normal: Optional[Vec3] = None
+    plane_offset: Optional[float] = None
+    co_stack_id: Optional[int] = None
 
 
 @dataclass
@@ -286,6 +292,457 @@ def _compute_structural_edges(
     return result
 
 
+def _solve_multi_crease_3d(
+    design: PuzzleDesign,
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    step: FoldStep,
+    moving_set: Set[int],
+    h_pre: Dict[int, int],
+    h_post: Dict[int, int],
+    gx_fn,
+    gy_fn,
+    z_post_fn,
+    t: float,
+    s: float,
+    sin_t: float,
+    layer_step: float,
+    base_hover: float,
+) -> Tuple[List[List[Vec3]], List[int], List[float], List[Optional[Vec3]], List[Optional[float]], List[Optional[int]], List[Vec3]]:
+    """Compute physically faithful 3D triangle vertices for multi-crease collapses.
+
+    Decomposes the step into rigid 2D faces `(M, T)`, identifies fold hemisphere (`+Z` vs `-Z`)
+    from stationary occlusion in `post_state`, detects opposite-side outside-reverse wraps,
+    initializes each face with its exact analytic 3D rotation/reflection motion, and refines
+    unpinned vertices with active Position-Based Dynamics (PBD) edge-length + fold-crease
+    constraints so triangles never collapse to zero area or interpenetrate flat sheets.
+    """
+    from .engine import get_topology
+
+    n = design.grid_size
+    sub = max(1, design.subgrid)
+    num_tris = len(pre_state)
+
+    if sin_t < 1e-6:
+        use_post = t >= 0.5
+        out_verts: List[List[Vec3]] = []
+        out_passes: List[int] = []
+        out_ranks: List[float] = []
+        out_normals: List[Optional[Vec3]] = []
+        out_plane_offsets: List[Optional[float]] = []
+        out_co_stacks: List[Optional[int]] = []
+        mov_pts: List[Vec3] = []
+        for ts_pre in pre_state:
+            tid = ts_pre.tri_id
+            ts = post_state[tid] if use_post else ts_pre
+            r = h_post[tid] if use_post else h_pre[tid]
+            z = base_hover + r * layer_step
+            pts = [(gx_fn(vx), gy_fn(vy), z) for vx, vy in ts.verts_2x]
+            out_verts.append(pts)
+            out_passes.append(1)
+            out_ranks.append(float(r))
+            out_normals.append((0.0, 0.0, 1.0))
+            out_plane_offsets.append(z)
+            out_co_stacks.append(None)
+            if tid in moving_set:
+                mov_pts.extend(pts)
+        return out_verts, out_passes, out_ranks, out_normals, out_plane_offsets, out_co_stacks, mov_pts
+
+    topo = get_topology(n * sub)
+    v_pre_all: List[List[Vec2]] = [[(gx_fn(vx), gy_fn(vy)) for vx, vy in ts.verts_2x] for ts in pre_state]
+
+    # 1. Exact 2D rigid motion (M, T) per triangle in active view grid coords
+    mot: List[Tuple[Tuple[int, int, int, int], Tuple[float, float]]] = []
+    for tid in range(num_tris):
+        p0, p1 = pre_state[tid].verts_2x, post_state[tid].verts_2x
+        v0 = [(gx_fn(vx), gy_fn(vy)) for vx, vy in p0]
+        v1 = [(gx_fn(vx), gy_fn(vy)) for vx, vy in p1]
+        dx0, dy0 = v0[1][0] - v0[0][0], v0[1][1] - v0[0][1]
+        ex0, ey0 = v0[2][0] - v0[0][0], v0[2][1] - v0[0][1]
+        det = dx0 * ey0 - dy0 * ex0
+        if abs(det) < 1e-9:
+            mot.append(((1, 0, 0, 1), (0.0, 0.0)))
+            continue
+        dx1, dy1 = v1[1][0] - v1[0][0], v1[1][1] - v1[0][1]
+        ex1, ey1 = v1[2][0] - v1[0][0], v1[2][1] - v1[0][1]
+        a = int(round((dx1 * ey0 - ex1 * dy0) / det))
+        b = int(round((-dx1 * ex0 + ex1 * dx0) / det))
+        c = int(round((dy1 * ey0 - ey1 * dy0) / det))
+        dd = int(round((-dy1 * ex0 + ey1 * dx0) / det))
+        tx = v1[0][0] - (a * v0[0][0] + b * v0[0][1])
+        ty = v1[0][1] - (c * v0[0][0] + dd * v0[0][1])
+        mot.append(((a, b, c, dd), (round(tx, 6), round(ty, 6))))
+
+    # 2. Union-Find merging physical vertices on the same pre_state layer (0-gap moving seams)
+    parent: Dict[Tuple[int, int], Tuple[int, int]] = {
+        (tid, k): (tid, k) for tid in range(num_tris) for k in range(3)
+    }
+
+    def _find(x: Tuple[int, int]) -> Tuple[int, int]:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a_pt: Tuple[int, int], b_pt: Tuple[int, int]) -> None:
+        ra, rb = _find(a_pt), _find(b_pt)
+        if ra != rb:
+            parent[ra] = rb
+
+    unfolded_all = [design.unfolded_verts_2x(tid) for tid in range(num_tris)]
+    for t1, t2 in topo.edges:
+        if pre_state[t1].z == pre_state[t2].z:
+            u1, u2 = unfolded_all[t1], unfolded_all[t2]
+            for k1 in range(3):
+                for k2 in range(3):
+                    if u1[k1] == u2[k2]:
+                        _union((t1, k1), (t2, k2))
+
+    # 3. Rigid faces: connected components of matching (mot, pre.z, post.z)
+    fid = [-1] * num_tris
+    faces: List[List[int]] = []
+    for tid in range(num_tris):
+        if fid[tid] != -1:
+            continue
+        cid = len(faces)
+        comp: List[int] = []
+        queue = [tid]
+        fid[tid] = cid
+        m0 = mot[tid]
+        zp0, zq0 = pre_state[tid].z, post_state[tid].z
+        while queue:
+            u = queue.pop()
+            comp.append(u)
+            for nb, _ in topo.adj[u]:
+                if (
+                    fid[nb] == -1
+                    and mot[nb] == m0
+                    and pre_state[nb].z == zp0
+                    and post_state[nb].z == zq0
+                ):
+                    fid[nb] = cid
+                    queue.append(nb)
+        faces.append(comp)
+
+    # 4. Fold hemisphere (+1 above, -1 below, 0 stationary) per face
+    post_stat_z: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for ts in post_state:
+        if ts.tri_id not in moving_set:
+            post_stat_z[ts.pos_4x].append(z_post_fn(ts))
+
+    face_side: List[int] = []
+    for comp in faces:
+        if comp[0] not in moving_set:
+            face_side.append(0)
+            continue
+        if step.fold_type == "sink":
+            face_side.append(-1)
+            continue
+        above = below = 0
+        for tid in comp:
+            sz = post_stat_z.get(post_state[tid].pos_4x)
+            if not sz:
+                continue
+            mz = z_post_fn(post_state[tid])
+            if mz > max(sz):
+                above += 1
+            elif mz < min(sz):
+                below += 1
+            elif mz >= sum(sz) / len(sz):
+                above += 1
+            else:
+                below += 1
+        face_side.append(-1 if below > above else 1)
+
+    # 5. Detect opposite-side outside-reverse fold creases
+    opp_wrap_dir: Dict[int, Vec2] = {}
+    for t1, t2 in topo.edges:
+        if pre_state[t1].z != pre_state[t2].z and (t1 in moving_set) and (t2 in moving_set):
+            f1, f2 = fid[t1], fid[t2]
+            if face_side[f1] * face_side[f2] == -1:
+                u1, u2 = unfolded_all[t1], unfolded_all[t2]
+                sh = [v_pre_all[t1][k1] for k1 in range(3) if u1[k1] in u2]
+                if len(sh) >= 2:
+                    ex, ey = sh[1][0] - sh[0][0], sh[1][1] - sh[0][1]
+                    em = math.hypot(ex, ey)
+                    if em > 1e-6:
+                        nx, ny = -ey / em, ex / em
+                        c1x = sum(p[0] for p in v_pre_all[t1]) / 3.0
+                        c1y = sum(p[1] for p in v_pre_all[t1]) / 3.0
+                        mx, my = 0.5 * (sh[0][0] + sh[1][0]), 0.5 * (sh[0][1] + sh[1][1])
+                        if (mx - c1x) * nx + (my - c1y) * ny < 0.0:
+                            nx, ny = -nx, -ny
+                        opp_wrap_dir[f1] = (nx, ny)
+                        opp_wrap_dir[f2] = (nx, ny)
+
+    # Group co-moving stacked triangles with identical motion & hemisphere so reflection stacks
+    # separate perpendicular to the tilted flap instead of intersecting along Z
+    mc_stacks: Dict[
+        Tuple[Tuple[int, int], int, Tuple[Tuple[int, int, int, int], Tuple[float, float]], bool],
+        List[int],
+    ] = defaultdict(list)
+    for tid in moving_set:
+        fi = fid[tid]
+        mc_stacks[(pre_state[tid].pos_4x, face_side[fi], mot[tid], fi in opp_wrap_dir)].append(tid)
+    mc_stack_meta: Dict[int, Tuple[float, float, float]] = {}
+    for grp in mc_stacks.values():
+        if len(grp) < 2:
+            continue
+        mzp = sum(h_pre[i] for i in grp) / len(grp)
+        mzq = sum(h_post[i] for i in grp) / len(grp)
+        if all((h_pre[i] - mzp) * (mzq - h_post[i]) >= -1e-9 for i in grp):
+            for i in grp:
+                dt = (1.0 - s) * (h_pre[i] - mzp) + s * (mzq - h_post[i])
+                z_mid = base_hover + ((1.0 - s) * mzp + s * mzq) * layer_step
+                mc_stack_meta[i] = (z_mid, dt, 0.0)
+
+    arch_scale = 0.62 if opp_wrap_dir else 0.96
+    rot_z_scale = 0.24 if opp_wrap_dir else 0.42
+    th = math.pi * t
+    cos_th = math.cos(th)
+    sin_th = math.sin(th)
+
+    def _eval_face_pt(tid: int, px0: float, py0: float, z_rest: float) -> Vec3:
+        fi = fid[tid]
+        side = face_side[fi]
+        if side == 0:
+            return (px0, py0, z_rest)
+        (a, b, c, dd), (tx, ty) = mot[tid]
+        det = a * dd - b * c
+        px1 = a * px0 + b * py0 + tx
+        py1 = c * px0 + dd * py0 + ty
+        if det == 1:
+            if a == 1 and b == 0 and c == 0 and dd == 1:
+                disp = math.hypot(tx, ty)
+                return (px0 + s * tx, py0 + s * ty, z_rest + side * 0.12 * disp * sin_t)
+            d_inv = (1 - a) * (1 - dd) - b * c
+            cx = ((1 - dd) * tx + b * ty) / d_inv
+            cy = (c * tx + (1 - a) * ty) / d_inv
+            phi = math.atan2(c, a) * s
+            rx, ry = px0 - cx, py0 - cy
+            cp, sp = math.cos(phi), math.sin(phi)
+            rx_r, ry_r = rx * cp - ry * sp, rx * sp + ry * cp
+            r_dist = math.hypot(rx, ry)
+            if tid in mc_stack_meta and r_dist > 1e-6:
+                z_mid, dt, _ = mc_stack_meta[tid]
+                urx, ury = rx_r / r_dist, ry_r / r_dist
+                return (
+                    cx + rx_r + dt * layer_step * sin_th * urx,
+                    cy + ry_r + dt * layer_step * sin_th * ury,
+                    z_mid + side * rot_z_scale * r_dist * sin_t + dt * layer_step * cos_th,
+                )
+            return (cx + rx_r, cy + ry_r, z_rest + side * rot_z_scale * r_dist * sin_t)
+
+        if a + 1 != 0 or c != 0:
+            ux, uy = float(a + 1), float(c)
+        else:
+            ux, uy = float(b), float(dd + 1)
+        um = math.hypot(ux, uy) or 1.0
+        ux, uy = ux / um, uy / um
+        nx, ny = -uy, ux
+        c_line = 0.5 * ((px0 + px1) * nx + (py0 + py1) * ny)
+        sd = (px0 * nx + py0 * ny) - c_line
+        glide = (px1 - px0) * ux + (py1 - py0) * uy
+        fx, fy = px0 - sd * nx, py0 - sd * ny
+        if fi in opp_wrap_dir:
+            ox, oy = opp_wrap_dir[fi]
+            x3 = fx + glide * s * ux + sd * cos_th * nx + abs(sd) * sin_th * 0.45 * ox
+            y3 = fy + glide * s * uy + sd * cos_th * ny + abs(sd) * sin_th * 0.45 * oy
+            z3 = z_rest + side * (0.12 + 0.14 * abs(sd)) * sin_th
+            return (x3, y3, z3)
+        if tid in mc_stack_meta and abs(sd) > 1e-6:
+            z_mid, dt, _ = mc_stack_meta[tid]
+            sign_d = 1.0 if sd >= 0.0 else -1.0
+            n_len = math.hypot(cos_th, arch_scale * sin_th)
+            n_horiz = (-side * sign_d * arch_scale * sin_th) / n_len
+            n_vert = cos_th / n_len
+            x3 = fx + glide * s * ux + (sd * cos_th + dt * layer_step * n_horiz) * nx
+            y3 = fy + glide * s * uy + (sd * cos_th + dt * layer_step * n_horiz) * ny
+            z3 = z_mid + side * abs(sd) * sin_th * arch_scale + dt * layer_step * n_vert
+            return (x3, y3, z3)
+        x3 = fx + glide * s * ux + sd * cos_th * nx
+        y3 = fy + glide * s * uy + sd * cos_th * ny
+        z3 = z_rest + side * abs(sd) * sin_th * arch_scale
+        return (x3, y3, z3)
+
+    # 6. Initialize physical sheet vertices & split pinned crease roots by (h_pre, h_post) before PBD
+    stat_roots: Set[Tuple[int, int]] = {
+        _find((tid, k)) for tid in range(num_tris) if tid not in moving_set for k in range(3)
+    }
+
+    def _vkey(tid: int, k: int) -> Tuple[Tuple[int, int], int, int]:
+        vr = _find((tid, k))
+        if vr in stat_roots:
+            return (vr, h_pre[tid], h_post[tid])
+        return (vr, -1, -1)
+
+    v_tris: Dict[Tuple[Tuple[int, int], int, int], List[Tuple[int, int]]] = defaultdict(list)
+    for tid in moving_set:
+        for k in range(3):
+            v_tris[_vkey(tid, k)].append((tid, k))
+
+    pos: Dict[Tuple[Tuple[int, int], int, int], List[float]] = {}
+    pinned: Set[Tuple[Tuple[int, int], int, int]] = set()
+    for vk, lst in v_tris.items():
+        if vk[1] >= 0:
+            pinned.add(vk)
+            t0, k0 = lst[0]
+            px0, py0 = v_pre_all[t0][k0]
+            pos[vk] = [px0, py0, base_hover + ((1.0 - s) * h_pre[t0] + s * h_post[t0]) * layer_step]
+        else:
+            mov_pts_v: List[Vec3] = [
+                _eval_face_pt(
+                    tid,
+                    v_pre_all[tid][k][0],
+                    v_pre_all[tid][k][1],
+                    base_hover + ((1.0 - s) * h_pre[tid] + s * h_post[tid]) * layer_step,
+                )
+                for tid, k in lst
+            ]
+            pos[vk] = [sum(p[j] for p in mov_pts_v) / len(mov_pts_v) for j in range(3)]
+
+    # 7. Active PBD edge-length + already-folded crease constraints
+    edges: Dict[Tuple[Tuple[Tuple[int, int], int, int], Tuple[Tuple[int, int], int, int]], float] = {}
+    for tid in moving_set:
+        vrs = [_vkey(tid, k) for k in range(3)]
+        v0 = v_pre_all[tid]
+        for k in range(3):
+            a_v, b_v = vrs[k], vrs[(k + 1) % 3]
+            if a_v == b_v or (a_v in pinned and b_v in pinned):
+                continue
+            ek = (a_v, b_v) if a_v < b_v else (b_v, a_v)
+            if ek not in edges:
+                edges[ek] = math.hypot(v0[(k + 1) % 3][0] - v0[k][0], v0[(k + 1) % 3][1] - v0[k][1])
+
+    fold_pairs: Dict[Tuple[Tuple[Tuple[int, int], int, int], Tuple[Tuple[int, int], int, int]], float] = {}
+    for t1, t2 in topo.edges:
+        if pre_state[t1].z != pre_state[t2].z and (t1 in moving_set) and (t2 in moving_set):
+            u1, u2 = unfolded_all[t1], unfolded_all[t2]
+            for k1 in range(3):
+                for k2 in range(3):
+                    if u1[k1] == u2[k2]:
+                        va, vb = _vkey(t1, k1), _vkey(t2, k2)
+                        if va != vb and not (va in pinned and vb in pinned):
+                            ek = (va, vb) if va < vb else (vb, va)
+                            target_d = abs(
+                                ((1.0 - s) * h_pre[t1] + s * h_post[t1])
+                                - ((1.0 - s) * h_pre[t2] + s * h_post[t2])
+                            ) * layer_step
+                            fold_pairs[ek] = max(layer_step * 0.8, target_d)
+
+    edge_list = list(edges.items())
+    fp_list = list(fold_pairs.items())
+    for _ in range(22):
+        for (a_v, b_v), l0 in edge_list:
+            pa, pb = pos[a_v], pos[b_v]
+            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist_l < 1e-9:
+                continue
+            err = (dist_l - l0) / dist_l
+            wa = 0.0 if a_v in pinned else 1.0
+            wb = 0.0 if b_v in pinned else 1.0
+            corr = 0.68 * err / (wa + wb)
+            if wa:
+                pa[0] += dx * corr
+                pa[1] += dy * corr
+                pa[2] += dz * corr
+            if wb:
+                pb[0] -= dx * corr
+                pb[1] -= dy * corr
+                pb[2] -= dz * corr
+        for (a_v, b_v), d_max in fp_list:
+            pa, pb = pos[a_v], pos[b_v]
+            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist_l <= d_max or dist_l < 1e-9:
+                continue
+            err = (dist_l - d_max) / dist_l
+            wa = 0.0 if a_v in pinned else 1.0
+            wb = 0.0 if b_v in pinned else 1.0
+            corr = 0.50 * err / (wa + wb)
+            if wa:
+                pa[0] += dx * corr
+                pa[1] += dy * corr
+                pa[2] += dz * corr
+            if wb:
+                pb[0] -= dx * corr
+                pb[1] -= dy * corr
+                pb[2] -= dz * corr
+
+    # Hover lift keeps all behind-folding faces cleanly above the tabletop Z=0
+    min_z = min((p[2] for p in pos.values()), default=base_hover)
+    hover_lift = max(0.0, 0.05 - min_z)
+
+    mov_pts_by_tid: Dict[int, List[Vec3]] = {}
+    mov_cent_by_tid: Dict[int, Vec3] = {}
+    for tid in moving_set:
+        pts: List[Vec3] = []
+        for k in range(3):
+            p = pos[_vkey(tid, k)]
+            pts.append((p[0], p[1], p[2] + hover_lift))
+        mov_pts_by_tid[tid] = pts
+        mov_cent_by_tid[tid] = (
+            (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0,
+            (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0,
+            (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0,
+        )
+
+    co_stack_groups: Dict[Tuple[Tuple[int, int], Tuple[int, int], int], List[int]] = defaultdict(list)
+    for tid in moving_set:
+        co_stack_groups[(pre_state[tid].pos_4x, post_state[tid].pos_4x, face_side[fid[tid]])].append(tid)
+
+    co_stack_map: Dict[int, int] = {}
+    next_co_stack_id = 0
+    for grp in co_stack_groups.values():
+        if len(grp) < 2:
+            continue
+        glen = float(len(grp))
+        mx_c = sum(mov_cent_by_tid[i][0] for i in grp) / glen
+        my_c = sum(mov_cent_by_tid[i][1] for i in grp) / glen
+        mz_c = sum(mov_cent_by_tid[i][2] for i in grp) / glen
+        if all(
+            math.hypot(mov_cent_by_tid[i][0] - mx_c, mov_cent_by_tid[i][1] - my_c, mov_cent_by_tid[i][2] - mz_c)
+            < 0.25
+            for i in grp
+        ):
+            cid = next_co_stack_id
+            next_co_stack_id += 1
+            for i in grp:
+                co_stack_map[i] = cid
+
+    out_verts = []
+    out_passes = []
+    out_ranks = []
+    out_normals = []
+    out_plane_offsets: List[Optional[float]] = []
+    out_co_stacks: List[Optional[int]] = []
+    mov_pts = []
+    for tid in range(num_tris):
+        z_eff = (1.0 - s) * h_pre[tid] + s * h_post[tid]
+        if tid not in moving_set:
+            # Stationary triangles keep exact per-stack local heights (never averaged across stacks)
+            z_stat = base_hover + hover_lift + z_eff * layer_step
+            pts = [(px0, py0, z_stat) for px0, py0 in v_pre_all[tid]]
+            out_verts.append(pts)
+            out_passes.append(1)
+            out_ranks.append(z_eff)
+            out_normals.append((0.0, 0.0, 1.0))
+            out_plane_offsets.append(z_stat)
+            out_co_stacks.append(None)
+        else:
+            pts = mov_pts_by_tid[tid]
+            out_verts.append(pts)
+            out_passes.append(0 if face_side[fid[tid]] < 0 else 2)
+            out_ranks.append(z_eff)
+            out_normals.append(None)
+            out_plane_offsets.append(None)
+            out_co_stacks.append(co_stack_map.get(tid))
+            mov_pts.extend(pts)
+
+    return out_verts, out_passes, out_ranks, out_normals, out_plane_offsets, out_co_stacks, mov_pts
+
+
 def build_step_3d_scene(
     design: PuzzleDesign,
     pre_state: Sequence[TriangleState],
@@ -373,12 +830,17 @@ def build_step_3d_scene(
         post_by_pos[ts.pos_4x].append(ts)
 
     above_direct: Set[int] = set()
+    below_direct: Set[int] = set()
     for tid in moving_set:
         mts = post_state[tid]
         m_zp = _z_post(mts)
         for other in post_by_pos[mts.pos_4x]:
-            if other.tri_id not in moving_set and _z_post(other) > m_zp:
-                above_direct.add(other.tri_id)
+            if other.tri_id not in moving_set:
+                oz = _z_post(other)
+                if oz > m_zp:
+                    above_direct.add(other.tri_id)
+                elif oz < m_zp:
+                    below_direct.add(other.tri_id)
 
     # Identify stationary triangles physically edge-connected to `moving_set` along the hinge
     topo = get_topology(n * subgrid)
@@ -401,11 +863,10 @@ def build_step_3d_scene(
         while stack:
             cur = stack.pop()
             cur_zp = _z_pre(pre_state[cur])
-            cur_zq = _z_post(post_state[cur])
             for nb, _ in topo.adj[cur]:
                 if nb in moving_set or nb in lifted_pocket_set:
                     continue
-                if _z_pre(pre_state[nb]) == cur_zp and _z_post(post_state[nb]) == cur_zq:
+                if _z_pre(pre_state[nb]) == cur_zp:
                     lifted_pocket_set.add(nb)
                     stack.append(nb)
 
@@ -478,28 +939,37 @@ def build_step_3d_scene(
                         anchor_xs.append(_gx(vx))
                         anchor_ys.append(_gy(vy))
         if anchor_xs and anchor_ys:
-            span_x = max(anchor_xs) - min(anchor_xs)
-            span_y = max(anchor_ys) - min(anchor_ys)
-            if span_y <= span_x * 0.35:
-                # Horizontal anchor crease (pick most frequent y value)
-                best_y = max(set(anchor_ys), key=anchor_ys.count)
+            r_xs = [round(qx, 3) for qx in anchor_xs]
+            r_ys = [round(qy, 3) for qy in anchor_ys]
+            best_y = max(set(r_ys), key=r_ys.count)
+            cnt_y = r_ys.count(best_y)
+            best_x = max(set(r_xs), key=r_xs.count)
+            cnt_x = r_xs.count(best_x)
+            best_diag: Optional[Tuple[int, float, int]] = None  # (count, c, sign)
+            for sgn in (1, -1):
+                keys = [round(qx + sgn * qy, 3) for qx, qy in zip(r_xs, r_ys)]
+                c_mode = max(set(keys), key=keys.count)
+                cnt = keys.count(c_mode)
+                if best_diag is None or cnt > best_diag[0]:
+                    best_diag = (cnt, c_mode, sgn)
+
+            if best_diag is not None and best_diag[0] > max(cnt_y, cnt_x) and best_diag[0] >= 3:
+                _, c_val, sgn = best_diag
+                # Points on x + sgn*y = c
+                lifted_anchor_line = ((c_val, 0.0), (c_val - sgn * 1.0, 1.0))
+            elif cnt_y >= cnt_x and cnt_y >= 3:
                 lifted_anchor_edge = ("H", best_y)
-            elif span_x <= span_y * 0.35:
-                best_x = max(set(anchor_xs), key=anchor_xs.count)
+            elif cnt_x >= 3:
                 lifted_anchor_edge = ("V", best_x)
             else:
-                # Diagonal (45°) anchor crease, e.g. a corner flap folded behind along x + y = c.
-                # Shared hinge vertices form a sawtooth around the crease, so take the most common
-                # x - y (or x + y) value as the crease line.
-                best: Optional[Tuple[int, float, int]] = None  # (count, c, sign)
-                for sgn in (1, -1):
-                    keys = [round(qx + sgn * qy, 3) for qx, qy in zip(anchor_xs, anchor_ys)]
-                    c_mode = max(set(keys), key=keys.count)
-                    if best is None or keys.count(c_mode) > best[0]:
-                        best = (keys.count(c_mode), c_mode, sgn)
-                if best is not None and best[0] >= 3:
-                    _, c_val, sgn = best
-                    # Points on x + sgn*y = c
+                span_x = max(anchor_xs) - min(anchor_xs)
+                span_y = max(anchor_ys) - min(anchor_ys)
+                if span_y <= span_x * 0.35:
+                    lifted_anchor_edge = ("H", best_y)
+                elif span_x <= span_y * 0.35:
+                    lifted_anchor_edge = ("V", best_x)
+                elif best_diag is not None and best_diag[0] >= 3:
+                    _, c_val, sgn = best_diag
                     lifted_anchor_line = ((c_val, 0.0), (c_val - sgn * 1.0, 1.0))
 
     # An inside-reverse only opens the outer layers locally around the reversed corner; a hinged
@@ -516,24 +986,109 @@ def build_step_3d_scene(
                 ))
     local_lift_radius = 1.6
 
-    # Paper cannot pass through paper: every stationary layer stacked ABOVE a lifted layer rides
-    # up with it (same lift field + its own stacking offset), so lifted sheets never poke through.
-    if lifted_pocket_set:
-        pre_by_pos: Dict[Tuple[int, int], List[TriangleState]] = defaultdict(list)
-        for ts in pre_state:
-            pre_by_pos[ts.pos_4x].append(ts)
-        for tid in list(lifted_pocket_set):
-            tz = _z_pre(pre_state[tid])
-            for other in pre_by_pos[pre_state[tid].pos_4x]:
-                if other.tri_id not in moving_set and _z_pre(other) > tz:
-                    lifted_pocket_set.add(other.tri_id)
+    # Paper cannot pass through paper: stationary layers stacked above a lifted pocket ride up
+    # with it unless blocked (below_direct, or flat non-pocket sheets attached to moving_set),
+    # and any unlifted upper layer pins the lifted pocket down via `pin_dist`.
+    pin_dist: Optional[float] = None
+    pre_by_pos: Dict[Tuple[int, int], List[TriangleState]] = defaultdict(list)
+    for ts in pre_state:
+        pre_by_pos[ts.pos_4x].append(ts)
 
+    if lifted_pocket_set:
+
+        comp_of: Dict[int, int] = {}
+        comp_tris: List[Set[int]] = []
+        for ts in pre_state:
+            tid0 = ts.tri_id
+            if tid0 in moving_set or tid0 in comp_of:
+                continue
+            cid = len(comp_tris)
+            z0 = _z_pre(ts)
+            c_set = {tid0}
+            comp_of[tid0] = cid
+            stk_c = [tid0]
+            while stk_c:
+                u = stk_c.pop()
+                for nb, _ in topo.adj[u]:
+                    if nb not in moving_set and nb not in comp_of and _z_pre(pre_state[nb]) == z0:
+                        comp_of[nb] = cid
+                        c_set.add(nb)
+                        stk_c.append(nb)
+            comp_tris.append(c_set)
+
+        blocked_comps: Set[int] = set()
+        for cid, c_set in enumerate(comp_tris):
+            if c_set & below_direct:
+                blocked_comps.add(cid)
+            elif not (c_set & lifted_pocket_set):
+                if any(
+                    nb in moving_set and _z_pre(pre_state[nb]) == _z_pre(pre_state[u])
+                    for u in c_set
+                    for nb, _ in topo.adj[u]
+                ):
+                    blocked_comps.add(cid)
+
+        # Propagate blocked status downward: layers directly beneath a blocked non-lifted component stay blocked
+        blk_changed = True
+        while blk_changed:
+            blk_changed = False
+            for cid in list(blocked_comps):
+                for u in comp_tris[cid]:
+                    uz = _z_pre(pre_state[u])
+                    for other in pre_by_pos[pre_state[u].pos_4x]:
+                        ocid = comp_of.get(other.tri_id)
+                        if (
+                            ocid is not None
+                            and ocid not in blocked_comps
+                            and _z_pre(other) < uz
+                            and not (comp_tris[ocid] & lifted_pocket_set)
+                        ):
+                            blocked_comps.add(ocid)
+                            blk_changed = True
+
+        changed = True
+        while changed:
+            changed = False
+            for tid in list(lifted_pocket_set):
+                tz = _z_pre(pre_state[tid])
+                for other in pre_by_pos[pre_state[tid].pos_4x]:
+                    ocid = comp_of.get(other.tri_id)
+                    if (
+                        ocid is not None
+                        and ocid not in blocked_comps
+                        and other.tri_id not in lifted_pocket_set
+                        and _z_pre(other) > tz
+                    ):
+                        for cand in comp_tris[ocid]:
+                            lifted_pocket_set.add(cand)
+                        changed = True
+
+        if hinge is not None:
+            ha_p, hb_p = hinge
+            for tid in lifted_pocket_set:
+                tz = _z_pre(pre_state[tid])
+                if any(
+                    other.tri_id not in moving_set
+                    and other.tri_id not in lifted_pocket_set
+                    and _z_pre(other) > tz
+                    for other in pre_by_pos[pre_state[tid].pos_4x]
+                ):
+                    for vx, vy in pre_state[tid].verts_2x:
+                        d_p = abs(_project_point_to_line(_gx(vx), _gy(vy), ha_p, hb_p)[2])
+                        if pin_dist is None or d_p < pin_dist:
+                            pin_dist = d_p
+
+    # Smooth late ramp from pre-fold rank (t <= 0.5) to post-fold rank (t >= 0.88)
+    u_late = min(1.0, max(0.0, (t - 0.5) / 0.38))
+    s_late = u_late * u_late * (3.0 - 2.0 * u_late)
+
+    peel_curve = ((sin_t ** 0.7) if t <= 0.5 else (1.0 - s_late)) if sin_t > 0.0 else 0.0
     if not lifted_pocket_set:
         peel_amp = 0.0
     elif step.fold_type == "inside_reverse":
-        peel_amp = 0.55 * sin_t
+        peel_amp = 0.55 * peel_curve
     else:
-        peel_amp = (1.15 if step.fold_type == "weave_tuck" else 0.95) * sin_t
+        peel_amp = (1.15 if step.fold_type == "weave_tuck" else 0.95) * peel_curve
 
     max_reach = 0.0
     if is_hinged_fold and hinge is not None and moving_set:
@@ -545,15 +1100,12 @@ def build_step_3d_scene(
                     max_reach = abs(sd)
     arch_z_scale = 0.65 if max_reach > 1.8 else 0.78
 
-    # Exact hinge Z for each active pre_z layer
-    def _layer_z(active_pre_z: float) -> float:
-        return base_hover + active_pre_z * layer_step
+    # Exact resting Z interpolating smoothly from local pre-fold stack rank to post-fold rank
+    def _layer_z(active_rank: float) -> float:
+        return base_hover + active_rank * layer_step
 
-    def _rest_z(zp_val: int, zq_val: int) -> float:
-        # Resting layer height eases from the pre-fold stack slot to the post-fold one, so the
-        # flap lands exactly in its final layer order (and layers it slides under rise by the
-        # paper thickness) instead of keeping its starting height.
-        return _layer_z((1.0 - s) * zp_val + s * zq_val)
+    def _rest_z(zp_val: float, zq_val: float) -> float:
+        return _layer_z((1.0 - s_late) * zp_val + s_late * zq_val)
 
     # Detect "inner pocket" moving triangles (e.g., TL in Pinwheel Step 4): moving triangles at the
     # same z-layer as `lifted_pocket_set` that are physically edge-connected to `lifted_pocket_set`.
@@ -578,24 +1130,6 @@ def build_step_3d_scene(
                     inner_pocket_mov.add(nb)
                     stack.append(nb)
 
-    # Helper functions for exact 3D positions of moving flap and lifted pocket flap
-    def _eval_moving_pt(px: float, py: float, zp_val: int, zq_val: int) -> Vec3:
-        assert hinge is not None
-        ha, hb = hinge
-        z_hinge = _rest_z(zp_val, zq_val)
-        theta = math.pi * t
-        cos_th = math.cos(theta)
-        sin_th = math.sin(theta)
-        layer_n_off_base = (zp_val - max_z_all * 0.5) * 0.012 * sin_th
-        fx, fy, sdist, nx, ny = _project_point_to_line(px, py, ha, hb)
-        sign_d = 1.0 if sdist >= 0.0 else -1.0
-        dist_w = min(1.0, abs(sdist) * 2.0)
-        loff = layer_n_off_base * dist_w
-        x3 = fx + (sdist * cos_th) * nx + loff * (-sign_d * sin_th) * nx
-        y3 = fy + (sdist * cos_th) * ny + loff * (-sign_d * sin_th) * ny
-        z3 = max(0.03, z_hinge + abs(sdist) * sin_th * arch_z_scale + loff * cos_th)
-        return (x3, y3, z3)
-
     def _eval_lifted_pt(px: float, py: float, zp_val: int, zq_val: int) -> Vec3:
         assert hinge is not None
         ha, hb = hinge
@@ -605,22 +1139,144 @@ def build_step_3d_scene(
                 akind, aval = lifted_anchor_edge
                 d_anchor = abs(py - aval) if akind == "H" else abs(px - aval)
                 _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
-                mouth_bias = max(0.35, 1.0 - 0.55 * (abs(sdist_h) / peel_max_dist))
+                if pin_dist is not None and pin_dist > 1e-6:
+                    u_pin = max(0.0, 1.0 - abs(sdist_h) / pin_dist)
+                    mouth_bias = u_pin * u_pin * (3.0 - 2.0 * u_pin)
+                else:
+                    mouth_bias = max(0.35, 1.0 - 0.55 * (abs(sdist_h) / peel_max_dist))
                 z3 += peel_amp * min(1.2, d_anchor / 1.4) * mouth_bias
             elif lifted_anchor_line is not None:
                 d_anchor = abs(_project_point_to_line(px, py, lifted_anchor_line[0], lifted_anchor_line[1])[2])
                 _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
-                mouth_bias = max(0.35, 1.0 - 0.55 * (abs(sdist_h) / peel_max_dist))
+                if pin_dist is not None and pin_dist > 1e-6:
+                    u_pin = max(0.0, 1.0 - abs(sdist_h) / pin_dist)
+                    mouth_bias = u_pin * u_pin * (3.0 - 2.0 * u_pin)
+                else:
+                    mouth_bias = max(0.35, 1.0 - 0.55 * (abs(sdist_h) / peel_max_dist))
                 z3 += peel_amp * min(1.2, d_anchor / 1.4) * mouth_bias
             elif local_lift_pts:
                 d_min = min(math.hypot(px - lx, py - ly) for lx, ly in local_lift_pts)
                 u = max(0.0, 1.0 - d_min / local_lift_radius)
-                z3 += peel_amp * u * u * (3.0 - 2.0 * u)
+                _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
+                u_h = min(1.0, abs(sdist_h) / 0.5)
+                hinge_w = u_h * u_h * (3.0 - 2.0 * u_h)
+                z3 += peel_amp * u * u * (3.0 - 2.0 * u) * hinge_w
             else:
                 _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
                 mouth_factor = max(0.18, 1.0 - 0.72 * (abs(sdist_h) / peel_max_dist))
                 z3 += peel_amp * mouth_factor
         return (px, py, z3)
+
+    # Late-fold pocket clearance scalar so tucked flaps remain below the pocket roof during late fold
+    theta = math.pi * t
+    cos_th = math.cos(theta)
+    sin_th = math.sin(theta)
+    arch_alpha = 1.0
+    if is_hinged_fold and hinge is not None and lifted_pocket_set and t > 0.68 and sin_th > 1e-6:
+        ha_l, hb_l = hinge
+        stat_c_z: Dict[int, float] = {}
+        for ts_s in pre_state:
+            s_tid = ts_s.tri_id
+            if s_tid in moving_set:
+                continue
+            szp, szq = h_pre[s_tid], h_post[s_tid]
+            if s_tid in lifted_pocket_set and peel_amp > 0.0:
+                stat_c_z[s_tid] = sum(_eval_lifted_pt(_gx(vx), _gy(vy), szp, szq)[2] for vx, vy in ts_s.verts_2x) / 3.0
+            else:
+                stat_c_z[s_tid] = _rest_z(szp, szq)
+        raw_alpha = 1.0
+        for m_tid in moving_set:
+            if m_tid in inner_pocket_mov and peel_amp > 1e-6:
+                continue
+            m_post = post_state[m_tid]
+            m_zp, m_zq = h_pre[m_tid], h_post[m_tid]
+            base_mov_z = _rest_z(m_zp, m_zq)
+            max_sd = max(abs(_project_point_to_line(_gx(vx), _gy(vy), ha_l, hb_l)[2]) for vx, vy in pre_state[m_tid].verts_2x)
+            max_arch = max_sd * sin_th * arch_z_scale
+            if max_arch <= 1e-6:
+                continue
+            for other in post_by_pos[m_post.pos_4x]:
+                o_tid = other.tri_id
+                if o_tid in stat_c_z and _z_post(other) > _z_post(m_post):
+                    allowed = max(0.0, (stat_c_z[o_tid] - 0.25 * layer_step - base_mov_z) / max_arch)
+                    if allowed < raw_alpha:
+                        raw_alpha = allowed
+        u_clamp = min(1.0, max(0.0, (t - 0.68) / 0.20))
+        w_clamp = u_clamp * u_clamp * (3.0 - 2.0 * u_clamp)
+        arch_alpha = (1.0 - w_clamp) + w_clamp * raw_alpha
+
+    # Group non-inner-pocket moving triangles by pre-fold stack to rotate multi-layer flaps
+    # purely along their true surface normal N(theta) with zero tangential shear.
+    mov_pre_stacks: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    mov_stack_meta: Dict[int, Tuple[float, float, float]] = {}
+    if is_hinged_fold and hinge is not None:
+        for tid in moving_set:
+            if tid not in inner_pocket_mov:
+                mov_pre_stacks[pre_state[tid].pos_4x].append(tid)
+        for grp in mov_pre_stacks.values():
+            if len(grp) < 2:
+                continue
+            mean_zp = sum(h_pre[i] for i in grp) / len(grp)
+            mean_zq = sum(h_post[i] for i in grp) / len(grp)
+            if all((h_pre[i] - mean_zp) * (mean_zq - h_post[i]) >= -1e-9 for i in grp):
+                max_abs_d = max(
+                    max(abs(h_pre[i] - mean_zp), abs(mean_zq - h_post[i])) for i in grp
+                )
+                xy_sep = min(layer_step, 0.14 / max(0.5, max_abs_d))
+                z_mid = _rest_z(mean_zp, mean_zq)
+                for i in grp:
+                    d0 = h_pre[i] - mean_zp
+                    d1 = mean_zq - h_post[i]
+                    dt = (1.0 - s_late) * d0 + s_late * d1
+                    mov_stack_meta[i] = (z_mid, dt, xy_sep)
+
+    # Hinge normal vector for computing tilted plane_normal N(theta)
+    hinge_n: Vec2 = (0.0, 1.0)
+    hinge_mov_sign: float = 1.0
+    if hinge is not None:
+        ha, hb = hinge
+        _, _, _, hinge_nx, hinge_ny = _project_point_to_line(pre_cx, pre_cy, ha, hb)
+        hinge_n = (hinge_nx, hinge_ny)
+        non_ip_sds = [
+            _project_point_to_line(_gx(vx), _gy(vy), ha, hb)[2]
+            for tid in moving_set
+            if tid not in inner_pocket_mov
+            for vx, vy in pre_state[tid].verts_2x
+        ]
+        avg_sd = sum(non_ip_sds) / len(non_ip_sds) if non_ip_sds else 0.0
+        hinge_mov_sign = 1.0 if avg_sd >= 0.0 else -1.0
+
+    eff_arch_z = arch_z_scale * arch_alpha
+    n_len_h = math.hypot(cos_th, eff_arch_z * sin_th)
+    mov_plane_normal: Vec3 = (
+        (-hinge_mov_sign * eff_arch_z * sin_th / n_len_h) * hinge_n[0],
+        (-hinge_mov_sign * eff_arch_z * sin_th / n_len_h) * hinge_n[1],
+        cos_th / n_len_h,
+    )
+
+    # Exact 3D positions of single-layer and rigidly stacked moving flaps
+    def _eval_moving_pt_single(px: float, py: float, zp_val: float, zq_val: float) -> Vec3:
+        assert hinge is not None
+        ha, hb = hinge
+        z_hinge = _rest_z(zp_val, zq_val)
+        fx, fy, sdist, nx, ny = _project_point_to_line(px, py, ha, hb)
+        x3 = fx + (sdist * cos_th) * nx
+        y3 = fy + (sdist * cos_th) * ny
+        z3 = max(0.03, z_hinge + abs(sdist) * sin_th * eff_arch_z)
+        return (x3, y3, z3)
+
+    def _eval_moving_pt_stacked(px: float, py: float, z_mid: float, dt: float, xy_sep: float) -> Vec3:
+        assert hinge is not None
+        ha, hb = hinge
+        fx, fy, sdist, nx, ny = _project_point_to_line(px, py, ha, hb)
+        sign_d = hinge_mov_sign
+        n_horiz = (-sign_d * eff_arch_z * sin_th) / n_len_h
+        n_vert = cos_th / n_len_h
+        xy_w = 0.0 if abs(sdist) < 1e-9 else 1.0
+        x3 = fx + (sdist * cos_th + dt * xy_sep * n_horiz * xy_w) * nx
+        y3 = fy + (sdist * cos_th + dt * xy_sep * n_horiz * xy_w) * ny
+        z3 = max(0.03, z_mid + abs(sdist) * sin_th * eff_arch_z + dt * layer_step * n_vert)
+        return (x3, y3, z3)
 
     # Corner intersection of `hinge` and `lifted_anchor_edge` (for inner pocket vector sum)
     pocket_corner_2d: Optional[Vec2] = None
@@ -634,11 +1290,39 @@ def build_step_3d_scene(
             u_int = (aval - ha[0]) / (hb[0] - ha[0])
             pocket_corner_2d = (aval, ha[1] + u_int * (hb[1] - ha[1]))
 
+    mc_verts: Optional[List[List[Vec3]]] = None
+    mc_passes: Optional[List[int]] = None
+    mc_ranks: Optional[List[float]] = None
+    mc_normals: Optional[List[Optional[Vec3]]] = None
+    mc_plane_offsets: Optional[List[Optional[float]]] = None
+    mc_co_stacks: Optional[List[Optional[int]]] = None
+    if not (is_hinged_fold and hinge is not None):
+        mc_verts, mc_passes, mc_ranks, mc_normals, mc_plane_offsets, mc_co_stacks, mov_3d_pts_mc = _solve_multi_crease_3d(
+            design,
+            pre_state,
+            post_state,
+            step,
+            moving_set,
+            h_pre,
+            h_post,
+            _gx,
+            _gy,
+            _z_post,
+            t,
+            s,
+            sin_t,
+            layer_step,
+            base_hover,
+        )
+    else:
+        mov_3d_pts_mc = []
+
     tris_3d: List[Tri3D] = []
     lift_pts: List[Vec3] = []
     pre_v_to_3d: Dict[Tuple[int, int], Vec3] = {}
-    mov_3d_pts: List[Vec3] = []
+    mov_3d_pts: List[Vec3] = list(mov_3d_pts_mc)
     tuck_zone_pts: List[Vec3] = []
+    is_flat = sin_t < 1e-4
 
     for ts_pre in pre_state:
         tid = ts_pre.tri_id
@@ -648,7 +1332,6 @@ def build_step_3d_scene(
         is_lifted = (tid in lifted_pocket_set) or is_inner_pocket
 
         v_pre_g = [(_gx(vx), _gy(vy)) for vx, vy in ts_pre.verts_2x]
-        v_post_g = [(_gx(vx), _gy(vy)) for vx, vy in ts_post.verts_2x]
 
         e1x, e1y = v_pre_g[1][0] - v_pre_g[0][0], v_pre_g[1][1] - v_pre_g[0][1]
         e2x, e2y = v_pre_g[2][0] - v_pre_g[0][0], v_pre_g[2][1] - v_pre_g[0][1]
@@ -656,8 +1339,15 @@ def build_step_3d_scene(
 
         zp = h_pre[tid]
         zq = h_post[tid]
+        z_rest_sort = (1.0 - s_late) * float(zp) + s_late * float(zq)
 
         verts_3d_list: List[Vec3] = []
+        draw_pass = 1
+        stack_rank = float(zp)
+        plane_normal: Optional[Vec3] = (0.0, 0.0, 1.0)
+        plane_offset: Optional[float] = None
+        co_stack_id: Optional[int] = None
+
         if is_hinged_fold and hinge is not None:
             ha, hb = hinge
             if is_inner_pocket and pocket_corner_2d is not None and lifted_anchor_edge is not None:
@@ -671,17 +1361,73 @@ def build_step_3d_scene(
                     p_lift = _eval_lifted_pt(hx, hy, zp, zq)
                     # Point projected onto `lifted_anchor_edge` -> follows folding CL edge
                     ax, ay = (px, aval) if akind == "H" else (aval, py)
-                    p_mov = _eval_moving_pt(ax, ay, zp, zq)
+                    p_mov = _eval_moving_pt_single(ax, ay, zp, zq)
                     verts_3d_list.append((
                         p_mov[0] + p_lift[0] - pc[0],
                         p_mov[1] + p_lift[1] - pc[1],
                         max(0.03, p_mov[2] + p_lift[2] - pc[2]),
                     ))
-                z_sort = float(zp) + 2.6
+                z_sort = z_rest_sort + (1.0 - s_late) * 2.6
+                if is_flat:
+                    draw_pass = 1
+                    stack_rank = float(zq if t >= 0.5 else zp)
+                    plane_normal = (0.0, 0.0, 1.0)
+                    plane_offset = _layer_z(stack_rank)
+                else:
+                    draw_pass = 3
+                    stack_rank = z_rest_sort
+                    plane_normal = None
+                    plane_offset = None
             elif is_mov:
-                for px, py in v_pre_g:
-                    verts_3d_list.append(_eval_moving_pt(px, py, zp, zq))
-                z_sort = float(zp) + 0.5
+                if tid in mov_stack_meta:
+                    z_mid, dt, xy_sep = mov_stack_meta[tid]
+                    for px, py in v_pre_g:
+                        verts_3d_list.append(_eval_moving_pt_stacked(px, py, z_mid, dt, xy_sep))
+                    if is_flat:
+                        stack_rank = float(zq if t >= 0.5 else zp)
+                        plane_normal = (0.0, 0.0, 1.0)
+                        plane_offset = _layer_z(stack_rank)
+                    else:
+                        stack_rank = dt
+                        touches_hinge = any(
+                            abs(_project_point_to_line(px, py, ha, hb)[2]) < 1e-6
+                            for px, py in v_pre_g
+                        )
+                        if touches_hinge:
+                            cr = _v_cross(
+                                _v_sub(verts_3d_list[1], verts_3d_list[0]),
+                                _v_sub(verts_3d_list[2], verts_3d_list[0]),
+                            )
+                            c_len = math.sqrt(_v_dot(cr, cr))
+                            if c_len > 1e-9:
+                                tn = (cr[0] / c_len, cr[1] / c_len, cr[2] / c_len)
+                                if _v_dot(tn, mov_plane_normal) < 0.0:
+                                    tn = (-tn[0], -tn[1], -tn[2])
+                                plane_normal = tn
+                            else:
+                                plane_normal = mov_plane_normal
+                        else:
+                            plane_normal = mov_plane_normal
+                        plane_offset = z_mid * mov_plane_normal[2] + dt * layer_step
+                else:
+                    for px, py in v_pre_g:
+                        verts_3d_list.append(_eval_moving_pt_single(px, py, zp, zq))
+                    if is_flat:
+                        stack_rank = float(zq if t >= 0.5 else zp)
+                        plane_normal = (0.0, 0.0, 1.0)
+                        plane_offset = _layer_z(stack_rank)
+                    else:
+                        stack_rank = z_rest_sort
+                        # Non-flipping multi-layer stacks (e.g. inside_reverse) offset in +Z, not N(theta)
+                        is_multi_unflipped = len(mov_pre_stacks.get(ts_pre.pos_4x, ())) >= 2
+                        if is_multi_unflipped:
+                            plane_normal = None
+                            plane_offset = None
+                        else:
+                            plane_normal = mov_plane_normal
+                            plane_offset = _rest_z(zp, zq) * mov_plane_normal[2]
+                z_sort = z_rest_sort + (1.0 - s_late) * 0.5
+                draw_pass = 1 if is_flat else 2
                 mov_3d_pts.extend(verts_3d_list)
             else:
                 z_base = _rest_z(zp, zq)
@@ -690,7 +1436,29 @@ def build_step_3d_scene(
                         verts_3d_list.append(_eval_lifted_pt(px, py, zp, zq))
                     else:
                         verts_3d_list.append((px, py, z_base))
-                z_sort = float(zp) + (2.5 if is_lifted and peel_amp > 0.0 else 0.0)
+                z_sort = z_rest_sort + (1.0 - s_late) * (2.5 if is_lifted and peel_amp > 0.0 else 0.0)
+                if is_flat:
+                    draw_pass = 1
+                    stack_rank = float(zq if t >= 0.5 else zp)
+                    plane_normal = (0.0, 0.0, 1.0)
+                    plane_offset = _layer_z(stack_rank)
+                else:
+                    draw_pass = 4 if (is_lifted or tid in above_direct) else 1
+                    stack_rank = z_rest_sort
+                    if is_lifted and peel_amp > 0.0 and step.fold_type != "inside_reverse":
+                        e1l = _v_sub(verts_3d_list[1], verts_3d_list[0])
+                        e2l = _v_sub(verts_3d_list[2], verts_3d_list[0])
+                        lnrm = _v_norm(_v_cross(e1l, e2l))
+                        if lnrm[2] < 0.0:
+                            lnrm = (-lnrm[0], -lnrm[1], -lnrm[2])
+                        plane_normal = lnrm
+                        plane_offset = None
+                    elif is_lifted and peel_amp > 0.0:
+                        plane_normal = None
+                        plane_offset = None
+                    else:
+                        plane_normal = (0.0, 0.0, 1.0)
+                        plane_offset = z_base
                 if is_lifted and peel_amp > 0.0:
                     cx3 = sum(p[0] for p in verts_3d_list) / 3.0
                     cy3 = sum(p[1] for p in verts_3d_list) / 3.0
@@ -699,29 +1467,21 @@ def build_step_3d_scene(
                     if tid in above_direct:
                         tuck_zone_pts.append((cx3, cy3, z_base + 0.25))
         else:
-            # Multi-crease watertight kinematic interpolation (miter_squash, squash, twist, waterbomb, sink, cp_collapse)
-            z_eff = (1.0 - s) * zp + s * zq
-            z_base = base_hover + z_eff * layer_step
-            arch_dir = -1.0 if (step.fold_type == "sink") else 1.0
-            for k in range(3):
-                px0, py0 = v_pre_g[k]
-                px1, py1 = v_post_g[k]
-                x3 = (1.0 - s) * px0 + s * px1
-                y3 = (1.0 - s) * py0 + s * py1
-                disp = math.hypot(px1 - px0, py1 - py0)
-                ridge_h = arch_dir * 0.36 * disp * sin_t
-                if step.fold_type == "twist" and disp > 0.05:
-                    ridge_h += 0.14 * sin_t
-                if disp > 0.15 and max_z_all > 1:
-                    ux_d, uy_d = (px1 - px0) / disp, (py1 - py0) / disp
-                    off = (zp - max_z_all * 0.5) * 0.016 * sin_t
-                    x3 += ux_d * off
-                    y3 += uy_d * off
-                z3 = max(0.03, z_base + ridge_h)
-                verts_3d_list.append((x3, y3, z3))
-            z_sort = z_eff
-            if is_mov:
-                mov_3d_pts.extend(verts_3d_list)
+            assert (
+                mc_verts is not None
+                and mc_passes is not None
+                and mc_ranks is not None
+                and mc_normals is not None
+                and mc_plane_offsets is not None
+                and mc_co_stacks is not None
+            )
+            verts_3d_list = mc_verts[tid]
+            draw_pass = mc_passes[tid]
+            stack_rank = mc_ranks[tid]
+            plane_normal = mc_normals[tid]
+            plane_offset = mc_plane_offsets[tid]
+            co_stack_id = mc_co_stacks[tid]
+            z_sort = stack_rank
 
         for k in range(3):
             vk = (int(round(v_pre_g[k][0] * 4)), int(round(v_pre_g[k][1] * 4)))
@@ -740,6 +1500,11 @@ def build_step_3d_scene(
                 is_lifted_pocket=is_lifted,
                 z_sort_layer=z_sort,
                 border_edges=edge_flags[tid],
+                draw_pass=draw_pass,
+                stack_rank=stack_rank,
+                plane_normal=plane_normal,
+                plane_offset=plane_offset,
+                co_stack_id=co_stack_id,
             )
         )
 
@@ -831,13 +1596,49 @@ def build_step_3d_scene(
     # Build 3D curved motion/tuck arrow aiming RIGHT INTO the open lifted pocket!
     motion_arc_3d: Optional[List[Vec3]] = None
     if step.fold_type == "twist":
-        cx_tw = sum(p[0] for p in mov_3d_pts) / len(mov_3d_pts) if mov_3d_pts else n * 0.5
-        cy_tw = sum(p[1] for p in mov_3d_pts) / len(mov_3d_pts) if mov_3d_pts else n * 0.5
+        cp_tw = step.compound_params or {}
+        if "c0" in cp_tw and "c1" in cp_tw:
+            from .engine import _d4_apply_pt_f
+
+            mid_tw = 0.5 * (float(cp_tw["c0"]) + float(cp_tw["c1"]))  # type: ignore[arg-type]
+            cx_tw_sim, cy_tw_sim = _d4_apply_pt_f(
+                mid_tw,
+                mid_tw,
+                float(n * subgrid),
+                bool(cp_tw.get("transpose", False)),
+                bool(cp_tw.get("flip_x", False)),
+                bool(cp_tw.get("flip_y", False)),
+            )
+            cx_tw = (float(n) - cx_tw_sim / subgrid) if underside_view else (cx_tw_sim / subgrid)
+            cy_tw = cy_tw_sim / subgrid
+        else:
+            cx_tw = sum(p[0] for p in mov_3d_pts) / len(mov_3d_pts) if mov_3d_pts else n * 0.5
+            cy_tw = sum(p[1] for p in mov_3d_pts) / len(mov_3d_pts) if mov_3d_pts else n * 0.5
         max_z_tw = max((p[2] for p in mov_3d_pts), default=0.5)
         rad_tw = max(0.55, n * 0.12)
+        cross_sum = 0.0
+        for tid in moving_set:
+            px = sum(_gx(vx) for vx, _ in pre_state[tid].verts_2x) / 3.0 - cx_tw
+            py = sum(_gy(vy) for _, vy in pre_state[tid].verts_2x) / 3.0 - cy_tw
+            qx = sum(_gx(vx) for vx, _ in post_state[tid].verts_2x) / 3.0 - cx_tw
+            qy = sum(_gy(vy) for _, vy in post_state[tid].verts_2x) / 3.0 - cy_tw
+            cross_sum += px * qy - py * qx
+        if abs(cross_sum) > 1e-6:
+            is_cw = cross_sum > 0.0
+        else:
+            parity = (
+                bool(cp_tw.get("transpose", False))
+                ^ bool(cp_tw.get("flip_x", False))
+                ^ bool(cp_tw.get("flip_y", False))
+            )
+            is_cw = not parity
+            if underside_view:
+                is_cw = not is_cw
+        start_deg = -140.0 if is_cw else -40.0
+        sweep_deg = 135.0 if is_cw else -135.0
         arc_pts = []
         for k in range(19):
-            ang = math.radians(-140.0 + 135.0 * (k / 18.0))
+            ang = math.radians(start_deg + sweep_deg * (k / 18.0))
             arc_pts.append((cx_tw + rad_tw * math.cos(ang), cy_tw + rad_tw * math.sin(ang), max_z_tw + 0.35))
         motion_arc_3d = arc_pts
     elif moving_set and math.hypot(mdx, mdy) > 0.18:
@@ -1041,6 +1842,303 @@ def _draw_curved_3d_arrow(
     draw.polygon([tip, left, right], fill=color)
 
 
+def _clip_poly_halfplane(
+    poly: List[Tuple[float, float]], a: Tuple[float, float], b: Tuple[float, float]
+) -> List[Tuple[float, float]]:
+    """Clip 2D polygon against directed edge a->b keeping left side ((b-a) x (p-a) >= 0)."""
+    if not poly:
+        return []
+    ex, ey = b[0] - a[0], b[1] - a[1]
+    out: List[Tuple[float, float]] = []
+    n_pts = len(poly)
+    for idx in range(n_pts):
+        cur = poly[idx]
+        nxt = poly[(idx + 1) % n_pts]
+        d_cur = ex * (cur[1] - a[1]) - ey * (cur[0] - a[0])
+        d_nxt = ex * (nxt[1] - a[1]) - ey * (nxt[0] - a[0])
+        if d_cur >= -1e-9:
+            out.append(cur)
+            if d_nxt < -1e-9:
+                t_val = d_cur / (d_cur - d_nxt)
+                out.append((cur[0] + t_val * (nxt[0] - cur[0]), cur[1] + t_val * (nxt[1] - cur[1])))
+        elif d_nxt >= -1e-9:
+            t_val = d_cur / (d_cur - d_nxt)
+            out.append((cur[0] + t_val * (nxt[0] - cur[0]), cur[1] + t_val * (nxt[1] - cur[1])))
+    return out
+
+
+def _tri_overlap_centroid_2d(
+    s_a: Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]],
+    s_b: Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]],
+) -> Optional[Tuple[float, float]]:
+    """Return centroid of 2D overlap polygon between triangles s_a and s_b if area >= 0.05 px^2."""
+    area_a = (s_a[1][0] - s_a[0][0]) * (s_a[2][1] - s_a[0][1]) - (s_a[2][0] - s_a[0][0]) * (s_a[1][1] - s_a[0][1])
+    area_b = (s_b[1][0] - s_b[0][0]) * (s_b[2][1] - s_b[0][1]) - (s_b[2][0] - s_b[0][0]) * (s_b[1][1] - s_b[0][1])
+    if abs(area_a) < 0.35 or abs(area_b) < 0.35:
+        return None
+    poly = [(s_a[0][0], s_a[0][1]), (s_a[1][0], s_a[1][1]), (s_a[2][0], s_a[2][1])]
+    if area_a < 0.0:
+        poly = [poly[0], poly[2], poly[1]]
+    clip = [(s_b[0][0], s_b[0][1]), (s_b[1][0], s_b[1][1]), (s_b[2][0], s_b[2][1])]
+    if area_b < 0.0:
+        clip = [clip[0], clip[2], clip[1]]
+    for k in range(3):
+        poly = _clip_poly_halfplane(poly, clip[k], clip[(k + 1) % 3])
+        if len(poly) < 3:
+            return None
+    area2 = 0.0
+    cx = 0.0
+    cy = 0.0
+    for k in range(len(poly)):
+        p0 = poly[k]
+        p1 = poly[(k + 1) % len(poly)]
+        cross = p0[0] * p1[1] - p1[0] * p0[1]
+        area2 += cross
+        cx += (p0[0] + p1[0]) * cross
+        cy += (p0[1] + p1[1]) * cross
+    if abs(area2) < 0.10:
+        return None
+    return (cx / (3.0 * area2), cy / (3.0 * area2))
+
+
+def _ray_depth_at_screen_pt(
+    tri: Tri3D, px: float, py: float, cam: Camera3D
+) -> Optional[float]:
+    p0, p1, p2 = tri.verts_3d
+    n = _v_cross(_v_sub(p1, p0), _v_sub(p2, p0))
+    if _v_dot(n, n) < 1e-18:
+        return None
+    u = (px - cam.cx) / cam.focal
+    v = (cam.cy - py) / cam.focal
+    ray = (
+        cam.fwd[0] + u * cam.right[0] + v * cam.up[0],
+        cam.fwd[1] + u * cam.right[1] + v * cam.up[1],
+        cam.fwd[2] + u * cam.right[2] + v * cam.up[2],
+    )
+    denom = _v_dot(ray, n)
+    if abs(denom) < 1e-9:
+        return None
+    return _v_dot(_v_sub(p0, cam.pos), n) / denom
+
+
+def _sort_projected_tris_exact(
+    projected_tris: List[Tuple[float, float, Tri3D, Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]], Vec3]],
+    cam: Camera3D,
+) -> List[Tuple[float, float, Tri3D, Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]], Vec3]]:
+    """Order projected triangles back-to-front using exact ray-plane depth over 2D overlaps."""
+    m = len(projected_tris)
+    if m <= 1:
+        return projected_tris
+    ordered_base = sorted(projected_tris, key=lambda item: (-item[0], item[1]))
+    bboxes = []
+    for _, _, _, spts, _ in ordered_base:
+        xs = (spts[0][0], spts[1][0], spts[2][0])
+        ys = (spts[0][1], spts[1][1], spts[2][1])
+        bboxes.append((min(xs), max(xs), min(ys), max(ys)))
+
+    adj: List[List[int]] = [[] for _ in range(m)]
+    indeg = [0] * m
+    for i in range(m):
+        x0i, x1i, y0i, y1i = bboxes[i]
+        tri_i = ordered_base[i][2]
+        s_i = ordered_base[i][3]
+        for j in range(i + 1, m):
+            x0j, x1j, y0j, y1j = bboxes[j]
+            if x1i <= x0j + 0.25 or x1j <= x0i + 0.25 or y1i <= y0j + 0.25 or y1j <= y0i + 0.25:
+                continue
+            ov = _tri_overlap_centroid_2d(s_i, ordered_base[j][3])
+            if ov is None:
+                continue
+            tri_j = ordered_base[j][2]
+            di = _ray_depth_at_screen_pt(tri_i, ov[0], ov[1], cam)
+            dj = _ray_depth_at_screen_pt(tri_j, ov[0], ov[1], cam)
+            if di is None or dj is None:
+                continue
+            if abs(di - dj) > 1e-4:
+                far, near = (i, j) if di > dj else (j, i)
+                adj[far].append(near)
+                indeg[near] += 1
+            elif abs(tri_i.z_sort_layer - tri_j.z_sort_layer) > 1e-6:
+                lo, hi = (i, j) if tri_i.z_sort_layer < tri_j.z_sort_layer else (j, i)
+                adj[lo].append(hi)
+                indeg[hi] += 1
+
+    # Iterative Tarjan's SCC over `adj` preserves every acyclic dependency `far -> near`,
+    # breaking only genuine 3D occlusion cycles internally by base back-to-front order.
+    index_counter = 0
+    indices = [-1] * m
+    lowlink = [0] * m
+    on_stack = [False] * m
+    tarjan_stack: List[int] = []
+    sccs: List[List[int]] = []
+
+    for start in range(m):
+        if indices[start] != -1:
+            continue
+        call_stack: List[Tuple[int, int]] = [(start, 0)]
+        indices[start] = index_counter
+        lowlink[start] = index_counter
+        index_counter += 1
+        on_stack[start] = True
+        tarjan_stack.append(start)
+
+        while call_stack:
+            v, ni = call_stack[-1]
+            nbrs = adj[v]
+            if ni < len(nbrs):
+                call_stack[-1] = (v, ni + 1)
+                w = nbrs[ni]
+                if indices[w] == -1:
+                    indices[w] = index_counter
+                    lowlink[w] = index_counter
+                    index_counter += 1
+                    on_stack[w] = True
+                    tarjan_stack.append(w)
+                    call_stack.append((w, 0))
+                elif on_stack[w] and indices[w] < lowlink[v]:
+                    lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    comp: List[int] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack[w] = False
+                        comp.append(w)
+                        if w == v:
+                            break
+                    comp.sort()
+                    sccs.append(comp)
+
+    result = []
+    for comp in reversed(sccs):
+        for idx in comp:
+            result.append(ordered_base[idx])
+    return result
+
+
+def _ray_tri_hit_dist(orig: Vec3, rdir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Optional[float]:
+    """Moller-Trumbore interior ray-triangle intersection distance, or None if missed."""
+    e1 = _v_sub(v1, v0)
+    e2 = _v_sub(v2, v0)
+    h = _v_cross(rdir, e2)
+    a = _v_dot(e1, h)
+    if abs(a) < 1e-8:
+        return None
+    f = 1.0 / a
+    s = _v_sub(orig, v0)
+    u = f * _v_dot(s, h)
+    if u < 1e-4 or u > 1.0 - 1e-4:
+        return None
+    q = _v_cross(s, e1)
+    v = f * _v_dot(rdir, q)
+    if v < 1e-4 or u + v > 1.0 - 1e-4:
+        return None
+    t_hit = f * _v_dot(e2, q)
+    return t_hit if t_hit > 0.1 else None
+
+
+def _sort_scene_tris(
+    scene: Step3DScene,
+    cam: Camera3D,
+) -> List[Tuple[int, float, float, Tri3D, Tuple[Vec3, Vec3, Vec3], Vec3]]:
+    """Sort scene triangles back-to-front using pass order + exact plane-offset layering.
+
+    Returns tuples ``(draw_pass, cam_depth, layer_key, tri, (s0, s1, s2), centroid)`` sorted
+    in rasterization order. Planar sheets sharing `plane_normal` order strictly by signed plane
+    offset `plane_offset * view_sign` (or `dot(centroid, N) * view_sign`) and close co-moving
+    multi-crease stacks share a mean camera depth while ordering by centroid-ray occlusion.
+    """
+    co_stack_items: Dict[int, List[Tuple[Tri3D, Vec3, float]]] = defaultdict(list)
+    precomputed = []
+    for tri in scene.tris:
+        p0, p1, p2 = tri.verts_3d
+        s0 = cam.project(p0)
+        s1 = cam.project(p1)
+        s2 = cam.project(p2)
+        centroid = (
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        )
+        cam_depth = _v_dot(_v_sub(centroid, cam.pos), cam.fwd)
+        if tri.plane_normal is None and tri.co_stack_id is not None:
+            co_stack_items[tri.co_stack_id].append((tri, centroid, cam_depth))
+        precomputed.append((tri, (s0, s1, s2), centroid, cam_depth))
+
+    co_stack_depth: Dict[int, float] = {}
+    tri_sub_rank: Dict[int, Tuple[int, float]] = {}
+    for cid, entries in co_stack_items.items():
+        k_len = float(len(entries))
+        stack_cam_depth = sum(e[2] for e in entries) / k_len
+        c_stk = (
+            sum(e[1][0] for e in entries) / k_len,
+            sum(e[1][1] for e in entries) / k_len,
+            sum(e[1][2] for e in entries) / k_len,
+        )
+        co_stack_depth[cid] = stack_cam_depth
+        wins = [0] * len(entries)
+        for i in range(len(entries)):
+            tr_i, cent_i, _ = entries[i]
+            rd_i = _v_norm(_v_sub(cent_i, cam.pos))
+            for j in range(i + 1, len(entries)):
+                tr_j, cent_j, _ = entries[j]
+                rd_j = _v_norm(_v_sub(cent_j, cam.pos))
+                score = 0.0
+                for rd in (rd_i, rd_j):
+                    ui = _ray_tri_hit_dist(cam.pos, rd, *tr_i.verts_3d)
+                    uj = _ray_tri_hit_dist(cam.pos, rd, *tr_j.verts_3d)
+                    if ui is not None and uj is not None and abs(ui - uj) > 1e-4:
+                        score += uj - ui
+                if score > 0.0:
+                    wins[i] += 1
+                elif score < 0.0:
+                    wins[j] += 1
+        rdir = _v_norm(_v_sub(c_stk, cam.pos))
+        for idx_i, (tr_e, cent_e, _) in enumerate(entries):
+            p0, p1, p2 = tr_e.verts_3d
+            ni = _v_norm(_v_cross(_v_sub(p1, p0), _v_sub(p2, p0)))
+            denom = _v_dot(rdir, ni)
+            if abs(denom) > 1e-4:
+                u_hit = _v_dot(_v_sub(p0, cam.pos), ni) / denom
+            else:
+                u_hit = _v_dot(_v_sub(cent_e, cam.pos), rdir)
+            tri_sub_rank[tr_e.tri_id] = (wins[idx_i], -round(u_hit, 6))
+
+    sortable = []
+    for tri, spts3, centroid, cam_depth in precomputed:
+        if tri.draw_pass == 4 and tri.is_lifted_pocket:
+            # Curved pocket flap: preserve local stack rank above lower pocket sheets
+            layer_key = round(tri.stack_rank, 6)
+        elif tri.plane_normal is not None:
+            nrm = tri.plane_normal
+            view_sign = 1.0 if _v_dot(nrm, _v_sub(cam.pos, centroid)) >= 0.0 else -1.0
+            if tri.plane_offset is not None:
+                layer_key = round(tri.plane_offset * view_sign, 6)
+            else:
+                layer_key = round(_v_dot(centroid, nrm) * view_sign, 6)
+        else:
+            layer_key = 0.0
+
+        if tri.co_stack_id is not None and tri.plane_normal is None:
+            eff_cam_depth = co_stack_depth[tri.co_stack_id]
+            sub_rank = tri_sub_rank[tri.tri_id]
+        else:
+            eff_cam_depth = cam_depth
+            sub_rank = (0, 0.0)
+
+        sort_key = (tri.draw_pass, layer_key, -eff_cam_depth, sub_rank[0], sub_rank[1], tri.stack_rank)
+        out_item = (tri.draw_pass, cam_depth, layer_key, tri, spts3, centroid)
+        sortable.append((sort_key, out_item))
+
+    sortable.sort(key=lambda pair: pair[0])
+    return [pair[1] for pair in sortable]
+
+
 def render_3d_step_diagram(
     unfolded_clean: Image.Image,
     design: PuzzleDesign,
@@ -1095,49 +2193,61 @@ def render_3d_step_diagram(
         sdraw.polygon(spts, fill=(15, 23, 42, 28))
     canvas = Image.alpha_composite(canvas, shadow_layer)
 
-    # 3. Sort 3D triangles back-to-front (painter's algorithm with layer tie-breaking)
+    # 3. Sort 3D triangles back-to-front (multi-pass + planar sheet order + painter's depth)
     light_dir = _v_norm((-0.42, -0.48, 0.77))
-    projected_tris = []
-    for tri in scene.tris:
-        p0, p1, p2 = tri.verts_3d
-        s0 = cam.project(p0)
-        s1 = cam.project(p1)
-        s2 = cam.project(p2)
-        centroid = (
-            (p0[0] + p1[0] + p2[0]) / 3.0,
-            (p0[1] + p1[1] + p2[1]) / 3.0,
-            (p0[2] + p1[2] + p2[2]) / 3.0,
-        )
-        cam_depth = _v_dot(_v_sub(centroid, cam.pos), cam.fwd)
-        # Primary sort by camera depth (far -> near); for co-located stacked layers,
-        # lower Z has larger cam_depth from an elevated camera so it naturally draws first.
-        projected_tris.append((cam_depth, -tri.z_sort_layer, tri, (s0, s1, s2), centroid))
+    projected_tris = _sort_scene_tris(scene, cam)
 
-    projected_tris.sort(key=lambda item: (-item[0], item[1]))
-
-    # 4. Rasterize each textured + shaded 3D triangle
-    # When a pocket flap is lifted (`lift_arrow_3d` present), draw non-lifted triangles first,
-    # then the tuck arrow diving into the pocket, then the lifted pocket flap ON TOP so the
-    # lifted flap genuinely occludes the tucked arrow tip!
+    # 4. Rasterize each textured + shaded 3D triangle (plus subtle vertical fold-spine strips at t > 0.5)
+    t_eff = _DEFAULT_PROGRESS.get(step.fold_type, 0.50) if progress is None else max(0.0, min(1.0, float(progress)))
     tint_r, tint_g, tint_b, _ = step_tint
     edge_draw = ImageDraw.Draw(canvas)
     lw = max(2, render_px // 115)
     tuck_under_lifted = (scene.lift_arrow_3d is not None) and (scene.motion_arc_3d is not None)
     passes = (
         [
-            [item for item in projected_tris if not item[2].is_lifted_pocket],
-            [item for item in projected_tris if item[2].is_lifted_pocket],
+            [item for item in projected_tris if not item[3].is_lifted_pocket],
+            [item for item in projected_tris if item[3].is_lifted_pocket],
         ]
         if tuck_under_lifted
         else [projected_tris]
     )
+
+    if t_eff > 0.5 and step.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse", "simple", "flap"):
+        from .engine import get_topology
+
+        topo_r = get_topology(n * subgrid)
+        tri_map = {t.tri_id: t for t in scene.tris}
+        spine_draw = ImageDraw.Draw(canvas)
+        for tid_a, tri_a in tri_map.items():
+            if not tri_a.is_moving:
+                continue
+            for tid_b, _ in topo_r.adj[tid_a]:
+                tri_b = tri_map.get(tid_b)
+                if tri_b is None or tri_b.is_moving:
+                    continue
+                shared_pts: List[Tuple[Vec3, Vec3]] = []
+                for pa in tri_a.verts_3d:
+                    for pb in tri_b.verts_3d:
+                        if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) < 1e-4 and abs(pa[2] - pb[2]) > 1e-4:
+                            shared_pts.append((pa, pb))
+                            break
+                if len(shared_pts) >= 2:
+                    pa0, pb0 = shared_pts[0]
+                    pa1, pb1 = shared_pts[-1]
+                    q_pts = [
+                        cam.project(pa0)[:2],
+                        cam.project(pa1)[:2],
+                        cam.project(pb1)[:2],
+                        cam.project(pb0)[:2],
+                    ]
+                    spine_draw.polygon(q_pts, fill=(216, 223, 232, 235))
 
     for pass_idx, pass_tris in enumerate(passes):
         if pass_idx == 1 and scene.motion_arc_3d:
             arc_2d = [cam.project(p)[:2] for p in scene.motion_arc_3d]
             _draw_curved_3d_arrow(edge_draw, arc_2d, (*step_rgb, 250), max(3, lw + 1))
 
-        for _, _, tri, (s0, s1, s2), centroid in pass_tris:
+        for _, _, _, tri, (s0, s1, s2), centroid in pass_tris:
             p0, p1, p2 = tri.verts_3d
             # Screen-space degenerate check
             area2 = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1])

@@ -22,8 +22,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
-from .engine import FoldStep, PuzzleDesign, TriangleState
-from .guide import build_sequential_folding_guide
+from .engine import FoldStep, PuzzleDesign, TriangleState, get_topology, reflect_4x
+from .guide import (
+    build_sequential_folding_guide,
+    extract_hidden_layer_edges,
+    extract_pocket_insertion_overlay,
+)
 
 PAPER_SIZES_INCHES: Dict[str, Tuple[float, float]] = {
     "letter": (8.5, 11.0),
@@ -447,7 +451,6 @@ def render_printable_puzzle_page(
     if opts.paper_size.lower() != "square":
         f_title = _load_font(max(18, int(0.22 * dpi)), bold=True)
         f_sub = _load_font(max(12, int(0.11 * dpi)), bold=False)
-        f_meta = _load_font(max(11, int(0.10 * dpi)), mono=True)
         f_foot = _load_font(max(11, int(0.105 * dpi)), bold=False)
 
         header_y = int(0.48 * dpi)
@@ -459,11 +462,12 @@ def render_printable_puzzle_page(
             + f"  •  SEED #{design.seed}"
             + (
                 f"  •  RATING {design.metrics.deductive_score:.0f}/100 ({design.metrics.difficulty_grade.upper()})"
-                if design.metrics.difficulty_grade
+                if design.metrics.deductive_score is not None and design.metrics.difficulty_grade
                 else ""
             )
         )
-        for scale in (0.10, 0.095, 0.082, 0.072):
+        f_meta = _load_font(max(9, int(0.11 * dpi)), mono=True)
+        for scale in (0.11, 0.10, 0.092, 0.082, 0.072):
             cand_meta = _load_font(max(9, int(scale * dpi)), mono=True)
             mbox = draw.textbbox((0, 0), badge_txt, font=cand_meta)
             f_meta = cand_meta
@@ -555,6 +559,18 @@ def _step_style(step: FoldStep) -> Tuple[str, Tuple[int, int, int], Tuple[int, i
         return "MITER SQUASH", (180, 83, 9), (245, 158, 11, 46)
     if step.fold_type == "turn_over":
         return "TURN OVER", (51, 65, 85), (0, 0, 0, 0)
+    if step.fold_type == "rotate":
+        cp = step.compound_params or {}
+        rot_deg = int(cp.get("rot_deg", 0))  # type: ignore[arg-type]
+        if rot_deg == 180:
+            label = "ROTATE 180°"
+        elif rot_deg == 90:
+            label = "ROTATE 90° CW"
+        elif rot_deg == -90:
+            label = "ROTATE 90° CCW"
+        else:
+            label = "ROTATE"
+        return label, (51, 65, 85), (0, 0, 0, 0)
     if step.fold_type == "squash":
         return "SQUASH FOLD", (180, 83, 9), (245, 158, 11, 64)
     if step.fold_type == "swivel":
@@ -623,7 +639,7 @@ def _render_state_diagram(
     from .engine import OFFSET_4X_TO_Q
 
     paper_layer = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
-    hide_moving_tint = next_step is not None and next_step.fold_type in ("precrease", "turn_over")
+    hide_moving_tint = next_step is not None and next_step.fold_type in ("precrease", "turn_over", "rotate")
     moving_set = set(next_step.moved_tri_ids) if (next_step is not None and not hide_moving_tint) else set()
     step_rgb = (29, 78, 216)
     step_tint = (37, 99, 235, 52)
@@ -682,20 +698,88 @@ def _render_state_diagram(
     composed = Image.alpha_composite(composed, grid_overlay)
     composed = Image.alpha_composite(composed, moving_mask_layer)
 
-    # Draw crease line(s) + direction arrow (or turn-over flip icon) if next_step is provided
+    lw = max(2, canvas_px // 95)
+    if (not flip_back) and (next_step is not None) and (next_step.fold_type not in ("turn_over", "rotate")):
+        topo = get_topology(sim_n)
+        hidden_segs = extract_hidden_layer_edges(topo, state, subgrid=subgrid)
+        if hidden_segs:
+            xray_layer = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
+            xdraw = ImageDraw.Draw(xray_layer)
+            for (ax, ay), (bx, by) in hidden_segs:
+                _draw_dotted_xray_line(
+                    xdraw,
+                    (ax * cell_s_vis, ay * cell_s_vis),
+                    (bx * cell_s_vis, by * cell_s_vis),
+                    color=(51, 65, 85, 130),
+                    width=max(2, lw - 1),
+                    halo_color=(255, 255, 255, 110),
+                )
+            composed = Image.alpha_composite(composed, xray_layer)
+
+        if next_step.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse", "sink") and (
+            step_idx + 1 < len(active_states)
+        ):
+            pocket = extract_pocket_insertion_overlay(
+                topo,
+                state,
+                active_states[step_idx + 1],
+                next_step.moved_tri_ids,
+                next_step.fold_type,
+                subgrid=subgrid,
+            )
+            if pocket["slots"] or pocket["boundary_edges"] or pocket["buried_creases"]:
+                pocket_layer = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
+                pkdraw = ImageDraw.Draw(pocket_layer)
+                fill_col = (*step_rgb, 36)
+                for tri_pts in pocket["slots"]:
+                    poly = [(px * cell_s_vis, py * cell_s_vis) for px, py in tri_pts]
+                    pkdraw.polygon(poly, fill=fill_col)
+                dot_col = (*step_rgb, 240)
+                for (ax, ay), (bx, by) in pocket["boundary_edges"]:
+                    _draw_dotted_xray_line(
+                        pkdraw,
+                        (ax * cell_s_vis, ay * cell_s_vis),
+                        (bx * cell_s_vis, by * cell_s_vis),
+                        color=dot_col,
+                        width=max(2, lw),
+                        halo_color=(255, 255, 255, 195),
+                    )
+                for (ax, ay), (bx, by) in pocket["buried_creases"]:
+                    _draw_dotted_xray_line(
+                        pkdraw,
+                        (ax * cell_s_vis, ay * cell_s_vis),
+                        (bx * cell_s_vis, by * cell_s_vis),
+                        color=dot_col,
+                        width=max(2, lw),
+                        halo_color=(255, 255, 255, 195),
+                    )
+                composed = Image.alpha_composite(composed, pocket_layer)
+
+    # Draw crease line(s) + direction arrow (or turn-over / rotate icon) if next_step is provided
     if next_step is not None:
         cdraw = ImageDraw.Draw(composed)
         col = (*step_rgb, 245)
-        lw = max(2, canvas_px // 95)
-
         if next_step.fold_type == "turn_over":
             vxs = [vx * half_s for ts in state for vx, _ in ts.verts_2x]
             vys = [vy * half_s for ts in state for _, vy in ts.verts_2x]
             if vxs and vys:
+                cp = next_step.compound_params or {}
                 _draw_turn_over_icon(
                     cdraw,
                     (float(min(vxs)), float(min(vys)), float(max(vxs)), float(max(vys))),
                     max(2, lw),
+                    rot_k=int(cp.get("rot_k", 0)),  # type: ignore[arg-type]
+                )
+        elif next_step.fold_type == "rotate":
+            vxs = [vx * half_s for ts in state for vx, _ in ts.verts_2x]
+            vys = [vy * half_s for ts in state for _, vy in ts.verts_2x]
+            if vxs and vys:
+                cp = next_step.compound_params or {}
+                _draw_rotate_icon(
+                    cdraw,
+                    (float(min(vxs)), float(min(vys)), float(max(vxs)), float(max(vys))),
+                    max(2, lw),
+                    rot_deg=int(cp.get("rot_deg", 180)),  # type: ignore[arg-type]
                 )
         elif next_step.crease_segments:
             is_mv_colored = next_step.fold_type in ("cp_collapse", "precrease", "weave_tuck", "miter_squash")
@@ -713,7 +797,7 @@ def _render_state_diagram(
                 )
             mov_pts_pre = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
             show_arrow = (
-                next_step.fold_type not in ("precrease", "turn_over")
+                next_step.fold_type not in ("precrease", "turn_over", "rotate")
                 and not (next_step.fold_type == "cp_collapse" and len(next_step.moved_tri_ids) > 0.7 * len(state))
             )
             if show_arrow and mov_pts_pre and step_idx + 1 < len(active_states):
@@ -735,14 +819,11 @@ def _render_state_diagram(
             (gx0, gy0), (gx1, gy1) = next_step.crease_endpoints_grid(n, subgrid)
             lx0, ly0 = gx0 * cell_s_vis, gy0 * cell_s_vis
             lx1, ly1 = gx1 * cell_s_vis, gy1 * cell_s_vis
-            dashed = (next_step.valley or next_step.fold_type == "pocket_tuck") and (
-                next_step.fold_type not in ("inside_reverse", "sink")
-            )
+            dashed = next_step.valley and (next_step.fold_type not in ("inside_reverse", "sink"))
             _draw_styled_line(cdraw, (lx0, ly0), (lx1, ly1), col, lw, valley=dashed)
 
             mov_pts = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
             if mov_pts:
-                from .engine import reflect_4x
                 mx4 = sum(p[0] for p in mov_pts) / len(mov_pts)
                 my4 = sum(p[1] for p in mov_pts) / len(mov_pts)
                 rx4, ry4 = reflect_4x(next_step.kind, next_step.param, int(round(mx4)), int(round(my4)))
@@ -754,6 +835,32 @@ def _render_state_diagram(
     fdraw = ImageDraw.Draw(composed)
     fdraw.rectangle([(0, 0), (canvas_px - 1, canvas_px - 1)], outline=(148, 163, 184, 255), width=2)
     return composed.convert("RGB").resize((diagram_px, diagram_px), Image.Resampling.LANCZOS)
+
+
+def _draw_dotted_xray_line(
+    draw: ImageDraw.ImageDraw,
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    color: Tuple[int, int, int, int],
+    width: int,
+    halo_color: Optional[Tuple[int, int, int, int]] = None,
+) -> None:
+    """Draw a crisp X-ray dotted line indicating hidden flaps or pocket insertion boundaries."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    dist = math.hypot(dx, dy)
+    if dist < 1e-3:
+        return
+    ux, uy = dx / dist, dy / dist
+    r = max(1.4, width * 0.52)
+    step = max(6.5, width * 2.4)
+    pos = 0.0
+    while pos <= dist + 1e-4:
+        cx, cy = p0[0] + ux * pos, p0[1] + uy * pos
+        if halo_color is not None:
+            hr = r + 1.1
+            draw.ellipse([(cx - hr, cy - hr), (cx + hr, cy + hr)], fill=halo_color)
+        draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], fill=color)
+        pos += step
 
 
 def _draw_styled_line(
@@ -823,6 +930,7 @@ def _draw_turn_over_icon(
     draw: ImageDraw.ImageDraw,
     bbox_px: Tuple[float, float, float, float],
     width: int,
+    rot_k: int = 0,
 ) -> None:
     """Draw a high-contrast curved turn-over flip arrow centered over `bbox_px`."""
     bx0, by0, bx1, by1 = bbox_px
@@ -850,10 +958,19 @@ def _draw_turn_over_icon(
     halo_col = (15, 23, 42, 235)
     core_col = (255, 255, 255, 252)
 
-    # Horizontal fold axis bar underneath the curved flip arc
-    axis_y = cy + rad * 0.28
-    ax0 = (cx - rad * 0.72, axis_y)
-    ax1 = (cx + rad * 0.72, axis_y)
+    # Flip axis indicator: vertical (L-R flip, rot_k=0), horizontal (T-B flip, rot_k=2), or diagonal (rot_k=1,3)
+    k_mod = rot_k % 4
+    ax_len = rad * 0.72
+    if k_mod == 0:
+        ax0, ax1 = (cx, cy - ax_len), (cx, cy + ax_len)
+    elif k_mod == 2:
+        ax0, ax1 = (cx - ax_len, cy + rad * 0.28), (cx + ax_len, cy + rad * 0.28)
+    elif k_mod == 1:
+        d = ax_len * 0.72
+        ax0, ax1 = (cx - d, cy + d), (cx + d, cy - d)
+    else:
+        d = ax_len * 0.72
+        ax0, ax1 = (cx - d, cy - d), (cx + d, cy + d)
     draw.line([ax0, ax1], fill=halo_col, width=max(4, arc_w))
     draw.line([ax0, ax1], fill=core_col, width=max(2, arc_w - 2))
 
@@ -871,6 +988,65 @@ def _draw_turn_over_icon(
     cr_s = arc_w / 2.0
     draw.ellipse([(start_pt[0] - cr_s, start_pt[1] - cr_s), (start_pt[0] + cr_s, start_pt[1] + cr_s)], fill=core_col)
     draw.polygon([tip, h_left, h_right], fill=core_col)
+
+
+def _draw_rotate_icon(
+    draw: ImageDraw.ImageDraw,
+    bbox_px: Tuple[float, float, float, float],
+    width: int,
+    rot_deg: int = 180,
+) -> None:
+    """Draw a high-contrast in-plane circular rotation arrow with degree label over `bbox_px`."""
+    bx0, by0, bx1, by1 = bbox_px
+    cx = (bx0 + bx1) / 2.0
+    cy = (by0 + by1) / 2.0
+    span = min(bx1 - bx0, by1 - by0)
+    rad = max(16.0, span * 0.27)
+    arc_w = max(4, width + 2)
+    halo_w = arc_w + 4
+
+    sweep = -235.0 if rot_deg < 0 else (245.0 if abs(rot_deg) == 180 else 235.0)
+    start_deg = -130.0 if sweep > 0 else -50.0
+    pts: List[Tuple[float, float]] = []
+    num_pts = 56
+    for i in range(num_pts + 1):
+        ang = math.radians(start_deg + (sweep * i / num_pts))
+        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    start_pt = pts[0]
+    end_pt = pts[-1]
+    prev_pt = pts[-2]
+    head_len = max(10.0, arc_w * 2.8)
+    tan_ang = math.atan2(end_pt[1] - prev_pt[1], end_pt[0] - prev_pt[0])
+    tip = (end_pt[0] + head_len * 0.45 * math.cos(tan_ang), end_pt[1] + head_len * 0.45 * math.sin(tan_ang))
+    h_left = (tip[0] - head_len * math.cos(tan_ang - 0.56), tip[1] - head_len * math.sin(tan_ang - 0.56))
+    h_right = (tip[0] - head_len * math.cos(tan_ang + 0.56), tip[1] - head_len * math.sin(tan_ang + 0.56))
+
+    halo_col = (15, 23, 42, 235)
+    core_col = (255, 255, 255, 252)
+
+    draw.line(pts, fill=halo_col, width=halo_w, joint="curve")
+    hr_s = halo_w / 2.0
+    draw.ellipse([(start_pt[0] - hr_s, start_pt[1] - hr_s), (start_pt[0] + hr_s, start_pt[1] + hr_s)], fill=halo_col)
+    pad_hl = head_len + 3.0
+    h_tip_o = (tip[0] + 2.5 * math.cos(tan_ang), tip[1] + 2.5 * math.sin(tan_ang))
+    h_lo = (h_tip_o[0] - pad_hl * math.cos(tan_ang - 0.62), h_tip_o[1] - pad_hl * math.sin(tan_ang - 0.62))
+    h_ro = (h_tip_o[0] - pad_hl * math.cos(tan_ang + 0.62), h_tip_o[1] - pad_hl * math.sin(tan_ang + 0.62))
+    draw.polygon([h_tip_o, h_lo, h_ro], fill=halo_col)
+
+    draw.line(pts, fill=core_col, width=arc_w, joint="curve")
+    cr_s = arc_w / 2.0
+    draw.ellipse([(start_pt[0] - cr_s, start_pt[1] - cr_s), (start_pt[0] + cr_s, start_pt[1] + cr_s)], fill=core_col)
+    draw.polygon([tip, h_left, h_right], fill=core_col)
+
+    if rot_deg != 0:
+        lbl = f"{abs(rot_deg)}°"
+        font = _load_font(max(10, int(rad * 0.62)), bold=True)
+        tb = draw.textbbox((0, 0), lbl, font=font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        tx, ty = cx - tw / 2.0 - tb[0], cy - th / 2.0 - tb[1]
+        for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1), (0, -2), (0, 2), (-2, 0), (2, 0)):
+            draw.text((tx + dx, ty + dy), lbl, fill=halo_col, font=font)
+        draw.text((tx, ty), lbl, fill=core_col, font=font)
 
 
 def _wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, draw: ImageDraw.ImageDraw) -> List[str]:
@@ -946,7 +1122,7 @@ def render_solution_image(
         f"SEED #{design.seed}",
         step_count_label,
     ]
-    if design.metrics.difficulty_grade:
+    if design.metrics.deductive_score is not None and design.metrics.difficulty_grade:
         legend_parts.append(
             f"SCORE {design.metrics.deductive_score:.0f}/100 ({design.metrics.difficulty_grade.upper()})"
         )
@@ -975,6 +1151,10 @@ def render_solution_image(
     has_3d_steps = opts.show_3d_diagrams and any(should_render_3d(s) for s in g_steps)
     if any(s.fold_type == "cp_collapse" for s in g_steps):
         legend_parts.append("CYAN = CP COLLAPSE")
+    if len(g_steps) > 1 or any(
+        s.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse", "sink") for s in g_steps
+    ):
+        legend_parts.append("DOTTED = POCKET / HIDDEN LAYER")
     if has_3d_steps:
         legend_parts.append("3D VIEW = COMPLEX FOLDS")
     legend = "  •  ".join(legend_parts)

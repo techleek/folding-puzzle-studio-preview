@@ -111,6 +111,10 @@ body {
   flex-wrap: wrap;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -139,7 +143,8 @@ body {
   transform: translateY(1px);
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled="true"] {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -765,7 +770,8 @@ input[type="range"] {
   color: hsl(28, 90%, 34%);
 }
 
-.step-badge.turn_over {
+.step-badge.turn_over,
+.step-badge.rotate {
   background: hsl(215, 25%, 90%);
   color: hsl(215, 32%, 25%);
 }

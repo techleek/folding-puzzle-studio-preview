@@ -44,10 +44,84 @@ function resolveWorkerUrl(relOrAbs, overrideBase) {
   return raw;
 }
 
+const PINNED_PYODIDE_ORIGIN_PATH = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/";
+
 function normalizePyodideUrl(url) {
   const s = String(url || "").trim();
   if (!s) return "";
   return s.endsWith("/") ? s : s + "/";
+}
+
+function originAndDirPath(urlObj) {
+  const path = urlObj.pathname.endsWith("/") ? urlObj.pathname : urlObj.pathname + "/";
+  return urlObj.origin + path;
+}
+
+function validateWorkerPyodideUrl(rawOverrideUrl, manifestPyodideUrl, baseUrl) {
+  const hasOverride = Boolean(String(rawOverrideUrl || "").trim());
+  const rawCandidate = hasOverride ? rawOverrideUrl : manifestPyodideUrl;
+  const normalized = normalizePyodideUrl(rawCandidate);
+  if (!normalized) {
+    const err = new Error("Missing Pyodide runtime URL in manifest.");
+    err.fallbackEligible = false;
+    throw err;
+  }
+  if (/^\/\//.test(normalized) || /^(?:about|blob|data|javascript|file|ftp|ws|wss):/i.test(normalized)) {
+    const err = new Error(`Blocked unsafe Pyodide URL: ${rawCandidate}`);
+    err.fallbackEligible = false;
+    throw err;
+  }
+
+  const resolved = normalizePyodideUrl(resolveWorkerUrl(normalized, baseUrl));
+  let parsed;
+  try {
+    parsed = new URL(resolved);
+  } catch (_) {
+    const err = new Error(`Invalid Pyodide URL: ${rawCandidate}`);
+    err.fallbackEligible = false;
+    throw err;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    const err = new Error(`Unsupported Pyodide URL scheme '${parsed.protocol}'`);
+    err.fallbackEligible = false;
+    throw err;
+  }
+  if (!hasOverride) {
+    return resolved;
+  }
+
+  const candidateKey = originAndDirPath(parsed);
+  let baseOrigin = "null";
+  try {
+    const baseRef = isResolvableBaseUrl(baseUrl)
+      ? baseUrl
+      : (typeof self !== "undefined" && self.location ? self.location.href : "");
+    if (isResolvableBaseUrl(baseRef)) {
+      baseOrigin = new URL(baseRef).origin;
+    }
+  } catch (_) {
+    baseOrigin = "null";
+  }
+
+  let manifestKey = "";
+  const resolvedManifestIdx = normalizePyodideUrl(resolveWorkerUrl(manifestPyodideUrl, baseUrl));
+  if (resolvedManifestIdx) {
+    try {
+      manifestKey = originAndDirPath(new URL(resolvedManifestIdx));
+    } catch (_) {
+      manifestKey = "";
+    }
+  }
+
+  const sameOrigin = baseOrigin !== "null" && parsed.origin === baseOrigin;
+  const matchesPinned = candidateKey === PINNED_PYODIDE_ORIGIN_PATH;
+  const matchesManifest = Boolean(manifestKey) && candidateKey === manifestKey;
+  if (!sameOrigin && !matchesPinned && !matchesManifest) {
+    const err = new Error(`Blocked untrusted ?pyodide= override URL: ${rawOverrideUrl}`);
+    err.fallbackEligible = false;
+    throw err;
+  }
+  return resolved;
 }
 
 function formatWorkerError(err) {
@@ -113,15 +187,17 @@ async function ensureInitialized({
       manifest = await manifestResp.json();
     }
 
-    const rawIndexUrl = requestedPyodideUrl || manifest.pyodide_index_url;
-    const indexURL = normalizePyodideUrl(resolveWorkerUrl(rawIndexUrl, baseUrl));
-    if (!indexURL) {
-      throw new Error("Missing Pyodide runtime URL in manifest.");
-    }
+    const indexURL = validateWorkerPyodideUrl(requestedPyodideUrl, manifest.pyodide_index_url, baseUrl);
 
     if (!pyodide || loadedPyodideUrl !== indexURL) {
       emitProgress("runtime", "Loading Pyodide Python WebAssembly runtime...");
-      importScripts(indexURL + "pyodide.js");
+      try {
+        importScripts(indexURL + "pyodide.js");
+      } catch (impErr) {
+        const wErr = new Error(impErr && impErr.message ? impErr.message : String(impErr));
+        wErr.fallbackEligible = true;
+        throw wErr;
+      }
       if (typeof self.loadPyodide !== "function") {
         throw new Error("Pyodide loader failed to register loadPyodide.");
       }
@@ -292,6 +368,7 @@ self.onmessage = async (event) => {
       id,
       type: "error",
       error: formatWorkerError(err),
+      fallbackEligible: Boolean(err && err.fallbackEligible),
     });
   }
 };

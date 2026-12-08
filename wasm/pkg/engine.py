@@ -19,7 +19,10 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 import random
-from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+MAX_GRID_SIZE = 16
+MAX_HALF_GRID_SIZE = MAX_GRID_SIZE // 2
 
 # Quarter-triangle sample offsets inside a 4x-scaled cell [4i, 4i+4] x [4j, 4j+4]
 # 0 = North, 1 = East, 2 = South, 3 = West
@@ -152,7 +155,7 @@ class FoldStep:
 
     def crease_endpoints_grid(self, grid_size: int, subgrid: int = 1) -> Tuple[Tuple[float, float], Tuple[float, float]]:
         """Clip infinite crease line to [0, grid_size]^2 in visual 1x grid coordinates."""
-        if self.kind == "MULTI" or (not self.kind in ("V", "H", "D1", "D2") and self.crease_segments):
+        if self.kind == "MULTI" or (self.kind not in ("V", "H", "D1", "D2") and self.crease_segments):
             if self.crease_segments:
                 return (self.crease_segments[0][0], self.crease_segments[0][1])
             g_vis = float(grid_size)
@@ -216,15 +219,20 @@ class PuzzleMetrics:
     half_grid_folds: int = 0
     cp_collapses: int = 0
     is_interlocked: bool = False
-    deductive_score: float = 0.0
-    difficulty_grade: str = ""
+    rerank_adjustment: float = 0.0
+    deductive_score: Optional[float] = None
+    difficulty_grade: Optional[str] = None
     clue_reveal_ratio: float = 0.0
     stealth_creases: int = 0
     decoy_seams: int = 0
     greedy_solved: Optional[bool] = None
-    solver_backtracks: int = 0
-    requires_advanced_technique: bool = False
-    has_simple_shortcut: bool = False
+    solver_backtracks: Optional[int] = None
+    requires_advanced_technique: Optional[bool] = None
+    has_simple_shortcut: Optional[bool] = None
+
+    @property
+    def final_score(self) -> float:
+        return self.score + self.rerank_adjustment
 
 
 @dataclass
@@ -287,7 +295,13 @@ class PuzzleDesign:
                 "clue_edges": self.metrics.clue_edges,
                 "max_fragment_tris": self.metrics.max_fragment_tris,
                 "score": round(self.metrics.score, 2),
-                "deductive_score": round(self.metrics.deductive_score, 2),
+                "rerank_adjustment": round(self.metrics.rerank_adjustment, 2),
+                "final_score": round(self.metrics.final_score, 2),
+                "deductive_score": (
+                    round(self.metrics.deductive_score, 2)
+                    if self.metrics.deductive_score is not None
+                    else None
+                ),
                 "difficulty_grade": self.metrics.difficulty_grade,
                 "clue_reveal_ratio": round(self.metrics.clue_reveal_ratio, 4),
                 "stealth_creases": self.metrics.stealth_creases,
@@ -320,6 +334,7 @@ class PuzzleDesign:
                     {
                         "tri_id": ts.tri_id,
                         "verts_2x": [list(v) for v in ts.verts_2x],
+                        "pos_4x": list(ts.pos_4x),
                         "z": ts.z,
                         "nz": ts.nz,
                     }
@@ -566,33 +581,68 @@ def describe_fold(
     subgrid: int = 1,
     compound_params: Optional[Dict[str, object]] = None,
 ) -> str:
+    sim_grid = grid_size * max(1, subgrid)
+    cp = compound_params or {}
+    tr = bool(cp.get("transpose", False))
+    fx = bool(cp.get("flip_x", False))
+    fy = bool(cp.get("flip_y", False))
+
     if fold_type == "squash":
-        cp = compound_params or {}
-        vx_s = _fmt_param(int(cp.get("vx", 2)), subgrid)
-        vy_s = _fmt_param(int(cp.get("vy", 2)), subgrid)
-        return f"Squash fold (open pocket flat): pry open folded pocket at ({vx_s}, {vy_s}) and flatten its top edge."
+        vx_t, vy_t = _d4_apply_pt_f(
+            float(int(cp.get("vx", 2))),
+            float(int(cp.get("vy", 2))),
+            float(sim_grid),
+            tr,
+            fx,
+            fy,
+        )
+        vx_s = _fmt_param(int(round(vx_t)), subgrid)
+        vy_s = _fmt_param(int(round(vy_t)), subgrid)
+        edge_dir = _d4_dir_name(*_d4_apply_dir(0, -1, tr, fx, fy))
+        return (
+            f"Squash fold (open pocket flat): pry open folded pocket at ({vx_s}, {vy_s}) "
+            f"and flatten its {edge_dir} edge."
+        )
     if fold_type == "swivel":
-        cp = compound_params or {}
-        vx_s = _fmt_param(int(cp.get("vx", 2)), subgrid)
-        vy_s = _fmt_param(int(cp.get("vy", 2)), subgrid)
+        vx_t, vy_t = _d4_apply_pt_f(
+            float(int(cp.get("vx", 2))),
+            float(int(cp.get("vy", 2))),
+            float(sim_grid),
+            tr,
+            fx,
+            fy,
+        )
+        vx_s = _fmt_param(int(round(vx_t)), subgrid)
+        vy_s = _fmt_param(int(round(vy_t)), subgrid)
         return f"Swivel collapse (simultaneous 4-crease vertex): swivel around ({vx_s}, {vy_s}) across orthogonal and 45° creases."
     if fold_type == "waterbomb":
-        cp = compound_params or {}
         if cp.get("vy2") is not None:
+            pockets_pair = "left & right" if tr else "top & bottom"
+            wings_pair = "top/bottom" if tr else "left/right"
             return (
-                "Double waterbomb collapse (simultaneous 4-vertex base): collapse top & bottom diagonal pockets "
-                "while folding left/right wings inward."
+                f"Double waterbomb collapse (simultaneous 4-vertex base): collapse {pockets_pair} "
+                f"diagonal pockets while folding {wings_pair} wings inward."
             )
+        pocket_dir = _d4_dir_name(*_d4_apply_dir(0, -1, tr, fx, fy))
+        wings_pair = "top/bottom" if pocket_dir in ("left", "right") else "left/right"
         return (
-            "Waterbomb strip collapse (simultaneous 2-vertex base): collapse both top 45° diagonal pockets "
-            "while folding outer side wings inward."
+            f"Waterbomb strip collapse (simultaneous 2-vertex base): collapse both {pocket_dir} 45° diagonal pockets "
+            f"while folding outer {wings_pair} wings inward."
         )
     if fold_type == "twist":
-        cp = compound_params or {}
-        c0_s = _fmt_param(int(cp.get("c0", 3)), subgrid)
-        c1_s = _fmt_param(int(cp.get("c1", 4)), subgrid)
+        c0 = int(cp.get("c0", 3))
+        c1 = int(cp.get("c1", 4))
+        ax, ay = _d4_apply_pt_f(float(c0), float(c0), float(sim_grid), tr, fx, fy)
+        bx, by = _d4_apply_pt_f(float(c1), float(c1), float(sim_grid), tr, fx, fy)
+        x0, x1 = int(round(min(ax, bx))), int(round(max(ax, bx)))
+        y0, y1 = int(round(min(ay, by))), int(round(max(ay, by)))
+        x0_s = _fmt_param(x0, subgrid)
+        x1_s = _fmt_param(x1, subgrid)
+        y0_s = _fmt_param(y0, subgrid)
+        y1_s = _fmt_param(y1, subgrid)
+        center_box = f"[{x0_s}..{x1_s}]²" if (x0 == y0 and x1 == y1) else f"[{x0_s}..{x1_s}]×[{y0_s}..{y1_s}]"
         return (
-            f"Origami 90° square twist: rotate center [{c0_s}..{c1_s}]² by 90° while collapsing all "
+            f"Origami 90° square twist: rotate center {center_box} by 90° while collapsing all "
             "4 pleated corner pairs simultaneously."
         )
 
@@ -620,9 +670,10 @@ def describe_fold(
             f"across {line_desc} between inner layers."
         )
     if fold_type == "pocket_tuck":
+        dir_word = "forward" if valley else "behind"
         return (
-            f"Pocket tuck (fold and slide between layers): fold {side_name} {flap_prefix} "
-            f"across {line_desc} and tuck into the open pocket between layers."
+            f"Pocket tuck (fold {dir_word} and slide between layers): fold {side_name} {flap_prefix} "
+            f"{dir_word} across {line_desc} and tuck into the open pocket between layers."
         )
     if fold_type == "inside_reverse":
         return (
@@ -1007,6 +1058,32 @@ def verify_closed_sink(
     )
 
 
+def _verify_step(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    next_state: Sequence[TriangleState],
+    moving_set: Set[int],
+    fold_type: str,
+    tuck_after_z: Optional[int],
+    valley: bool,
+    is_subset: bool = False,
+) -> bool:
+    """Verify a single fold step uniformly across generation, filtering, and replay."""
+    if fold_type == "pocket_tuck":
+        return tuck_after_z is not None and verify_pocket_tuck(
+            topo, prev_state, next_state, moving_set, tuck_after_z, valley
+        )
+    if fold_type == "inside_reverse":
+        return tuck_after_z is not None and verify_inside_reverse(
+            topo, prev_state, next_state, moving_set, tuck_after_z
+        )
+    if fold_type == "sink":
+        return tuck_after_z is not None and verify_closed_sink(
+            topo, prev_state, next_state, moving_set, tuck_after_z
+        )
+    return check_non_crossing(topo, next_state)
+
+
 def _d4_apply_pt(x: int, y: int, max_v: int, transpose: bool, flip_x: bool, flip_y: bool) -> Tuple[int, int]:
     if transpose:
         x, y = y, x
@@ -1035,6 +1112,28 @@ def _d4_apply_pt_f(x: float, y: float, max_v: float, transpose: bool, flip_x: bo
     if flip_y:
         y = max_v - y
     return (x, y)
+
+
+def _d4_apply_dir(dx: int, dy: int, transpose: bool, flip_x: bool, flip_y: bool) -> Tuple[int, int]:
+    if transpose:
+        dx, dy = dy, dx
+    if flip_x:
+        dx = -dx
+    if flip_y:
+        dy = -dy
+    return (dx, dy)
+
+
+def _d4_dir_name(dx: int, dy: int) -> str:
+    if (dx, dy) == (0, -1):
+        return "top"
+    if (dx, dy) == (0, 1):
+        return "bottom"
+    if (dx, dy) == (-1, 0):
+        return "left"
+    if (dx, dy) == (1, 0):
+        return "right"
+    return "top"
 
 
 def _clip_ray_to_grid(ox: float, oy: float, dx: float, dy: float, g: float) -> Tuple[float, float]:
@@ -1133,14 +1232,16 @@ def apply_swivel_or_squash(
     e_end = _clip_ray_to_grid(vxf, vyf, 1.0, 0.0, g)
     ne_end = _clip_ray_to_grid(vxf, vyf, 1.0, -1.0, g)
     nw_end = _clip_ray_to_grid(vxf, vyf, -1.0, -1.0, g)
+    p_m = "M" if invert_z else "V"
+    p_v = "V" if invert_z else "M"
     segs_raw: List[Tuple[float, float, float, float, str]] = [
-        (vxf, vyf, *e_end, "M"),
-        (vxf, vyf, *ne_end, "V"),
-        (vxf, vyf, *nw_end, "M"),
+        (vxf, vyf, *e_end, p_m),
+        (vxf, vyf, *ne_end, p_v),
+        (vxf, vyf, *nw_end, p_m),
     ]
     if fold_type != "squash":
         s_end = _clip_ray_to_grid(vxf, vyf, 0.0, 1.0, g)
-        segs_raw.append((vxf, vyf, *s_end, "M"))
+        segs_raw.append((vxf, vyf, *s_end, p_m))
 
     segs = tuple(
         _xform_seg(ax, ay, bx, by, pol, sim_grid, subgrid, transpose, flip_x, flip_y)
@@ -1242,14 +1343,16 @@ def apply_waterbomb_collapse(
     top_nw = _clip_ray_to_grid(x1f, y1f, -1.0, -1.0, g)
     top_nw2 = _clip_ray_to_grid(x2f, y1f, -1.0, -1.0, g)
     top_ne2 = _clip_ray_to_grid(x2f, y1f, 1.0, -1.0, g)
+    p_m = "M" if invert_z else "V"
+    p_v = "V" if invert_z else "M"
     segs_raw: List[Tuple[float, float, float, float, str]] = [
-        (x1f, y1f, x2f, y1f, "V"),
-        (x1f, y1f, x1f, y_bot, "M"),
-        (x2f, y1f, x2f, y_bot, "M"),
-        (x1f, y1f, *top_ne, "V"),
-        (x1f, y1f, *top_nw, "M"),
-        (x2f, y1f, *top_nw2, "V"),
-        (x2f, y1f, *top_ne2, "M"),
+        (x1f, y1f, x2f, y1f, p_m),
+        (x1f, y1f, x1f, y_bot, p_m),
+        (x2f, y1f, x2f, y_bot, p_m),
+        (x1f, y1f, *top_ne, p_v),
+        (x1f, y1f, *top_nw, p_m),
+        (x2f, y1f, *top_nw2, p_v),
+        (x2f, y1f, *top_ne2, p_m),
     ]
     if vy2 is not None:
         y2f = float(vy2)
@@ -1258,11 +1361,11 @@ def apply_waterbomb_collapse(
         b_sw2 = _clip_ray_to_grid(x2f, y2f, -1.0, 1.0, g)
         b_se2 = _clip_ray_to_grid(x2f, y2f, 1.0, 1.0, g)
         segs_raw.extend([
-            (x1f, y2f, x2f, y2f, "V"),
-            (x1f, y2f, *b_se, "V"),
-            (x1f, y2f, *b_sw, "M"),
-            (x2f, y2f, *b_sw2, "V"),
-            (x2f, y2f, *b_se2, "M"),
+            (x1f, y2f, x2f, y2f, p_m),
+            (x1f, y2f, *b_se, p_v),
+            (x1f, y2f, *b_sw, p_m),
+            (x2f, y2f, *b_sw2, p_v),
+            (x2f, y2f, *b_se2, p_m),
         ])
 
     segs = tuple(
@@ -1426,6 +1529,47 @@ def apply_compound_step(
     raise ValueError(f"Unknown compound fold_type: {fold_type}")
 
 
+def _verify_compound_prev_state(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    fold_type: str,
+    compound_params: Dict[str, object],
+    sim_grid: int,
+) -> bool:
+    """Ensure `prev_state` matches the exact incoming geometry expected by a compound op."""
+    if len(prev_state) != topo.num_tris:
+        return False
+    if fold_type in ("swivel", "waterbomb", "twist"):
+        return all(
+            ts.verts_2x == topo.init_verts_2x[tid]
+            and ts.pos_4x == topo.init_pos_4x[tid]
+            and ts.nz == 1
+            for tid, ts in enumerate(prev_state)
+        )
+    if fold_type == "squash":
+        tr = bool(compound_params.get("transpose", False))
+        fx = bool(compound_params.get("flip_x", False))
+        fy = bool(compound_params.get("flip_y", False))
+        vx = int(compound_params["vx"])  # type: ignore[arg-type]
+        invert_z = bool(compound_params.get("invert_z", True))
+        k2, p2, ms2 = _transform_line_d4("V", vx, -1, sim_grid, tr, fx, fy)
+        flat = initial_sheet_state(sim_grid)
+        mov = tuple(
+            ts.tri_id
+            for ts in flat
+            if eval_side_4x(k2, p2, ts.pos_4x[0], ts.pos_4x[1]) * ms2 > 0
+        )
+        expected = apply_fold_to_subset(flat, mov, k2, p2, valley=(not invert_z))
+        return all(
+            ts.verts_2x == exp.verts_2x
+            and ts.pos_4x == exp.pos_4x
+            and ts.nz == exp.nz
+            and ts.z == exp.z
+            for ts, exp in zip(prev_state, expected)
+        )
+    return False
+
+
 def initial_sheet_state(grid_size: int) -> List[TriangleState]:
     topo = get_topology(grid_size)
     return [
@@ -1532,6 +1676,29 @@ def _count_connected_islands(topo: SheetTopology, subset_ids: Set[int]) -> Tuple
     return islands, max_sz
 
 
+def _clue_bonus(
+    difficulty: str,
+    clue_edges: int,
+    subgrid: int,
+    vc: Optional[Any],
+) -> float:
+    """Compute difficulty-calibrated visual clue / stealth bonus for candidate scoring."""
+    if vc is None:
+        return min(clue_edges, 16) * (0.25 if difficulty in ("expert", "master") else 0.6)
+    if difficulty == "easy":
+        return min(clue_edges, 16) * 0.60
+    if difficulty == "medium":
+        return (
+            min(clue_edges, 16) * 0.30
+            + min(vc.decoy_seams / max(1, subgrid), 16.0) * 0.25
+        )
+    return (
+        max(0.0, (0.58 - vc.clue_reveal_ratio) * 18.0)
+        + min(vc.stealth_crease_ratio, 0.55) * 8.0
+        + min(vc.decoy_seams / max(1, subgrid), 24.0) * 0.25
+    )
+
+
 def score_puzzle_candidate(
     topo: SheetTopology,
     steps: Sequence[FoldStep],
@@ -1562,7 +1729,11 @@ def score_puzzle_candidate(
         ):
             diag_folds += 1
 
-    subset_folds = sum(1 for s in steps if s.is_subset)
+    subset_folds = sum(
+        1
+        for s in steps
+        if s.is_subset and s.fold_type not in ("pocket_tuck", "inside_reverse", "sink", "cp_collapse")
+    )
     pocket_tucks = sum(1 for s in steps if s.fold_type == "pocket_tuck")
     inside_reverses = sum(1 for s in steps if s.fold_type == "inside_reverse")
     compound_folds = sum(
@@ -1609,6 +1780,11 @@ def score_puzzle_candidate(
     rot_bonus = (
         min(len(rots), 3) * 3.0 if difficulty in ("expert", "master") else len(rots) * (4.5 if difficulty != "easy" else 2.0)
     )
+    is_cyc = any(
+        bool(s.compound_params and s.compound_params.get("is_cyclic"))
+        for s in steps
+        if s.fold_type == "cp_collapse"
+    )
     tier_bonus = 0.0
     if difficulty == "easy":
         tier_bonus = -40.0 * diag_folds - 30.0 * adv_moves
@@ -1625,12 +1801,7 @@ def score_puzzle_candidate(
         if adv_moves == 0:
             tier_bonus -= 55.0
         elif cp_collapses > 0:
-            is_cyc = any(
-                bool(s.compound_params and s.compound_params.get("is_cyclic"))
-                for s in steps
-                if s.fold_type == "cp_collapse"
-            )
-            tier_bonus += 49.0 + (8.0 if is_cyc else 0.0)
+            tier_bonus += 50.0 + (7.0 if is_cyc else 0.0)
         elif compound_folds > 0:
             tier_bonus += 48.0 + 6.0 * min(compound_folds - 1, 1) + 4.0 * int(inside_reverses > 0 or pocket_tucks > 0)
         elif adv_moves == 1:
@@ -1644,12 +1815,7 @@ def score_puzzle_candidate(
         else:
             tier_bonus -= 25.0
         if cp_collapses > 0:
-            is_cyc = any(
-                bool(s.compound_params and s.compound_params.get("is_cyclic"))
-                for s in steps
-                if s.fold_type == "cp_collapse"
-            )
-            tier_bonus += 38.0 + (8.0 if is_cyc else 0.0)
+            tier_bonus += 38.0 + (6.0 if is_cyc else 0.0)
         elif compound_folds > 0:
             tier_bonus += 30.0 + 6.0 * min(compound_folds - 1, 1)
         elif adv_moves >= 2:
@@ -1663,29 +1829,11 @@ def score_puzzle_candidate(
 
         vc = analyze_visual_clues_raw(topo, front_map, back_ids, final_state)
 
-    if vc is not None:
-        if difficulty == "easy":
-            clue_bonus = min(clue_edges, 16) * 0.60
-        elif difficulty == "medium":
-            clue_bonus = (
-                min(clue_edges, 16) * 0.30
-                + min(vc.decoy_seams / max(1, subgrid), 16.0) * 0.25
-            )
-        else:
-            clue_bonus = (
-                max(0.0, (0.36 - vc.clue_reveal_ratio) * 18.0)
-                + min(vc.stealth_crease_ratio, 0.55) * 8.0
-                + min(vc.decoy_seams / max(1, subgrid), 24.0) * 0.25
-            )
-    else:
-        clue_bonus = min(clue_edges, 16) * (0.25 if difficulty in ("expert", "master") else 0.6)
+    clue_bonus = _clue_bonus(difficulty, clue_edges, subgrid, vc)
 
     back_bonus = min(back_islands, 8) * (0.4 if difficulty in ("expert", "master") else 0.9)
-    if cp_collapses > 0 and len(steps) == 1:
-        step_fit = 0.0
-    else:
-        mid_steps = 5.5 if difficulty in ("expert", "master") else 0.5 * (int(preset["min_steps"]) + int(preset["max_steps"]))
-        step_fit = -abs(len(steps) - mid_steps) * (0.9 if difficulty in ("expert", "master") else 1.8)
+    mid_steps = 5.5 if difficulty in ("expert", "master") else 0.5 * (int(preset["min_steps"]) + int(preset["max_steps"]))
+    step_fit = -abs(len(steps) - mid_steps) * (0.9 if difficulty in ("expert", "master") else 1.8)
 
     score = 100.0 + island_fit + rot_bonus + tier_bonus + clue_bonus + back_bonus + step_fit
     return PuzzleMetrics(
@@ -2053,6 +2201,13 @@ def _curated_compound_sequences(
 
     elif subgrid == 2 and sim_grid == 16 and sim_target == 8:
         # Half-grid sequences (visual coordinates are exact multiples of 0.5!)
+        # HG-0: Orthogonal half-grid wrap (x=1.5/5.5, y=1.5/5.5; works even with allow_diagonal=False)
+        seqs.append([
+            ("V", 3, -1, False, "simple", None, None),
+            ("V", 11, +1, False, "simple", None, None),
+            ("H", 3, -1, True, "simple", None, None),
+            ("H", 11, +1, True, "simple", None, None),
+        ])
         if allow_diagonal:
             # HG-1: Half-grid off-center wrap + diagonal (x=1.5/5.5, y=4.5/0.5, D2=2)
             seqs.append([
@@ -2207,9 +2362,34 @@ def _target_guided_lines(
     return lines
 
 
-_BEAM_EVALS_HALF_GRID_PASS = 200
-_BEAM_EVALS_FULL_GRID_PASS = 650
-_BEAM_EVALS_SINGLE_PASS = 2000
+class _BeamStep(NamedTuple):
+    kind: str
+    param: int
+    move_sign: int
+    valley: bool
+    is_subset: bool
+    fold_type: str
+    tuck_after_z: Optional[int]
+    moved_tri_ids: Tuple[int, ...]
+
+
+class _BeamNode(NamedTuple):
+    cost: float
+    state: List[TriangleState]
+    history: List[_BeamStep]
+
+
+class _RawCandidate(NamedTuple):
+    cost: float
+    next_state: List[TriangleState]
+    history: List[_BeamStep]
+    needs_check: bool
+    fold_type: str
+    tuck_after_z: Optional[int]
+    valley: bool
+    moved_set: Set[int]
+    prev_state: List[TriangleState]
+    state_key: Tuple[int, int, int, int, int, Tuple[Tuple[int, int, int], ...]]
 
 
 def _target_guided_beam_search(
@@ -2230,13 +2410,9 @@ def _target_guided_beam_search(
     max_steps: int,
     beam_width: int,
     seen_signatures: Set[Tuple[int, FrozenSet[int], FrozenSet[int]]],
-    max_evals: int = 2000,
+    max_evals: int = 750,
 ) -> List[PuzzleDesign]:
-    """Target-guided lazy beam search exploring simple, flap, pocket-tuck, inside-reverse, and sink folds.
-
-    The search is bounded by `max_evals` candidate fold evaluations (not wall-clock time) so the
-    same seed always yields the same puzzle regardless of machine speed or load.
-    """
+    """Target-guided lazy beam search exploring simple, flap, pocket-tuck, inside-reverse, and sink folds."""
     init_state = initial_sheet_state(sim_grid)
     init_pos = topo.init_pos_4x
     margin = sim_grid - sim_target
@@ -2270,32 +2446,20 @@ def _target_guided_beam_search(
     for tx, ty in windows:
         if evals >= max_evals or len(found_designs) >= 8:
             break
-        beam: List[Tuple[float, List[TriangleState], List[Tuple[str, int, int, bool, bool, str, Optional[int], Tuple[int, ...]]]]] = [
-            (0.0, init_state, [])
-        ]
+        beam: List[_BeamNode] = [_BeamNode(0.0, init_state, [])]
 
         for step in range(1, max_steps + 1):
             if evals >= max_evals or len(found_designs) >= 8:
                 break
-            raw_next: List[
-                Tuple[
-                    float,
-                    List[TriangleState],
-                    List[Tuple[str, int, int, bool, bool, str, Optional[int], Tuple[int, ...]]],
-                    bool,
-                    str,
-                    Optional[int],
-                    bool,
-                    Set[int],
-                    List[TriangleState],
-                ]
-            ] = []
-            seen_states: Set[Tuple[int, int, int, int, int, Tuple[int, ...]]] = set()
+            raw_next: List[_RawCandidate] = []
+            seen_states: Set[Tuple[int, int, int, int, int, Tuple[Tuple[int, int, int], ...]]] = set()
             rem = max_steps - step
 
-            for _, cur_state, hist in beam:
-                if evals >= max_evals:
+            for node in beam:
+                if evals >= max_evals or len(found_designs) >= 8:
                     break
+                cur_state = node.state
+                hist = node.history
                 lines = _target_guided_lines(
                     cur_state, sim_grid, tx, ty, sim_target, allow_diag and rem >= 1
                 )
@@ -2306,6 +2470,8 @@ def _target_guided_beam_search(
                 unique_zs = sorted({ts.z for ts in cur_state})
 
                 for li, (kind, param, ms) in enumerate(pick_lines):
+                    if evals >= max_evals or len(found_designs) >= 8:
+                        break
                     mov_list = [
                         ts.tri_id
                         for ts in cur_state
@@ -2352,6 +2518,8 @@ def _target_guided_beam_search(
                                             moves.append((True, mtup, mset, val, "pocket_tuck", tz))
 
                     for is_sub, mtup, mset, val, ftype, tz in moves:
+                        if evals >= max_evals or len(found_designs) >= 8:
+                            break
                         evals += 1
                         nxt = apply_fold_to_subset(
                             cur_state, mtup, kind, param, val, fold_type=ftype, tuck_after_z=tz
@@ -2364,34 +2532,49 @@ def _target_guided_beam_search(
                         if rem == 0 and (out > 0 or unc > 0 or bt > 0 or bb > 0):
                             continue
 
-                        nhist = hist + [(kind, param, ms, val, is_sub, ftype, tz, mtup)]
+                        nhist = hist + [_BeamStep(kind, param, ms, val, is_sub, ftype, tz, mtup)]
                         if out == 0 and unc == 0 and bt == 0 and bb == 0 and len(nhist) >= min_steps:
-                            if ftype == "pocket_tuck":
-                                assert tz is not None
-                                if not verify_pocket_tuck(topo, cur_state, nxt, mset, tz, val):
-                                    continue
-                            elif ftype == "inside_reverse":
-                                assert tz is not None
-                                if not verify_inside_reverse(topo, cur_state, nxt, mset, tz):
-                                    continue
-                            elif ftype == "sink":
-                                assert tz is not None
-                                if not verify_closed_sink(topo, cur_state, nxt, mset, tz):
-                                    continue
-                            elif is_sub:
-                                if not check_non_crossing(topo, nxt):
-                                    continue
+                            if not _verify_step(
+                                topo, cur_state, nxt, mset, ftype, tz, val, is_subset=is_sub
+                            ):
+                                continue
 
                             built_steps: List[FoldStep] = []
                             states_seq: List[List[TriangleState]] = [init_state]
                             cur_replay = init_state
-                            for s_idx, (sk, sp, sms, sval, ssub, sft, stz, smtup) in enumerate(nhist, start=1):
-                                desc = describe_fold(sk, sp, sms, sval, ssub, vis_grid, fold_type=sft, subgrid=subgrid)
+                            for s_idx, bstep in enumerate(nhist, start=1):
+                                desc = describe_fold(
+                                    bstep.kind,
+                                    bstep.param,
+                                    bstep.move_sign,
+                                    bstep.valley,
+                                    bstep.is_subset,
+                                    vis_grid,
+                                    fold_type=bstep.fold_type,
+                                    subgrid=subgrid,
+                                )
                                 built_steps.append(
-                                    FoldStep(s_idx, sk, sp, sms, sval, ssub, smtup, desc, sft, stz)
+                                    FoldStep(
+                                        s_idx,
+                                        bstep.kind,
+                                        bstep.param,
+                                        bstep.move_sign,
+                                        bstep.valley,
+                                        bstep.is_subset,
+                                        bstep.moved_tri_ids,
+                                        desc,
+                                        bstep.fold_type,
+                                        bstep.tuck_after_z,
+                                    )
                                 )
                                 cur_replay = apply_fold_to_subset(
-                                    cur_replay, smtup, sk, sp, sval, fold_type=sft, tuck_after_z=stz
+                                    cur_replay,
+                                    bstep.moved_tri_ids,
+                                    bstep.kind,
+                                    bstep.param,
+                                    bstep.valley,
+                                    fold_type=bstep.fold_type,
+                                    tuck_after_z=bstep.tuck_after_z,
                                 )
                                 states_seq.append(cur_replay)
 
@@ -2418,14 +2601,8 @@ def _target_guided_beam_search(
                             bt,
                             bb,
                             mtop,
-                            tuple(
-                                (t.pos_4x[0] ^ (t.pos_4x[1] << 5) ^ (t.z << 10))
-                                for t in nxt[::stride]
-                            ),
+                            tuple((t.pos_4x[0], t.pos_4x[1], t.z) for t in nxt[::stride]),
                         )
-                        if st_key in seen_states:
-                            continue
-                        seen_states.add(st_key)
 
                         cost = out * 1.4 + unc * 6.0 + bt * 0.9 + bb * 1.1 - mtop * 1.5
                         if ftype == "sink":
@@ -2442,27 +2619,38 @@ def _target_guided_beam_search(
                             cost -= 10.0
                         cost += rng.random() * 14.0
                         needs_check = (ftype != "simple") or is_sub
-                        raw_next.append((cost, nxt, nhist, needs_check, ftype, tz, val, mset, cur_state))
+                        raw_next.append(
+                            _RawCandidate(
+                                cost,
+                                nxt,
+                                nhist,
+                                needs_check,
+                                ftype,
+                                tz,
+                                val,
+                                mset,
+                                cur_state,
+                                st_key,
+                            )
+                        )
 
-            raw_next.sort(key=lambda item: item[0])
+            raw_next.sort(key=lambda item: item.cost)
             beam = []
-            for cost, nxt, nhist, needs_check, ftype, tz, val, mset, prev_state in raw_next:
-                if needs_check:
-                    if ftype == "pocket_tuck":
-                        assert tz is not None
-                        if not verify_pocket_tuck(topo, prev_state, nxt, mset, tz, val):
-                            continue
-                    elif ftype == "inside_reverse":
-                        assert tz is not None
-                        if not verify_inside_reverse(topo, prev_state, nxt, mset, tz):
-                            continue
-                    elif ftype == "sink":
-                        assert tz is not None
-                        if not verify_closed_sink(topo, prev_state, nxt, mset, tz):
-                            continue
-                    elif not check_non_crossing(topo, nxt):
-                        continue
-                beam.append((cost, nxt, nhist))
+            for cand in raw_next:
+                if cand.needs_check and not _verify_step(
+                    topo,
+                    cand.prev_state,
+                    cand.next_state,
+                    cand.moved_set,
+                    cand.fold_type,
+                    cand.tuck_after_z,
+                    cand.valley,
+                ):
+                    continue
+                if cand.state_key in seen_states:
+                    continue
+                seen_states.add(cand.state_key)
+                beam.append(_BeamNode(cand.cost, cand.next_state, cand.history))
                 if len(beam) >= beam_width:
                     break
             if not beam:
@@ -2537,6 +2725,8 @@ def _run_curated_sequence(
             cp["transpose"] = transpose
             cp["flip_x"] = flip_x
             cp["flip_y"] = flip_y
+            if not _verify_compound_prev_state(topo, cur_state, ftype, cp, sim_grid):
+                return None
             nxt_state, mov_ids, segs = apply_compound_step(
                 topo, cur_state, ftype, cp, sim_grid, subgrid=subgrid
             )
@@ -2562,7 +2752,7 @@ def _run_curated_sequence(
             picked: Optional[Tuple[bool, Tuple[int, ...], List[TriangleState]]] = None
             for opt_sub, opt_ids in sorted(sub_only, key=lambda item: len(item[1])):
                 cand_state = apply_fold_to_subset(cur_state, opt_ids, k2, p2, val, fold_type="flap")
-                if check_non_crossing(topo, cand_state):
+                if _verify_step(topo, cur_state, cand_state, set(opt_ids), "flap", None, val, is_subset=True):
                     picked = (opt_sub, opt_ids, cand_state)
                     break
             if picked is None:
@@ -2571,6 +2761,8 @@ def _run_curated_sequence(
                 is_sub, mov_ids_single = flap_opts[0]
                 ftype = "simple"
                 nxt_state = apply_fold_to_subset(cur_state, mov_ids_single, k2, p2, val)
+                if not _verify_step(topo, cur_state, nxt_state, set(mov_ids_single), ftype, tz, val, is_subset=is_sub):
+                    return None
             else:
                 is_sub, mov_ids_single, nxt_state = picked
         else:
@@ -2584,17 +2776,7 @@ def _run_curated_sequence(
             nxt_state = apply_fold_to_subset(
                 cur_state, mov_ids_single, k2, p2, val, fold_type=ftype, tuck_after_z=tz
             )
-            mset = set(mov_ids_single)
-            if ftype == "pocket_tuck":
-                if tz is None or not verify_pocket_tuck(topo, cur_state, nxt_state, mset, tz, val):
-                    return None
-            elif ftype == "inside_reverse":
-                if tz is None or not verify_inside_reverse(topo, cur_state, nxt_state, mset, tz):
-                    return None
-            elif ftype == "sink":
-                if tz is None or not verify_closed_sink(topo, cur_state, nxt_state, mset, tz):
-                    return None
-            elif not check_non_crossing(topo, nxt_state):
+            if not _verify_step(topo, cur_state, nxt_state, set(mov_ids_single), ftype, tz, val, is_subset=is_sub):
                 return None
 
         desc = describe_fold(k2, p2, ms2, val, is_sub, vis_grid, fold_type=ftype, subgrid=subgrid)
@@ -2629,10 +2811,37 @@ def generate_puzzle(
     folds (including partial-flap lifts, open-pocket tucks, inside-reverse folds,
     multi-crease compound collapses, half-grid creases, and global CP layer solving)
     and selects a diverse puzzle matching the requested difficulty.
+
+    Args:
+        grid_size: Side length of the unfolded square sheet (4 <= grid_size <= MAX_GRID_SIZE).
+        target_size: Side length of the folded target square (2 <= target_size < grid_size).
+        difficulty: Difficulty preset ("easy", "medium", "hard", "expert", "master").
+        seed: Optional integer PRNG seed for reproducible generation.
+        allow_diagonal: Override the preset flag enabling 45-degree diagonal folds when set.
+        allow_subset: Override the preset flag enabling partial-flap subset lifts when set.
+        allow_tuck: Override the preset flag enabling open-pocket tucks when set.
+        allow_reverse: Override the preset flag enabling inside-reverse folds when set.
+        allow_compound: Override the preset flag enabling compound folds when set.
+        allow_half_grid: Override the preset flag enabling half-grid creases when set
+            (supported only for `grid_size <= MAX_HALF_GRID_SIZE`, i.e., `<= 8`; raises
+            `ValueError` if explicitly requested on larger grids).
+        allow_cp_solver: Override the preset flag enabling CSP crease-pattern collapses when set.
+        enable_adversarial_scoring: Run blind whole-packet solver evaluation on top
+            candidates to rerank layouts, suppress simple-fold shortcuts on higher
+            tiers, and compute 0-100 deductive scores/grades (defaults to `True`, which
+            may change default seed selection relative to `enable_adversarial_scoring=False`).
     """
     difficulty = difficulty.lower()
     if difficulty not in DIFFICULTY_PRESETS:
         raise ValueError(f"Unknown difficulty '{difficulty}'. Choose from {list(DIFFICULTY_PRESETS)}")
+    if grid_size > MAX_GRID_SIZE:
+        raise ValueError(
+            f"Unsupported grid_size={grid_size}: maximum supported size is {MAX_GRID_SIZE}."
+        )
+    if allow_half_grid is True and grid_size > MAX_HALF_GRID_SIZE:
+        raise ValueError(
+            f"Half-grid creases (subgrid=2) require grid_size <= {MAX_HALF_GRID_SIZE} (got {grid_size})."
+        )
     if grid_size < 4 or target_size < 2 or target_size >= grid_size:
         raise ValueError(f"Invalid grid_size={grid_size}, target_size={target_size} (need 2 <= target < grid)")
     if grid_size * grid_size < 2 * target_size * target_size:
@@ -2661,7 +2870,7 @@ def generate_puzzle(
     candidates: List[PuzzleDesign] = []
     seen_signatures: Set[Tuple[int, FrozenSet[int], FrozenSet[int]]] = set()
 
-    subgrids_to_run: List[int] = [2, 1] if (use_hg and grid_size <= 8) else [1]
+    subgrids_to_run: List[int] = [2, 1] if (use_hg and grid_size <= MAX_HALF_GRID_SIZE) else [1]
     for sub in subgrids_to_run:
         sim_grid = grid_size * sub
         sim_target = target_size * sub
@@ -2696,13 +2905,12 @@ def generate_puzzle(
                     seen_signatures.add(sig)
                     candidates.append(design)
 
-        if sim_grid <= 16:
-            # Deterministic work budgets (candidate fold evaluations), calibrated to the search
-            # depth the former 0.38 s / 1.05 s wall-clock budgets reached on a typical machine.
-            if len(subgrids_to_run) > 1:
-                budget = _BEAM_EVALS_HALF_GRID_PASS if sub > 1 else _BEAM_EVALS_FULL_GRID_PASS
-            else:
-                budget = _BEAM_EVALS_SINGLE_PASS
+        if sim_grid <= MAX_GRID_SIZE:
+            eval_budget = (
+                400
+                if len(subgrids_to_run) > 1
+                else (750 if sim_grid <= 8 else (550 if sim_grid <= 12 else 320))
+            )
             beam_designs = _target_guided_beam_search(
                 topo=topo,
                 sim_grid=sim_grid,
@@ -2721,7 +2929,7 @@ def generate_puzzle(
                 max_steps=max_steps,
                 beam_width=beam_width,
                 seen_signatures=seen_signatures,
-                max_evals=budget,
+                max_evals=eval_budget,
             )
             candidates.extend(beam_designs)
 
@@ -2737,135 +2945,183 @@ def generate_puzzle(
                 subgrid=sub,
                 difficulty=difficulty,
                 seed=seed,
-                # Independent stream: how much randomness earlier stages consumed must not
-                # perturb the CP solver's choices.
-                rng=random.Random(seed * 1_000_003 + 7919 * sub + 2),
+                rng=rng,
                 seen_signatures=seen_signatures,
                 existing_designs=candidates,
+                allow_diagonal=use_diag,
             )
             candidates.extend(cp_designs)
 
     if not candidates:
         candidates.append(_deterministic_fallback_puzzle(grid_size, target_size, difficulty, seed, rng))
 
-    def _sort_key(d: PuzzleDesign) -> Tuple[object, ...]:
-        return (
-            round(d.metrics.score, 6),
-            (
-                d.metrics.half_grid_folds
-                + d.metrics.compound_folds
-                + d.metrics.cp_collapses
-                + d.metrics.pocket_tucks
-                + d.metrics.inside_reverses
-                + d.metrics.subset_folds
-            ),
-            -len(d.steps),
-            tuple((s.kind, s.param, s.fold_type) for s in d.steps),
-        )
+    if allow_half_grid is True:
+        hg_cands = [c for c in candidates if c.subgrid == 2 and c.metrics.half_grid_folds > 0]
+        if hg_cands:
+            candidates = hg_cands
 
-    candidates.sort(key=_sort_key, reverse=True)
+    candidates.sort(key=lambda d: _candidate_sort_key(d, use_final=False), reverse=True)
 
     if enable_adversarial_scoring:
-        from .difficulty import adversarial_rerank_adjustment, evaluate_deductive_difficulty
-
-        def _tech_tag(cand: PuzzleDesign) -> str:
-            for st in cand.steps:
-                if st.fold_type == "cp_collapse":
-                    is_cyc = bool(st.compound_params and st.compound_params.get("is_cyclic"))
-                    return "cp_cyclic" if is_cyc else "cp_acyclic"
-            for st in cand.steps:
-                if st.fold_type in ("squash", "swivel", "waterbomb", "sink", "twist"):
-                    return st.fold_type
-            if cand.metrics.inside_reverses > 0:
-                return "inside_reverse"
-            if cand.metrics.pocket_tucks > 0:
-                return "pocket_tuck"
-            if cand.metrics.subset_folds > 0:
-                return "flap"
-            return "simple"
-
-        pool_limit = 3 if difficulty == "master" else (5 if difficulty in ("hard", "expert") else 4)
-        band_cands = [c for c in candidates if c.metrics.score >= candidates[0].metrics.score - 16.0]
-        eval_pool: List[PuzzleDesign] = []
-        seen_tags: Set[str] = set()
-        seen_cands: Set[int] = set()
-
-        if difficulty in ("expert", "master"):
-            cp_target = 2 if difficulty == "expert" else 1
-            cp_seeded = 0
-            for c in band_cands:
-                if c.metrics.cp_collapses > 0:
-                    seen_tags.add(_tech_tag(c))
-                    eval_pool.append(c)
-                    seen_cands.add(id(c))
-                    cp_seeded += 1
-                    if cp_seeded >= cp_target or len(eval_pool) >= pool_limit:
-                        break
-        for c in band_cands:
-            if len(eval_pool) >= pool_limit:
-                break
-            if id(c) in seen_cands:
-                continue
-            tag = _tech_tag(c)
-            if tag not in seen_tags:
-                seen_tags.add(tag)
-                eval_pool.append(c)
-                seen_cands.add(id(c))
-        if len(eval_pool) < pool_limit:
-            for c in band_cands:
-                if id(c) not in seen_cands:
-                    eval_pool.append(c)
-                    seen_cands.add(id(c))
-                    if len(eval_pool) >= pool_limit:
-                        break
-        if not eval_pool:
-            eval_pool = [candidates[0]]
-
-        bw = (
-            5
-            if difficulty == "master"
-            else (
-                7
-                if difficulty == "expert"
-                else (8 if difficulty == "hard" else (14 if difficulty == "medium" else 10))
-            )
-        )
-        mn = (
-            18
-            if difficulty == "master"
-            else (
-                40
-                if difficulty == "expert"
-                else (55 if difficulty == "hard" else (65 if difficulty == "medium" else 55))
-            )
-        )
-        for cand in eval_pool:
-            rep = evaluate_deductive_difficulty(cand, beam_width=bw, max_depth=8, max_nodes=mn)
-            adj = adversarial_rerank_adjustment(
-                rep, difficulty, is_interlocked=cand.metrics.is_interlocked
-            )
-            cand.metrics = replace(
-                cand.metrics,
-                score=cand.metrics.score + adj,
-                deductive_score=rep.deductive_score,
-                difficulty_grade=rep.difficulty_grade,
-                clue_reveal_ratio=rep.visual_clues.clue_reveal_ratio,
-                stealth_creases=rep.visual_clues.stealth_creases,
-                decoy_seams=rep.visual_clues.decoy_seams,
-                greedy_solved=rep.solver.greedy_solved,
-                solver_backtracks=rep.solver.backtracks,
-                requires_advanced_technique=rep.solver.requires_advanced_technique,
-                has_simple_shortcut=rep.has_simple_shortcut,
-            )
-
-        eval_pool.sort(key=_sort_key, reverse=True)
-        top_tier = [c for c in eval_pool if c.metrics.score >= eval_pool[0].metrics.score - 14.0]
+        top_tier = _rerank_candidates_adversarially(candidates, difficulty)
     else:
         top_tier = [c for c in candidates if c.metrics.score >= candidates[0].metrics.score - 14.0]
+        top_tier = _balance_cp_top_tier(top_tier)
 
     chosen = top_tier[seed % len(top_tier)]
-    assert verify_puzzle(chosen), "Generated puzzle failed verification invariant!"
+    if not verify_puzzle(chosen):
+        raise RuntimeError("Generated puzzle failed verification invariant!")
     return chosen
+
+
+def _candidate_sort_key(d: PuzzleDesign, use_final: bool = False) -> Tuple[object, ...]:
+    rank_score = d.metrics.final_score if use_final else d.metrics.score
+    return (
+        round(rank_score, 6),
+        (
+            d.metrics.half_grid_folds
+            + d.metrics.compound_folds
+            + d.metrics.cp_collapses
+            + d.metrics.pocket_tucks
+            + d.metrics.inside_reverses
+            + d.metrics.subset_folds
+        ),
+        -len(d.steps),
+        tuple((s.kind, s.param, s.fold_type) for s in d.steps),
+    )
+
+
+def _candidate_technique_tag(cand: PuzzleDesign) -> str:
+    for st in cand.steps:
+        if st.fold_type == "cp_collapse":
+            is_cyc = bool(st.compound_params and st.compound_params.get("is_cyclic"))
+            return "cp_cyclic" if is_cyc else "cp_acyclic"
+    for st in cand.steps:
+        if st.fold_type in ("squash", "swivel", "waterbomb", "sink", "twist"):
+            return st.fold_type
+    if cand.metrics.inside_reverses > 0:
+        return "inside_reverse"
+    if cand.metrics.pocket_tucks > 0:
+        return "pocket_tuck"
+    if cand.metrics.subset_folds > 0:
+        return "flap"
+    return "simple"
+
+
+def _select_adversarial_pool(
+    candidates: Sequence[PuzzleDesign],
+    difficulty: str,
+    preset_cfg: Dict[str, Any],
+) -> List[PuzzleDesign]:
+    """Select a technique-diverse candidate pool within the top structural score band."""
+    pool_limit = int(preset_cfg["pool_limit"])
+    capture_band = max(16.0, float(preset_cfg["score_band"]))
+    cp_target = int(preset_cfg.get("cp_target", 0))
+
+    band_cands = [
+        c for c in candidates if c.metrics.score >= candidates[0].metrics.score - capture_band
+    ]
+    eval_pool: List[PuzzleDesign] = []
+    seen_tags: Set[str] = set()
+    seen_cands: Set[int] = set()
+
+    if cp_target > 0:
+        cp_band_cands = [
+            c for c in candidates if c.metrics.score >= candidates[0].metrics.score - 22.0
+        ]
+        cp_seeded = 0
+        for c in cp_band_cands:
+            if c.metrics.cp_collapses > 0:
+                seen_tags.add(_candidate_technique_tag(c))
+                eval_pool.append(c)
+                seen_cands.add(id(c))
+                cp_seeded += 1
+                if cp_seeded >= cp_target or len(eval_pool) >= pool_limit:
+                    break
+
+    for c in band_cands:
+        if len(eval_pool) >= pool_limit:
+            break
+        if id(c) in seen_cands:
+            continue
+        tag = _candidate_technique_tag(c)
+        if tag not in seen_tags:
+            seen_tags.add(tag)
+            eval_pool.append(c)
+            seen_cands.add(id(c))
+
+    if len(eval_pool) < pool_limit:
+        for c in band_cands:
+            if id(c) not in seen_cands:
+                eval_pool.append(c)
+                seen_cands.add(id(c))
+                if len(eval_pool) >= pool_limit:
+                    break
+
+    return eval_pool or [candidates[0]]
+
+
+def _rerank_candidates_adversarially(
+    candidates: Sequence[PuzzleDesign],
+    difficulty: str,
+) -> List[PuzzleDesign]:
+    """Score top candidates with the uniform blind solver and filter simple shortcuts."""
+    from .difficulty import (
+        ADVERSARIAL_PRESETS,
+        adversarial_rerank_adjustment,
+        evaluate_deductive_difficulty,
+    )
+
+    cfg = ADVERSARIAL_PRESETS[difficulty]
+    eval_pool = _select_adversarial_pool(candidates, difficulty, cfg)
+    bw = int(cfg["beam_width"])
+    md = int(cfg["max_depth"])
+    mn = int(cfg["max_nodes"])
+
+    for cand in eval_pool:
+        rep = evaluate_deductive_difficulty(cand, beam_width=bw, max_depth=md, max_nodes=mn)
+        adj = adversarial_rerank_adjustment(
+            rep, difficulty, is_interlocked=cand.metrics.is_interlocked
+        )
+        cand.metrics = replace(
+            cand.metrics,
+            rerank_adjustment=round(adj, 3),
+            deductive_score=rep.deductive_score,
+            difficulty_grade=rep.difficulty_grade,
+            clue_reveal_ratio=rep.visual_clues.clue_reveal_ratio,
+            stealth_creases=rep.visual_clues.stealth_creases,
+            decoy_seams=rep.visual_clues.decoy_seams,
+            greedy_solved=rep.solver.greedy_solved,
+            solver_backtracks=rep.solver.backtracks,
+            requires_advanced_technique=rep.solver.requires_advanced_technique,
+            has_simple_shortcut=rep.has_simple_shortcut,
+        )
+
+    eval_pool.sort(key=lambda d: _candidate_sort_key(d, use_final=True), reverse=True)
+    score_band = float(cfg["score_band"])
+    top_band = [
+        c for c in eval_pool if c.metrics.final_score >= eval_pool[0].metrics.final_score - score_band
+    ]
+    if difficulty in ("hard", "expert", "master"):
+        honest = [c for c in top_band if not c.metrics.has_simple_shortcut]
+        if honest:
+            top_band = honest
+    return _balance_cp_top_tier(top_band)
+
+
+def _balance_cp_top_tier(top_tier: List[PuzzleDesign]) -> List[PuzzleDesign]:
+    """Keep 1-step CP collapses balanced with multi-step designs in `top_tier`."""
+    cp_cands = [c for c in top_tier if c.metrics.cp_collapses > 0]
+    non_cp = [c for c in top_tier if c.metrics.cp_collapses == 0]
+    if not cp_cands or not non_cp:
+        return top_tier
+    capped_cp = cp_cands[: len(non_cp)]
+    merged: List[PuzzleDesign] = []
+    for a, b in zip(capped_cp, non_cp):
+        merged.extend((a, b))
+    if len(non_cp) > len(capped_cp):
+        merged.extend(non_cp[len(capped_cp) :])
+    return merged
 
 
 def _deterministic_fallback_puzzle(
@@ -2873,104 +3129,129 @@ def _deterministic_fallback_puzzle(
 ) -> PuzzleDesign:
     """Guaranteed orthogonal accordion/edge-wrap fallback for any grid_size > target_size."""
     topo = get_topology(grid_size)
-    cur_state = initial_sheet_state(grid_size)
-    states = [cur_state]
-    steps: List[FoldStep] = []
-
-    left_trim = (grid_size - target_size) // 2
-    right_trim = (grid_size - target_size) - left_trim
-    top_trim = (grid_size - target_size) // 2
-    bot_trim = (grid_size - target_size) - top_trim
-
-    cur_min_x, cur_max_x = 0, grid_size
-    while cur_min_x < left_trim:
-        step_w = min(left_trim - cur_min_x, target_size)
-        vx = cur_min_x + step_w
-        _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "V", vx, -1, False)[0]
-        cur_state = apply_fold_to_subset(cur_state, mov_ids, "V", vx, False)
-        steps.append(
-            FoldStep(
-                len(steps) + 1,
-                "V",
-                vx,
-                -1,
-                False,
-                False,
-                mov_ids,
-                describe_fold("V", vx, -1, False, False, grid_size),
+    margin = grid_size - target_size
+    lo_trim = max(0, margin - target_size)
+    hi_trim = min(margin, target_size)
+    trials: List[Tuple[int, int, bool, bool]] = []
+    if lo_trim <= hi_trim:
+        trials.append(
+            (
+                rng.randint(lo_trim, hi_trim),
+                rng.randint(lo_trim, hi_trim),
+                rng.choice([False, True]),
+                rng.choice([False, True]),
             )
         )
-        states.append(cur_state)
-        cur_min_x = vx
+    trials.append((margin // 2, margin // 2, False, False))
 
-    while cur_max_x > grid_size - right_trim:
-        step_w = min(cur_max_x - (grid_size - right_trim), target_size)
-        vx = cur_max_x - step_w
-        _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "V", vx, +1, False)[0]
-        cur_state = apply_fold_to_subset(cur_state, mov_ids, "V", vx, False)
-        steps.append(
-            FoldStep(
-                len(steps) + 1,
-                "V",
-                vx,
-                +1,
-                False,
-                False,
-                mov_ids,
-                describe_fold("V", vx, +1, False, False, grid_size),
-            )
-        )
-        states.append(cur_state)
-        cur_max_x = vx
+    for left_trim, top_trim, h_first, first_valley in trials:
+        cur_state = initial_sheet_state(grid_size)
+        states = [cur_state]
+        steps: List[FoldStep] = []
+        right_trim = margin - left_trim
+        bot_trim = margin - top_trim
+        v_valley = (not first_valley) if h_first else first_valley
+        h_valley = first_valley if h_first else (not first_valley)
 
-    cur_min_y, cur_max_y = 0, grid_size
-    while cur_min_y < top_trim:
-        step_h = min(top_trim - cur_min_y, target_size)
-        hy = cur_min_y + step_h
-        _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "H", hy, -1, True)[0]
-        cur_state = apply_fold_to_subset(cur_state, mov_ids, "H", hy, True)
-        steps.append(
-            FoldStep(
-                len(steps) + 1,
-                "H",
-                hy,
-                -1,
-                True,
-                False,
-                mov_ids,
-                describe_fold("H", hy, -1, True, False, grid_size),
-            )
-        )
-        states.append(cur_state)
-        cur_min_y = hy
+        def _trim_v() -> None:
+            nonlocal cur_state
+            cur_min_x, cur_max_x = 0, grid_size
+            while cur_min_x < left_trim:
+                step_w = min(left_trim - cur_min_x, target_size)
+                vx = cur_min_x + step_w
+                _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "V", vx, -1, v_valley)[0]
+                cur_state = apply_fold_to_subset(cur_state, mov_ids, "V", vx, v_valley)
+                steps.append(
+                    FoldStep(
+                        len(steps) + 1,
+                        "V",
+                        vx,
+                        -1,
+                        v_valley,
+                        False,
+                        mov_ids,
+                        describe_fold("V", vx, -1, v_valley, False, grid_size),
+                    )
+                )
+                states.append(cur_state)
+                cur_min_x = vx
+            while cur_max_x > grid_size - right_trim:
+                step_w = min(cur_max_x - (grid_size - right_trim), target_size)
+                vx = cur_max_x - step_w
+                _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "V", vx, +1, v_valley)[0]
+                cur_state = apply_fold_to_subset(cur_state, mov_ids, "V", vx, v_valley)
+                steps.append(
+                    FoldStep(
+                        len(steps) + 1,
+                        "V",
+                        vx,
+                        +1,
+                        v_valley,
+                        False,
+                        mov_ids,
+                        describe_fold("V", vx, +1, v_valley, False, grid_size),
+                    )
+                )
+                states.append(cur_state)
+                cur_max_x = vx
 
-    while cur_max_y > grid_size - bot_trim:
-        step_h = min(cur_max_y - (grid_size - bot_trim), target_size)
-        hy = cur_max_y - step_h
-        _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "H", hy, +1, True)[0]
-        cur_state = apply_fold_to_subset(cur_state, mov_ids, "H", hy, True)
-        steps.append(
-            FoldStep(
-                len(steps) + 1,
-                "H",
-                hy,
-                +1,
-                True,
-                False,
-                mov_ids,
-                describe_fold("H", hy, +1, True, False, grid_size),
-            )
-        )
-        states.append(cur_state)
-        cur_max_y = hy
+        def _trim_h() -> None:
+            nonlocal cur_state
+            cur_min_y, cur_max_y = 0, grid_size
+            while cur_min_y < top_trim:
+                step_h = min(top_trim - cur_min_y, target_size)
+                hy = cur_min_y + step_h
+                _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "H", hy, -1, h_valley)[0]
+                cur_state = apply_fold_to_subset(cur_state, mov_ids, "H", hy, h_valley)
+                steps.append(
+                    FoldStep(
+                        len(steps) + 1,
+                        "H",
+                        hy,
+                        -1,
+                        h_valley,
+                        False,
+                        mov_ids,
+                        describe_fold("H", hy, -1, h_valley, False, grid_size),
+                    )
+                )
+                states.append(cur_state)
+                cur_min_y = hy
+            while cur_max_y > grid_size - bot_trim:
+                step_h = min(cur_max_y - (grid_size - bot_trim), target_size)
+                hy = cur_max_y - step_h
+                _, mov_ids = compute_subset_flap_candidates(topo, cur_state, "H", hy, +1, h_valley)[0]
+                cur_state = apply_fold_to_subset(cur_state, mov_ids, "H", hy, h_valley)
+                steps.append(
+                    FoldStep(
+                        len(steps) + 1,
+                        "H",
+                        hy,
+                        +1,
+                        h_valley,
+                        False,
+                        mov_ids,
+                        describe_fold("H", hy, +1, h_valley, False, grid_size),
+                    )
+                )
+                states.append(cur_state)
+                cur_max_y = hy
 
-    design = _build_design_from_steps(topo, grid_size, target_size, difficulty, seed, steps, states)
-    if design is None:
-        raise RuntimeError(
-            f"Could not construct valid single-sided folding puzzle for {grid_size}x{grid_size} -> {target_size}x{target_size} "
-            f"(note: single-sided folding puzzles require unfolded area >= 2 * target area, i.e. N^2 >= 2 * M^2)."
-        )
-    return design
+        if h_first:
+            _trim_h()
+            _trim_v()
+        else:
+            _trim_v()
+            _trim_h()
+
+        design = _build_design_from_steps(topo, grid_size, target_size, difficulty, seed, steps, states)
+        if design is not None and verify_puzzle(design):
+            return design
+
+    raise RuntimeError(
+        f"Could not construct valid single-sided folding puzzle for {grid_size}x{grid_size} -> {target_size}x{target_size} "
+        f"(note: single-sided folding puzzles require unfolded area >= 2 * target area, i.e. N^2 >= 2 * M^2)."
+    )
 
 
 def verify_puzzle(design: PuzzleDesign) -> bool:
@@ -2994,10 +3275,12 @@ def verify_puzzle(design: PuzzleDesign) -> bool:
         if step.fold_type in ("squash", "swivel", "waterbomb", "twist"):
             if not step.compound_params:
                 return False
-            next_state, exp_moved, _ = apply_compound_step(
+            if not _verify_compound_prev_state(topo, state, step.fold_type, step.compound_params, sim_grid):
+                return False
+            next_state, exp_moved, exp_segs = apply_compound_step(
                 topo, state, step.fold_type, step.compound_params, sim_grid, subgrid=sub
             )
-            if set(step.moved_tri_ids) != set(exp_moved):
+            if set(step.moved_tri_ids) != set(exp_moved) or step.crease_segments != exp_segs:
                 return False
             if not (check_mesh_isometry(topo, next_state) and check_non_crossing(topo, next_state)):
                 return False
@@ -3023,22 +3306,16 @@ def verify_puzzle(design: PuzzleDesign) -> bool:
                 tuck_after_z=step.tuck_after_z,
             )
             mset = set(step.moved_tri_ids)
-            if step.fold_type == "pocket_tuck":
-                if step.tuck_after_z is None or not verify_pocket_tuck(
-                    topo, state, next_state, mset, step.tuck_after_z, step.valley
-                ):
-                    return False
-            elif step.fold_type == "inside_reverse":
-                if step.tuck_after_z is None or not verify_inside_reverse(
-                    topo, state, next_state, mset, step.tuck_after_z
-                ):
-                    return False
-            elif step.fold_type == "sink":
-                if step.tuck_after_z is None or not verify_closed_sink(
-                    topo, state, next_state, mset, step.tuck_after_z
-                ):
-                    return False
-            elif not check_non_crossing(topo, next_state):
+            if not _verify_step(
+                topo,
+                state,
+                next_state,
+                mset,
+                step.fold_type,
+                step.tuck_after_z,
+                step.valley,
+                is_subset=step.is_subset,
+            ):
                 return False
         state = next_state
 
