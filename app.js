@@ -143,6 +143,17 @@
 
   const LAYER_STEP_3D = 0.038;
   const BASE_HOVER_3D = 0.05;
+  const MC_PBD_ITERATIONS = 22;
+  const MC_EDGE_STIFFNESS = 0.68;
+  const MC_FOLD_PAIR_STIFFNESS = 0.50;
+  const MC_ARCH_SCALE = 0.96;
+  const MC_ROT_Z_SCALE = 0.42;
+  const MC_TRANSLATE_LIFT = 0.12;
+  const OVERLAP_DEPTH_EPS = 1e-4;
+  const COPLANAR_NORMAL_DOT = 0.999;
+  const BBOX_OVERLAP_PAD = 1e-4;
+  const MIN_OVERLAP_AREA2 = 1e-4;
+  const MIN_TRI_AREA2_OVERLAP = 1e-6;
   const HINGED_FOLD_TYPES_3D = new Set(["weave_tuck", "pocket_tuck", "inside_reverse", "simple", "flap"]);
   const DEFAULT_PROGRESS_3D = {
     weave_tuck: 0.28,
@@ -226,13 +237,14 @@
     }
     edgeTris.forEach((lst) => {
       if (lst.length === 2) {
-        const t1 = lst[0];
-        const t2 = lst[1];
+        const t1 = Math.min(lst[0], lst[1]);
+        const t2 = Math.max(lst[0], lst[1]);
         edges.push([t1, t2]);
         adj[t1].push(t2);
         adj[t2].push(t1);
       }
     });
+    edges.sort((e1, e2) => (e1[0] - e2[0]) || (e1[1] - e2[1]));
     return { adj, edges };
   }
 
@@ -325,7 +337,797 @@
     return null;
   }
 
-  function getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, hPre, hPost, undersideView) {
+  function earClipTriangulate2DJS(poly, vList) {
+    const pts = poly.slice();
+    if (pts.length < 3) return [];
+    let area2 = 0.0;
+    const m0 = pts.length;
+    for (let i = 0; i < m0; i++) {
+      const [x0, y0] = vList[pts[i]];
+      const [x1, y1] = vList[pts[(i + 1) % m0]];
+      area2 += x0 * y1 - x1 * y0;
+    }
+    if (area2 < 0.0) pts.reverse();
+
+    const cross2 = (a, b, c) => {
+      const [ax, ay] = vList[a];
+      const [bx, by] = vList[b];
+      const [cx, cy] = vList[c];
+      return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    };
+
+    const ptInTri = (p, a, b, c) => {
+      const [px, py] = vList[p];
+      const [ax, ay] = vList[a];
+      const [bx, by] = vList[b];
+      const [cx, cy] = vList[c];
+      return (
+        (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= -1e-9 &&
+        (cx - bx) * (py - by) - (cy - by) * (px - bx) >= -1e-9 &&
+        (ax - cx) * (py - cy) - (ay - cy) * (px - cx) >= -1e-9
+      );
+    };
+
+    const tris = [];
+    let guard = 0;
+    while (pts.length > 3 && guard < 256) {
+      guard += 1;
+      let found = false;
+      const m = pts.length;
+      for (let i = 0; i < m; i++) {
+        const iPrev = (i - 1 + m) % m;
+        const iNext = (i + 1) % m;
+        const a = pts[iPrev];
+        const b = pts[i];
+        const c = pts[iNext];
+        if (cross2(a, b, c) <= 1e-9) continue;
+        let inside = false;
+        for (let j = 0; j < m; j++) {
+          if (j === iPrev || j === i || j === iNext) continue;
+          if (ptInTri(pts[j], a, b, c)) {
+            inside = true;
+            break;
+          }
+        }
+        if (inside) continue;
+        tris.push([a, b, c]);
+        pts.splice(i, 1);
+        found = true;
+        break;
+      }
+      if (!found) break;
+    }
+    if (pts.length === 3) tris.push([pts[0], pts[1], pts[2]]);
+    return tris;
+  }
+
+  function buildCoarseCpSolutionJS(preState, postState, topo, gxFn, gyFn, zPostFn) {
+    const numTris = preState.length;
+    if (numTris === 0) return null;
+    let maxZPre = 0;
+    for (let i = 0; i < numTris; i++) {
+      if (preState[i].z > maxZPre) maxZPre = preState[i].z;
+    }
+    if (maxZPre !== 0) return null;
+
+    const r5 = (v) => {
+      const r = Math.round(v * 1e5) / 1e5;
+      return r === 0 ? 0 : r;
+    };
+
+    const vPre = new Array(numTris);
+    const vPost = new Array(numTris);
+    const mot = new Array(numTris);
+    for (let tid = 0; tid < numTris; tid++) {
+      const v0 = preState[tid].verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
+      const v1 = postState[tid].verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
+      vPre[tid] = v0;
+      vPost[tid] = v1;
+
+      const dx0 = v0[1][0] - v0[0][0], dy0 = v0[1][1] - v0[0][1];
+      const ex0 = v0[2][0] - v0[0][0], ey0 = v0[2][1] - v0[0][1];
+      const det = dx0 * ey0 - dy0 * ex0;
+      if (Math.abs(det) < 1e-9) return null;
+
+      const dx1 = v1[1][0] - v1[0][0], dy1 = v1[1][1] - v1[0][1];
+      const ex1 = v1[2][0] - v1[0][0], ey1 = v1[2][1] - v1[0][1];
+      const a = Math.round((dx1 * ey0 - ex1 * dy0) / det) || 0;
+      const b = Math.round((-dx1 * ex0 + ex1 * dx0) / det) || 0;
+      const c = Math.round((dy1 * ey0 - ey1 * dy0) / det) || 0;
+      const dd = Math.round((-dy1 * ex0 + ey1 * dx0) / det) || 0;
+      const tx = r5(v1[0][0] - (a * v0[0][0] + b * v0[0][1]));
+      const ty = r5(v1[0][1] - (c * v0[0][0] + dd * v0[0][1]));
+      mot[tid] = { a, b, c, dd, tx, ty, key: `${a},${b},${c},${dd},${tx},${ty}` };
+    }
+
+    const fid = new Int32Array(numTris).fill(-1);
+    const faces = [];
+    for (let tid = 0; tid < numTris; tid++) {
+      if (fid[tid] !== -1) continue;
+      const cid = faces.length;
+      const comp = [];
+      const queue = [tid];
+      fid[tid] = cid;
+      const m0Key = mot[tid].key;
+      const zp0 = preState[tid].z;
+      const zq0 = postState[tid].z;
+      while (queue.length > 0) {
+        const u = queue.pop();
+        comp.push(u);
+        const nbs = topo.adj[u];
+        for (let ni = 0; ni < nbs.length; ni++) {
+          const nb = nbs[ni];
+          if (
+            fid[nb] === -1 &&
+            mot[nb].key === m0Key &&
+            preState[nb].z === zp0 &&
+            postState[nb].z === zq0
+          ) {
+            fid[nb] = cid;
+            queue.push(nb);
+          }
+        }
+      }
+      faces.push(comp);
+    }
+
+    if (faces.length < 2) return null;
+
+    const idFaces = [];
+    for (let fi = 0; fi < faces.length; fi++) {
+      const m = mot[faces[fi][0]];
+      if (m.a === 1 && m.b === 0 && m.c === 0 && m.dd === 1 && Math.abs(m.tx) < 1e-4 && Math.abs(m.ty) < 1e-4) {
+        idFaces.push(fi);
+      }
+    }
+    if (idFaces.length === 0) return null;
+    let baseF = idFaces[0];
+    for (let i = 1; i < idFaces.length; i++) {
+      if (faces[idFaces[i]].length > faces[baseF].length) baseF = idFaces[i];
+    }
+
+    const fMot = faces.map((comp) => mot[comp[0]]);
+    const fDet = fMot.map((m) => m.a * m.dd - m.b * m.c);
+    const fZPost = faces.map((comp) => zPostFn(postState[comp[0]]));
+    const zBasePost = fZPost[baseF];
+
+    const fPolys = [];
+    for (let fi = 0; fi < faces.length; fi++) {
+      const comp = faces[fi];
+      const dirEdges = new Map();
+      for (let j = 0; j < comp.length; j++) {
+        let pts = vPre[comp[j]];
+        const ax = pts[0][0], ay = pts[0][1], bx = pts[1][0], by = pts[1][1], cx = pts[2][0], cy = pts[2][1];
+        if ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax) < 0.0) {
+          pts = [pts[0], pts[2], pts[1]];
+        }
+        for (let k = 0; k < 3; k++) {
+          const p0 = [r5(pts[k][0]), r5(pts[k][1])];
+          const p1 = [r5(pts[(k + 1) % 3][0]), r5(pts[(k + 1) % 3][1])];
+          const k0 = `${p0[0]},${p0[1]}`;
+          const k1 = `${p1[0]},${p1[1]}`;
+          const revKey = `${k1}->${k0}`;
+          const revEntry = dirEdges.get(revKey);
+          if (revEntry && revEntry.cnt > 0) {
+            revEntry.cnt -= 1;
+          } else {
+            const fwdKey = `${k0}->${k1}`;
+            let fwdEntry = dirEdges.get(fwdKey);
+            if (!fwdEntry) {
+              fwdEntry = { k0, k1, p0, cnt: 0 };
+              dirEdges.set(fwdKey, fwdEntry);
+            }
+            fwdEntry.cnt += 1;
+          }
+        }
+      }
+      const nxt = new Map();
+      const ptsMap = new Map();
+      for (const entry of dirEdges.values()) {
+        if (entry.cnt > 1) return null;
+        if (entry.cnt === 1) {
+          if (nxt.has(entry.k0)) return null;
+          nxt.set(entry.k0, entry.k1);
+          ptsMap.set(entry.k0, entry.p0);
+        }
+      }
+      if (nxt.size < 3) return null;
+      let start = null;
+      let startPt = null;
+      nxt.forEach((_, k0) => {
+        const p = ptsMap.get(k0);
+        if (start === null || p[0] < startPt[0] || (p[0] === startPt[0] && p[1] < startPt[1])) {
+          start = k0;
+          startPt = p;
+        }
+      });
+      const loopKeys = [start];
+      let cur = nxt.get(start);
+      while (cur !== undefined && cur !== start && loopKeys.length <= nxt.size + 1) {
+        loopKeys.push(cur);
+        cur = nxt.get(cur);
+      }
+      if (cur !== start || loopKeys.length !== nxt.size) return null;
+      fPolys.push(loopKeys.map((k) => ({ key: k, pt: ptsMap.get(k) })));
+    }
+
+    const ptFaces = new Map();
+    for (let fi = 0; fi < fPolys.length; fi++) {
+      const loop = fPolys[fi];
+      for (let i = 0; i < loop.length; i++) {
+        let s = ptFaces.get(loop[i].key);
+        if (!s) {
+          s = new Set();
+          ptFaces.set(loop[i].key, s);
+        }
+        s.add(fi);
+      }
+    }
+
+    const corners = new Map();
+    for (let fi = 0; fi < fPolys.length; fi++) {
+      const loop = fPolys[fi];
+      const m = loop.length;
+      for (let i = 0; i < m; i++) {
+        const pPrev = loop[(i - 1 + m) % m].pt;
+        const pCur = loop[i];
+        const pNext = loop[(i + 1) % m].pt;
+        const v1x = pCur.pt[0] - pPrev[0], v1y = pCur.pt[1] - pPrev[1];
+        const v2x = pNext[0] - pCur.pt[0], v2y = pNext[1] - pCur.pt[1];
+        if (Math.abs(v1x * v2y - v1y * v2x) > 1e-6 || ptFaces.get(pCur.key).size >= 3) {
+          corners.set(pCur.key, pCur.pt);
+        }
+      }
+    }
+
+    const vEntries = Array.from(corners.entries()).sort((a, b) =>
+      a[1][0] !== b[1][0] ? a[1][0] - b[1][0] : a[1][1] - b[1][1]
+    );
+    const vList = vEntries.map((e) => e[1]);
+    const vIdx = new Map(vEntries.map((e, idx) => [e[0], idx]));
+    const polysIdx = fPolys.map((loop) =>
+      loop.filter((item) => vIdx.has(item.key)).map((item) => vIdx.get(item.key))
+    );
+    if (polysIdx.some((poly) => poly.length < 3)) return null;
+
+    const edgeToFaces = new Map();
+    for (let fi = 0; fi < polysIdx.length; fi++) {
+      const pidx = polysIdx[fi];
+      const m = pidx.length;
+      for (let i = 0; i < m; i++) {
+        const aI = pidx[i];
+        const bI = pidx[(i + 1) % m];
+        const va = Math.min(aI, bI);
+        const vb = Math.max(aI, bI);
+        const ek = `${va},${vb}`;
+        let lst = edgeToFaces.get(ek);
+        if (!lst) {
+          lst = [];
+          edgeToFaces.set(ek, lst);
+        }
+        lst.push(fi);
+      }
+    }
+
+    const creases = new Map();
+    const vCreases = Array.from({ length: vList.length }, () => []);
+    for (const [ek, flist] of edgeToFaces.entries()) {
+      if (flist.length > 2) return null;
+      if (flist.length === 2) {
+        const [f1, f2] = flist;
+        const z1 = fZPost[f1];
+        const z2 = fZPost[f2];
+        const pol = fDet[f1] === 1 ? (z2 > z1 ? 1 : -1) : (z1 > z2 ? 1 : -1);
+        const parts = ek.split(",");
+        const va = Number(parts[0]);
+        const vb = Number(parts[1]);
+        creases.set(ek, { va, vb, f1, f2, pol });
+        vCreases[va].push(ek);
+        vCreases[vb].push(ek);
+      }
+    }
+
+    // 90-degree orthogonal degree-4 vertex scheduling: same-polarity opposite pair leads
+    const creasePhase = new Map();
+    for (let vi = 0; vi < vList.length; vi++) {
+      const elist = vCreases[vi];
+      if (elist.length !== 4) continue;
+      const pv = vList[vi];
+      const dirs = [];
+      for (let j = 0; j < elist.length; j++) {
+        const ek = elist[j];
+        const crObj = creases.get(ek);
+        const other = crObj.va === vi ? crObj.vb : crObj.va;
+        const po = vList[other];
+        const dx = po[0] - pv[0];
+        const dy = po[1] - pv[1];
+        const dm = Math.hypot(dx, dy) || 1.0;
+        dirs.push([Math.atan2(dy, dx), dx / dm, dy / dm, ek, crObj.pol]);
+      }
+      dirs.sort((a, b) => a[0] - b[0]);
+      const d01 = Math.abs(dirs[0][1] * dirs[1][1] + dirs[0][2] * dirs[1][2]);
+      const d02 = dirs[0][1] * dirs[2][1] + dirs[0][2] * dirs[2][2];
+      const d13 = dirs[1][1] * dirs[3][1] + dirs[1][2] * dirs[3][2];
+      if (d01 < 1e-4 && d02 < -0.999 && d13 < -0.999) {
+        const p02Same = dirs[0][4] === dirs[2][4];
+        const p13Same = dirs[1][4] === dirs[3][4];
+        if (p02Same && !p13Same) {
+          creasePhase.set(dirs[0][3], 0.0);
+          creasePhase.set(dirs[2][3], 0.0);
+          creasePhase.set(dirs[1][3], 1.0);
+          creasePhase.set(dirs[3][3], 1.0);
+        } else if (p13Same && !p02Same) {
+          creasePhase.set(dirs[1][3], 0.0);
+          creasePhase.set(dirs[3][3], 0.0);
+          creasePhase.set(dirs[0][3], 1.0);
+          creasePhase.set(dirs[2][3], 1.0);
+        }
+      }
+    }
+    creases.forEach((_, ek) => {
+      if (!creasePhase.has(ek)) creasePhase.set(ek, 0.25);
+    });
+
+    const coarseTris = [];
+    const faceCtris = Array.from({ length: faces.length }, () => []);
+    for (let fi = 0; fi < polysIdx.length; fi++) {
+      const ect = earClipTriangulate2DJS(polysIdx[fi], vList);
+      if (ect.length === 0) return null;
+      for (let j = 0; j < ect.length; j++) {
+        const [aI, bI, cI] = ect[j];
+        const ti = coarseTris.length;
+        coarseTris.push([aI, bI, cI, fi]);
+        faceCtris[fi].push(ti);
+      }
+    }
+
+    const cEdges = new Map();
+    const triByEdge = new Map();
+    for (let ti = 0; ti < coarseTris.length; ti++) {
+      const [aI, bI, cI, fi] = coarseTris[ti];
+      const verts = [aI, bI, cI];
+      for (let k = 0; k < 3; k++) {
+        const uI = verts[k];
+        const vI = verts[(k + 1) % 3];
+        const wI = verts[(k + 2) % 3];
+        const ek = `${Math.min(uI, vI)},${Math.max(uI, vI)}`;
+        if (!cEdges.has(ek)) {
+          const pu = vList[uI];
+          const pv = vList[vI];
+          cEdges.set(ek, { aI: Math.min(uI, vI), bI: Math.max(uI, vI), l0: Math.hypot(pv[0] - pu[0], pv[1] - pu[1]) });
+        }
+        let inc = triByEdge.get(ek);
+        if (!inc) {
+          inc = [];
+          triByEdge.set(ek, inc);
+        }
+        inc.push([ti, uI, vI, wI, fi]);
+      }
+    }
+
+    const hinges = [];
+    for (const [ek, inc] of triByEdge.entries()) {
+      if (inc.length > 2) return null;
+      if (inc.length !== 2) continue;
+      const [, u1, v1, w1, f1] = inc[0];
+      const [, u2, v2, w2, f2] = inc[1];
+      if (!(u2 === v1 && v2 === u1)) return null;
+      const isCr = f1 !== f2;
+      let pol = 0;
+      let ph = 0.0;
+      if (isCr) {
+        const crObj = creases.get(ek);
+        if (!crObj) return null;
+        pol = crObj.pol;
+        ph = creasePhase.get(ek);
+      }
+      hinges.push([u1, v1, w1, w2, pol, isCr, ph]);
+    }
+
+    const baseVerts = new Set(polysIdx[baseF]);
+    const edgeItems = Array.from(cEdges.values());
+    const pos = vList.map((v) => [v[0], v[1], 0.0]);
+    const prevAng = new Float64Array(hinges.length);
+    const nSteps = 72;
+    const keyframes = [pos.map((p) => [p[0], p[1], p[2]])];
+
+    for (let stepI = 1; stepI <= nSteps; stepI++) {
+      const tv = stepI / nSteps;
+      const nIters = stepI >= nSteps - 4 ? 35 : 22;
+      for (let it = 0; it < nIters; it++) {
+        for (let hi = 0; hi < hinges.length; hi++) {
+          const [uI, vI, w1, w2, pol, isCr, ph] = hinges[hi];
+          const pu = pos[uI], pv = pos[vI], pw1 = pos[w1], pw2 = pos[w2];
+          const ex = pv[0] - pu[0], ey = pv[1] - pu[1], ez = pv[2] - pu[2];
+          const elen = Math.sqrt(ex * ex + ey * ey + ez * ez);
+          if (elen < 1e-8) continue;
+          const ehx = ex / elen, ehy = ey / elen, ehz = ez / elen;
+          const p1x = pw1[0] - pu[0], p1y = pw1[1] - pu[1], p1z = pw1[2] - pu[2];
+          const p2x = pw2[0] - pu[0], p2y = pw2[1] - pu[1], p2z = pw2[2] - pu[2];
+          const n1x = ey * p1z - ez * p1y;
+          const n1y = ez * p1x - ex * p1z;
+          const n1z = ex * p1y - ey * p1x;
+          const n2x = p2y * ez - p2z * ey;
+          const n2y = p2z * ex - p2x * ez;
+          const n2z = p2x * ey - p2y * ex;
+          const l1 = Math.sqrt(n1x * n1x + n1y * n1y + n1z * n1z);
+          const l2 = Math.sqrt(n2x * n2x + n2y * n2y + n2z * n2z);
+          if (l1 < 1e-8 || l2 < 1e-8) continue;
+          const u1x = n1x / l1, u1y = n1y / l1, u1z = n1z / l1;
+          const u2x = n2x / l2, u2y = n2y / l2, u2z = n2z / l2;
+          const crx = u1y * u2z - u1z * u2y;
+          const cry = u1z * u2x - u1x * u2z;
+          const crz = u1x * u2y - u1y * u2x;
+          const sinA = -(crx * ehx + cry * ehy + crz * ehz);
+          const cosA = Math.max(-1.0, Math.min(1.0, u1x * u2x + u1y * u2y + u1z * u2z));
+          let raw = Math.atan2(sinA, cosA);
+          while (raw - prevAng[hi] > Math.PI) raw -= 2.0 * Math.PI;
+          while (raw - prevAng[hi] < -Math.PI) raw += 2.0 * Math.PI;
+          prevAng[hi] = raw;
+
+          let tgt = 0.0;
+          if (pol !== 0) {
+            let t0, t1;
+            if (ph <= 0.1) { t0 = 0.0; t1 = 0.50; }
+            else if (ph >= 0.9) { t0 = 0.40; t1 = 0.94; }
+            else { t0 = 0.05; t1 = 0.88; }
+            const uu = Math.max(0.0, Math.min(1.0, (tv - t0) / (t1 - t0)));
+            tgt = pol * (0.996 * Math.PI) * uu * uu * (3.0 - 2.0 * uu);
+          }
+          const err = tgt - raw;
+          if (Math.abs(err) < 1e-6) continue;
+          const stiff = isCr ? 0.30 : 0.72;
+          const c1 = elen / l1;
+          const c2 = elen / l2;
+          const gw1x = c1 * u1x, gw1y = c1 * u1y, gw1z = c1 * u1z;
+          const gw2x = c2 * u2x, gw2y = c2 * u2y, gw2z = c2 * u2z;
+          const proj1 = (p1x * ehx + p1y * ehy + p1z * ehz) / elen;
+          const proj2 = (p2x * ehx + p2y * ehy + p2z * ehz) / elen;
+          const gvx = -proj1 * gw1x - proj2 * gw2x;
+          const gvy = -proj1 * gw1y - proj2 * gw2y;
+          const gvz = -proj1 * gw1z - proj2 * gw2z;
+          const gux = -(1.0 - proj1) * gw1x - (1.0 - proj2) * gw2x;
+          const guy = -(1.0 - proj1) * gw1y - (1.0 - proj2) * gw2y;
+          const guz = -(1.0 - proj1) * gw1z - (1.0 - proj2) * gw2z;
+          const wu = baseVerts.has(uI) ? 0.0 : 1.0;
+          const wv = baseVerts.has(vI) ? 0.0 : 1.0;
+          const ww1 = baseVerts.has(w1) ? 0.0 : 1.0;
+          const ww2 = baseVerts.has(w2) ? 0.0 : 1.0;
+          const denom =
+            wu * (gux * gux + guy * guy + guz * guz) +
+            wv * (gvx * gvx + gvy * gvy + gvz * gvz) +
+            ww1 * (gw1x * gw1x + gw1y * gw1y + gw1z * gw1z) +
+            ww2 * (gw2x * gw2x + gw2y * gw2y + gw2z * gw2z);
+          if (denom < 1e-10) continue;
+          const dAng = Math.max(-0.15, Math.min(0.15, err)) * stiff;
+          const lam = dAng / denom;
+          if (wu) { pu[0] += lam * gux; pu[1] += lam * guy; pu[2] += lam * guz; }
+          if (wv) { pv[0] += lam * gvx; pv[1] += lam * gvy; pv[2] += lam * gvz; }
+          if (ww1) { pw1[0] += lam * gw1x; pw1[1] += lam * gw1y; pw1[2] += lam * gw1z; }
+          if (ww2) { pw2[0] += lam * gw2x; pw2[1] += lam * gw2y; pw2[2] += lam * gw2z; }
+        }
+        for (let ep = 0; ep < 5; ep++) {
+          for (let ei = 0; ei < edgeItems.length; ei++) {
+            const { aI, bI, l0 } = edgeItems[ei];
+            const pa = pos[aI], pb = pos[bI];
+            const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
+            const dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (dl < 1e-9) continue;
+            const wa = baseVerts.has(aI) ? 0.0 : 1.0;
+            const wb = baseVerts.has(bI) ? 0.0 : 1.0;
+            if (wa + wb === 0.0) continue;
+            const corr = (0.92 * ((dl - l0) / dl)) / (wa + wb);
+            if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
+            if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
+          }
+        }
+      }
+      keyframes.push(pos.map((p) => [p[0], p[1], p[2]]));
+    }
+
+    let maxEndXy = 0.0;
+    const endKf = keyframes[keyframes.length - 1];
+    for (let fi = 0; fi < polysIdx.length; fi++) {
+      const { a: aM, b: bM, c: cM, dd: dM, tx, ty } = fMot[fi];
+      const poly = polysIdx[fi];
+      for (let j = 0; j < poly.length; j++) {
+        const vi = poly[j];
+        const [x0, y0] = vList[vi];
+        const ex = aM * x0 + bM * y0 + tx;
+        const ey = cM * x0 + dM * y0 + ty;
+        const pEnd = endKf[vi];
+        const errXy = Math.hypot(pEnd[0] - ex, pEnd[1] - ey);
+        if (errXy > maxEndXy) maxEndXy = errXy;
+      }
+    }
+    if (maxEndXy > 0.25) return null;
+
+    const fineBary = new Array(numTris);
+    for (let tid = 0; tid < numTris; tid++) {
+      const fi = fid[tid];
+      const ctrisF = faceCtris[fi];
+      const bTri = new Array(3);
+      for (let k = 0; k < 3; k++) {
+        const [px, py] = vPre[tid][k];
+        let best = null;
+        let bestMin = -1e9;
+        for (let j = 0; j < ctrisF.length; j++) {
+          const [aI, bI, cI] = coarseTris[ctrisF[j]];
+          const [ax, ay] = vList[aI];
+          const [bx, by] = vList[bI];
+          const [cx, cy] = vList[cI];
+          const den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+          if (Math.abs(den) < 1e-12) continue;
+          const wa = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / den;
+          const wb = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / den;
+          const wc = 1.0 - wa - wb;
+          const mv = Math.min(wa, wb, wc);
+          if (mv > bestMin) {
+            bestMin = mv;
+            best = [aI, bI, cI, wa, wb, wc];
+          }
+        }
+        if (best === null) return null;
+        bTri[k] = best;
+      }
+      fineBary[tid] = bTri;
+    }
+
+    const coarseCreases = Array.from(creases.values())
+      .sort((A, B) => (A.va !== B.va ? A.va - B.va : A.vb - B.vb))
+      .map(({ va, vb, f1, f2, pol }) => [va, vb, f1, f2, pol > 0 ? "V" : "M"]);
+
+    return {
+      keyframes,
+      nSteps,
+      fineBary,
+      faces,
+      fid,
+      baseF,
+      fDet,
+      fMot,
+      fZPost,
+      zBasePost,
+      coarseTris,
+      faceCtris,
+      vList,
+      vPre,
+      vPost,
+      coarseCreases,
+    };
+  }
+
+  function evalCoarseCp3DJS(sol, preState, postState, movingSet, hPre, hPost, t, sinT, layerStep, baseHover) {
+    const numTris = preState.length;
+    const { fid, baseF, fDet, fMot, fZPost, zBasePost, vList, vPre, vPost, coarseCreases } = sol;
+
+    if (sinT < 1e-6) {
+      const usePost = t >= 0.5;
+      const outVerts = new Array(numTris);
+      const outPasses = new Int32Array(numTris).fill(1);
+      const outRanks = new Float64Array(numTris);
+      const outNormals = new Array(numTris);
+      const outPlaneOffsets = new Array(numTris);
+      const outRigidFids = new Array(numTris).fill(null);
+      const movPts = [];
+      const xyMaxZ = new Map();
+
+      for (let tid = 0; tid < numTris; tid++) {
+        const r = usePost ? hPost[tid] : hPre[tid];
+        const z = baseHover + r * layerStep;
+        const xySrc = usePost ? vPost[tid] : vPre[tid];
+        const pts = xySrc.map(([px, py]) => [px, py, z]);
+        for (let k = 0; k < 3; k++) {
+          const [px, py, pz] = pts[k];
+          const kxy = `${Math.round(px * 8)},${Math.round(py * 8)}`;
+          const prevZ = xyMaxZ.get(kxy);
+          if (prevZ === undefined || pz > prevZ) xyMaxZ.set(kxy, pz);
+        }
+        outVerts[tid] = pts;
+        outRanks[tid] = r;
+        outNormals[tid] = [0.0, 0.0, 1.0];
+        outPlaneOffsets[tid] = z;
+        if (movingSet.has(tid) && fid[tid] !== baseF) {
+          movPts.push(pts[0], pts[1], pts[2]);
+        }
+      }
+
+      const coarseCreases3d = [];
+      for (let i = 0; i < coarseCreases.length; i++) {
+        const [va, vb, f1, , pol] = coarseCreases[i];
+        const { a: ma, b: mb, c: mc, dd: md, tx, ty } = fMot[f1];
+        const pa0 = vList[va];
+        const pb0 = vList[vb];
+        let ax, ay, bx, by;
+        if (usePost) {
+          ax = ma * pa0[0] + mb * pa0[1] + tx;
+          ay = mc * pa0[0] + md * pa0[1] + ty;
+          bx = ma * pb0[0] + mb * pb0[1] + tx;
+          by = mc * pb0[0] + md * pb0[1] + ty;
+        } else {
+          ax = pa0[0];
+          ay = pa0[1];
+          bx = pb0[0];
+          by = pb0[1];
+        }
+        const ka = `${Math.round(ax * 8)},${Math.round(ay * 8)}`;
+        const kb = `${Math.round(bx * 8)},${Math.round(by * 8)}`;
+        const za = (xyMaxZ.has(ka) ? xyMaxZ.get(ka) : baseHover) + 0.03;
+        const zb = (xyMaxZ.has(kb) ? xyMaxZ.get(kb) : baseHover) + 0.03;
+        coarseCreases3d.push([[ax, ay, za], [bx, by, zb], pol]);
+      }
+
+      return {
+        outVerts,
+        outPasses,
+        outRanks,
+        outNormals,
+        outPlaneOffsets,
+        outRigidFids,
+        coarseFaceTris: null,
+        coarseCreases3d,
+        movPts,
+        hoverLift: 0.0,
+      };
+    }
+
+    const { keyframes, nSteps, fineBary, faces, faceCtris, coarseTris } = sol;
+    const ft = t * nSteps;
+    const k0 = Math.min(nSteps, Math.max(0, Math.floor(ft)));
+    const k1 = Math.min(nSteps, k0 + 1);
+    const al = ft - k0;
+    const kf0 = keyframes[k0];
+    const kf1 = keyframes[k1];
+    const pCoarse = new Array(kf0.length);
+    for (let i = 0; i < kf0.length; i++) {
+      pCoarse[i] = [
+        kf0[i][0] * (1.0 - al) + kf1[i][0] * al,
+        kf0[i][1] * (1.0 - al) + kf1[i][1] * al,
+        kf0[i][2] * (1.0 - al) + kf1[i][2] * al,
+      ];
+    }
+
+    const fU = new Array(faces.length);
+    for (let fi = 0; fi < faces.length; fi++) {
+      let nx = 0.0, ny = 0.0, nz = 0.0;
+      const ctrisF = faceCtris[fi];
+      for (let j = 0; j < ctrisF.length; j++) {
+        const [aI, bI, cI] = coarseTris[ctrisF[j]];
+        const pa = pCoarse[aI], pb = pCoarse[bI], pc = pCoarse[cI];
+        const cr = vCross3(vSub3(pb, pa), vSub3(pc, pa));
+        nx += cr[0];
+        ny += cr[1];
+        nz += cr[2];
+      }
+      const un = vNorm3([nx, ny, nz]);
+      const detS = fDet[fi];
+      fU[fi] = [detS * un[0], detS * un[1], detS * un[2]];
+    }
+
+    const uEnd = Math.max(0.0, Math.min(1.0, (t - 0.90) / 0.10));
+    const sEnd = uEnd * uEnd * (3.0 - 2.0 * uEnd);
+    const uSep = Math.max(0.0, Math.min(1.0, (t - 0.45) / 0.35));
+    const sepRamp = uSep * uSep * (3.0 - 2.0 * uSep);
+    const dSep = 0.012 * sepRamp;
+
+    const fOff = new Array(faces.length);
+    for (let fi = 0; fi < faces.length; fi++) {
+      const [ux, uy, uz] = fU[fi];
+      const align = Math.max(0.0, uz);
+      const dzF = (fZPost[fi] - zBasePost) * dSep * align;
+      fOff[fi] = [ux * dzF, uy * dzF, uz * dzF];
+    }
+
+    const rawVerts = new Array(numTris);
+    let minZ = 0.0;
+    for (let tid = 0; tid < numTris; tid++) {
+      const fi = fid[tid];
+      const [ox, oy, oz] = fOff[fi];
+      const zFinal = hPost[tid] * layerStep;
+      const pts = new Array(3);
+      for (let k = 0; k < 3; k++) {
+        const [aI, bI, cI, wa, wb, wc] = fineBary[tid][k];
+        const pa = pCoarse[aI], pb = pCoarse[bI], pc = pCoarse[cI];
+        let x = wa * pa[0] + wb * pb[0] + wc * pc[0] + ox;
+        let y = wa * pa[1] + wb * pb[1] + wc * pc[1] + oy;
+        let z = wa * pa[2] + wb * pb[2] + wc * pc[2] + oz;
+        if (sEnd > 0.0) {
+          const [px1, py1] = vPost[tid][k];
+          x = x * (1.0 - sEnd) + px1 * sEnd;
+          y = y * (1.0 - sEnd) + py1 * sEnd;
+          z = z * (1.0 - sEnd) + zFinal * sEnd;
+        }
+        if (z < minZ) minZ = z;
+        pts[k] = [x, y, z];
+      }
+      rawVerts[tid] = pts;
+    }
+
+    const hoverLift = Math.max(baseHover, 0.05 - minZ);
+
+    const coarseFaceTris = new Array(coarseTris.length);
+    for (let ci = 0; ci < coarseTris.length; ci++) {
+      const [aI, bI, cI, fi] = coarseTris[ci];
+      const [ox, oy, oz] = fOff[fi];
+      const { a: ma, b: mb, c: mc, dd: md, tx, ty } = fMot[fi];
+      const vis = [aI, bI, cI];
+      const cpts = new Array(3);
+      for (let k = 0; k < 3; k++) {
+        const vi = vis[k];
+        const pc0 = pCoarse[vi];
+        let x = pc0[0] + ox;
+        let y = pc0[1] + oy;
+        let z = pc0[2] + oz;
+        if (sEnd > 0.0) {
+          const [vx0, vy0] = vList[vi];
+          x = x * (1.0 - sEnd) + (ma * vx0 + mb * vy0 + tx) * sEnd;
+          y = y * (1.0 - sEnd) + (mc * vx0 + md * vy0 + ty) * sEnd;
+          z = z * (1.0 - sEnd) + ((fZPost[fi] - zBasePost) * 0.012) * sEnd;
+        }
+        cpts[k] = [x, y, z + hoverLift];
+      }
+      coarseFaceTris[ci] = [fi, cpts[0], cpts[1], cpts[2]];
+    }
+
+    const outVerts = new Array(numTris);
+    const outPasses = new Int32Array(numTris).fill(1);
+    const outRanks = new Float64Array(numTris);
+    const outNormals = new Array(numTris).fill(null);
+    const outPlaneOffsets = new Array(numTris).fill(null);
+    const outRigidFids = new Array(numTris);
+    const movPts = [];
+    for (let tid = 0; tid < numTris; tid++) {
+      const fi = fid[tid];
+      const pts = rawVerts[tid].map((p) => [p[0], p[1], p[2] + hoverLift]);
+      outVerts[tid] = pts;
+      outRanks[tid] = fZPost[fi];
+      outRigidFids[tid] = fi;
+      if (movingSet.has(tid) && fi !== baseF) {
+        movPts.push(pts[0], pts[1], pts[2]);
+      }
+    }
+
+    const coarseCreases3d = [];
+    for (let i = 0; i < coarseCreases.length; i++) {
+      const [va, vb, f1, f2, pol] = coarseCreases[i];
+      const ox = 0.5 * (fOff[f1][0] + fOff[f2][0]);
+      const oy = 0.5 * (fOff[f1][1] + fOff[f2][1]);
+      const oz = 0.5 * (fOff[f1][2] + fOff[f2][2]);
+      const { a: ma, b: mb, c: mc, dd: md, tx, ty } = fMot[f1];
+      const vis = [va, vb];
+      const ends = new Array(2);
+      for (let k = 0; k < 2; k++) {
+        const vi = vis[k];
+        const pc0 = pCoarse[vi];
+        let x = pc0[0] + ox;
+        let y = pc0[1] + oy;
+        let z = pc0[2] + oz;
+        if (sEnd > 0.0) {
+          const [vx0, vy0] = vList[vi];
+          x = x * (1.0 - sEnd) + (ma * vx0 + mb * vy0 + tx) * sEnd;
+          y = y * (1.0 - sEnd) + (mc * vx0 + md * vy0 + ty) * sEnd;
+          z = z * (1.0 - sEnd) + (0.5 * (fZPost[f1] + fZPost[f2]) - zBasePost) * 0.012 * sEnd;
+        }
+        ends[k] = [x, y, z + hoverLift + 0.025];
+      }
+      coarseCreases3d.push([ends[0], ends[1], pol]);
+    }
+
+    return {
+      outVerts,
+      outPasses,
+      outRanks,
+      outNormals,
+      outPlaneOffsets,
+      outRigidFids,
+      coarseFaceTris,
+      coarseCreases3d,
+      movPts,
+      hoverLift: 0.0,
+    };
+  }
+
+  function getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, undersideView) {
     if (!d._mcCache) d._mcCache = new Map();
     const cacheKey = `${simStep}:${undersideView ? 1 : 0}`;
     if (d._mcCache.has(cacheKey)) return d._mcCache.get(cacheKey);
@@ -338,23 +1140,19 @@
     const step0 = gStates[0];
     if (!d._topoAdj) d._topoAdj = buildTopoAdjJS(step0);
     const topo = d._topoAdj;
-    const maxZPost = postState.reduce((mx, ts) => (ts.z > mx ? ts.z : mx), 1);
 
     const gxFn = (vx2x) => {
       const g = vx2x / scale2x;
       return undersideView ? n - g : g;
     };
     const gyFn = (vy2x) => vy2x / scale2x;
-    const zPostFn = (ts) => (undersideView ? maxZPost - ts.z : ts.z);
 
     const vPreAll = new Array(numTris);
-    const vPostAll = new Array(numTris);
     const mot = new Array(numTris);
     for (let tid = 0; tid < numTris; tid++) {
       const v0 = preState[tid].verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
       const v1 = postState[tid].verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
       vPreAll[tid] = v0;
-      vPostAll[tid] = v1;
 
       const dx0 = v0[1][0] - v0[0][0], dy0 = v0[1][1] - v0[0][1];
       const ex0 = v0[2][0] - v0[0][0], ey0 = v0[2][1] - v0[0][1];
@@ -374,7 +1172,7 @@
       }
     }
 
-    // Union-Find merging physical vertices on same preState layer
+    // Canonical Union-Find merging physical vertices on the same preState layer (smaller root wins)
     const totalCorners = numTris * 3;
     const parent = new Int32Array(totalCorners);
     for (let i = 0; i < totalCorners; i++) parent[i] = i;
@@ -388,7 +1186,10 @@
     const unionRoot = (aPt, bPt) => {
       const ra = findRoot(aPt);
       const rb = findRoot(bPt);
-      if (ra !== rb) parent[ra] = rb;
+      if (ra !== rb) {
+        if (ra < rb) parent[rb] = ra;
+        else parent[ra] = rb;
+      }
     };
 
     for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
@@ -408,142 +1209,18 @@
     const rootOf = new Int32Array(totalCorners);
     for (let i = 0; i < totalCorners; i++) rootOf[i] = findRoot(i);
 
-    // Rigid faces: connected components matching (mot, pre.z, post.z)
-    const fid = new Int32Array(numTris).fill(-1);
-    const faces = [];
-    for (let tid = 0; tid < numTris; tid++) {
-      if (fid[tid] !== -1) continue;
-      const cid = faces.length;
-      const comp = [];
-      const queue = [tid];
-      fid[tid] = cid;
-      const mKey = mot[tid].key;
-      const zp0 = preState[tid].z;
-      const zq0 = postState[tid].z;
-      while (queue.length > 0) {
-        const u = queue.pop();
-        comp.push(u);
-        const nbs = topo.adj[u];
-        for (let j = 0; j < nbs.length; j++) {
-          const nb = nbs[j];
-          if (fid[nb] === -1 && mot[nb].key === mKey && preState[nb].z === zp0 && postState[nb].z === zq0) {
-            fid[nb] = cid;
-            queue.push(nb);
-          }
-        }
-      }
-      faces.push(comp);
-    }
-
-    // Fold hemisphere (+1 above, -1 below, 0 stationary) per face
-    const postStatZ = new Map();
-    for (let tid = 0; tid < numTris; tid++) {
-      if (!movingSet.has(tid)) {
-        const pk = triPosKey(postState[tid]);
-        let arr = postStatZ.get(pk);
-        if (!arr) {
-          arr = [];
-          postStatZ.set(pk, arr);
-        }
-        arr.push(zPostFn(postState[tid]));
-      }
-    }
-    const faceSide = new Int32Array(faces.length);
-    for (let fi = 0; fi < faces.length; fi++) {
-      const comp = faces[fi];
-      if (!movingSet.has(comp[0])) {
-        faceSide[fi] = 0;
-        continue;
-      }
-      if (step.fold_type === "sink") {
-        faceSide[fi] = -1;
-        continue;
-      }
-      let above = 0, below = 0;
-      for (let j = 0; j < comp.length; j++) {
-        const tid = comp[j];
-        const sz = postStatZ.get(triPosKey(postState[tid]));
-        if (!sz || sz.length === 0) continue;
-        const mz = zPostFn(postState[tid]);
-        let mx = -Infinity, mn = Infinity, sm = 0;
-        for (let k = 0; k < sz.length; k++) {
-          if (sz[k] > mx) mx = sz[k];
-          if (sz[k] < mn) mn = sz[k];
-          sm += sz[k];
-        }
-        if (mz > mx) above += 1;
-        else if (mz < mn) below += 1;
-        else if (mz >= sm / sz.length) above += 1;
-        else below += 1;
-      }
-      faceSide[fi] = below > above ? -1 : 1;
-    }
-
-    // Detect opposite-side outside-reverse fold creases
-    const oppWrapDir = new Map();
-    for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
-      const [t1, t2] = topo.edges[eIdx];
-      if (preState[t1].z !== preState[t2].z && movingSet.has(t1) && movingSet.has(t2)) {
-        const f1 = fid[t1], f2 = fid[t2];
-        if (faceSide[f1] * faceSide[f2] === -1) {
-          const u1 = step0[t1].verts_2x;
-          const u2 = step0[t2].verts_2x;
-          const sh = [];
-          for (let k1 = 0; k1 < 3; k1++) {
-            const p = u1[k1];
-            for (let k2 = 0; k2 < 3; k2++) {
-              if (p[0] === u2[k2][0] && p[1] === u2[k2][1]) {
-                sh.push(vPreAll[t1][k1]);
-                break;
-              }
-            }
-          }
-          if (sh.length >= 2) {
-            const ex = sh[1][0] - sh[0][0], ey = sh[1][1] - sh[0][1];
-            const em = Math.hypot(ex, ey);
-            if (em > 1e-6) {
-              let nx = -ey / em, ny = ex / em;
-              const v1Pre = vPreAll[t1];
-              const c1x = (v1Pre[0][0] + v1Pre[1][0] + v1Pre[2][0]) / 3.0;
-              const c1y = (v1Pre[0][1] + v1Pre[1][1] + v1Pre[2][1]) / 3.0;
-              const mx = 0.5 * (sh[0][0] + sh[1][0]);
-              const my = 0.5 * (sh[0][1] + sh[1][1]);
-              if ((mx - c1x) * nx + (my - c1y) * ny < 0.0) {
-                nx = -nx;
-                ny = -ny;
-              }
-              oppWrapDir.set(f1, [nx, ny]);
-              oppWrapDir.set(f2, [nx, ny]);
-            }
-          }
-        }
-      }
-    }
-
-    // Co-moving stacked reflection groups & close co-stack candidates
+    // Co-moving stacked reflection/rotation groups
     const mcStackBuckets = new Map();
-    const coStackBuckets = new Map();
-    movingSet.forEach((tid) => {
-      const fi = fid[tid];
-      const prePk = triPosKey(preState[tid]);
-      const postPk = triPosKey(postState[tid]);
-      const fs = faceSide[fi];
-      const mcKey = `${prePk}|${fs}|${mot[tid].key}|${oppWrapDir.has(fi) ? 1 : 0}`;
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const tid = movingIds[mIdx];
+      const mcKey = `${triPosKey(preState[tid])}|${mot[tid].key}`;
       let mb = mcStackBuckets.get(mcKey);
       if (!mb) {
         mb = [];
         mcStackBuckets.set(mcKey, mb);
       }
       mb.push(tid);
-
-      const csKey = `${prePk}|${postPk}|${fs}`;
-      let cb = coStackBuckets.get(csKey);
-      if (!cb) {
-        cb = [];
-        coStackBuckets.set(csKey, cb);
-      }
-      cb.push(tid);
-    });
+    }
 
     const mcStackGroups = [];
     mcStackBuckets.forEach((grp) => {
@@ -560,67 +1237,64 @@
       }
     });
 
-    const coStackCandidates = [];
-    coStackBuckets.forEach((grp) => {
-      if (grp.length >= 2) coStackCandidates.push(grp);
-    });
-
-    // Split pinned moving crease vertices by local (hPre, hPost) stack before PBD
+    // Split pinned crease vertices by local (hPre, hPost) and assign dense IDs sorted by (vr, hp, hq)
     const statRoots = new Set();
     for (let tid = 0; tid < numTris; tid++) {
       if (movingSet.has(tid)) continue;
       for (let k = 0; k < 3; k++) statRoots.add(rootOf[tid * 3 + k]);
     }
-    const pbdRootOf = new Int32Array(rootOf.length);
-    pbdRootOf.fill(-1);
-    const pinnedRoots = new Set();
-    const pinKeyToId = new Map();
-    let nextNodeId = rootOf.length;
-    movingSet.forEach((tid) => {
+
+    const vTrisByTuple = new Map();
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const tid = movingIds[mIdx];
       for (let k = 0; k < 3; k++) {
         const vr = rootOf[tid * 3 + k];
-        if (statRoots.has(vr)) {
-          const pk = `${vr},${hPre[tid]},${hPost[tid]}`;
-          let nid = pinKeyToId.get(pk);
-          if (nid === undefined) {
-            nid = nextNodeId++;
-            pinKeyToId.set(pk, nid);
-            pinnedRoots.add(nid);
-          }
-          pbdRootOf[tid * 3 + k] = nid;
-        } else {
-          pbdRootOf[tid * 3 + k] = vr;
+        const hp = statRoots.has(vr) ? hPre[tid] : -1;
+        const hq = statRoots.has(vr) ? hPost[tid] : -1;
+        const pk = `${vr},${hp},${hq}`;
+        let entry = vTrisByTuple.get(pk);
+        if (!entry) {
+          entry = { vkey: [vr, hp, hq], isPinned: hp >= 0, entries: [] };
+          vTrisByTuple.set(pk, entry);
         }
+        entry.entries.push({ tid, k });
       }
-    });
+    }
 
-    const vTrisMap = new Map();
-    movingSet.forEach((tid) => {
+    const nodesList = Array.from(vTrisByTuple.values()).sort(
+      (A, B) => (A.vkey[0] - B.vkey[0]) || (A.vkey[1] - B.vkey[1]) || (A.vkey[2] - B.vkey[2])
+    );
+    const numNodes = nodesList.length;
+    const nodePinned = new Uint8Array(numNodes);
+    const nodeIdByTuple = new Map();
+    for (let nid = 0; nid < numNodes; nid++) {
+      const vk = nodesList[nid].vkey;
+      nodePinned[nid] = nodesList[nid].isPinned ? 1 : 0;
+      nodeIdByTuple.set(`${vk[0]},${vk[1]},${vk[2]}`, nid);
+    }
+
+    const nodeIdOf = new Int32Array(totalCorners).fill(-1);
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const tid = movingIds[mIdx];
       for (let k = 0; k < 3; k++) {
-        const vr = pbdRootOf[tid * 3 + k];
-        let lst = vTrisMap.get(vr);
-        if (!lst) {
-          lst = [];
-          vTrisMap.set(vr, lst);
-        }
-        lst.push({ tid, k, isMov: true });
+        const vr = rootOf[tid * 3 + k];
+        const hp = statRoots.has(vr) ? hPre[tid] : -1;
+        const hq = statRoots.has(vr) ? hPost[tid] : -1;
+        nodeIdOf[tid * 3 + k] = nodeIdByTuple.get(`${vr},${hp},${hq}`);
       }
-    });
-    const rootsList = [];
-    vTrisMap.forEach((lst, vr) => {
-      rootsList.push({ vr, isPinned: pinnedRoots.has(vr), entries: lst });
-    });
+    }
 
-    // Active PBD edges & already-folded crease pairs
-    const stride = nextNodeId;
+    // Active PBD edges & already-folded crease pairs in sorted canonical node ID order
+    const stride = Math.max(1, numNodes);
     const edgesMap = new Map();
-    movingSet.forEach((tid) => {
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const tid = movingIds[mIdx];
       const v0 = vPreAll[tid];
-      const vrs = [pbdRootOf[tid * 3], pbdRootOf[tid * 3 + 1], pbdRootOf[tid * 3 + 2]];
+      const vrs = [nodeIdOf[tid * 3], nodeIdOf[tid * 3 + 1], nodeIdOf[tid * 3 + 2]];
       for (let k = 0; k < 3; k++) {
         const av = vrs[k];
         const bv = vrs[(k + 1) % 3];
-        if (av === bv || (pinnedRoots.has(av) && pinnedRoots.has(bv))) continue;
+        if (av === bv || (nodePinned[av] && nodePinned[bv])) continue;
         const lo = av < bv ? av : bv;
         const hi = av < bv ? bv : av;
         const ek = lo * stride + hi;
@@ -630,8 +1304,8 @@
           edgesMap.set(ek, { a: lo, b: hi, l0 });
         }
       }
-    });
-    const edgeList = Array.from(edgesMap.values());
+    }
+    const edgeList = Array.from(edgesMap.values()).sort((e1, e2) => (e1.a - e2.a) || (e1.b - e2.b));
 
     const fpMap = new Map();
     for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
@@ -642,49 +1316,55 @@
         for (let k1 = 0; k1 < 3; k1++) {
           for (let k2 = 0; k2 < 3; k2++) {
             if (u1[k1][0] === u2[k2][0] && u1[k1][1] === u2[k2][1]) {
-              const va = pbdRootOf[t1 * 3 + k1];
-              const vb = pbdRootOf[t2 * 3 + k2];
-              if (va !== vb && !(pinnedRoots.has(va) && pinnedRoots.has(vb))) {
+              const va = nodeIdOf[t1 * 3 + k1];
+              const vb = nodeIdOf[t2 * 3 + k2];
+              if (va !== vb && !(nodePinned[va] && nodePinned[vb])) {
                 const lo = va < vb ? va : vb;
                 const hi = va < vb ? vb : va;
                 const ek = lo * stride + hi;
-                fpMap.set(ek, {
-                  a: lo,
-                  b: hi,
-                  hp1: hPre[t1],
-                  hq1: hPost[t1],
-                  hp2: hPre[t2],
-                  hq2: hPost[t2],
-                });
+                let item = fpMap.get(ek);
+                if (!item) {
+                  item = { a: lo, b: hi, pairs: [] };
+                  fpMap.set(ek, item);
+                }
+                item.pairs.push([hPre[t1], hPost[t1], hPre[t2], hPost[t2]]);
               }
             }
           }
         }
       }
     }
-    const fpList = Array.from(fpMap.values());
+    const fpList = Array.from(fpMap.values()).sort((p1, p2) => (p1.a - p2.a) || (p1.b - p2.b));
+
+    const maxZPost = postState.reduce((mx, ts) => (ts.z > mx ? ts.z : mx), 1);
+    const zPostFn = (ts) => (undersideView ? maxZPost - ts.z : ts.z);
+    const coarseCp = (step && step.fold_type === "cp_collapse")
+      ? buildCoarseCpSolutionJS(preState, postState, topo, gxFn, gyFn, zPostFn)
+      : null;
 
     const cache = {
       numTris,
       vPreAll,
-      vPostAll,
       mot,
-      rootOf: pbdRootOf,
-      fid,
-      faceSide,
-      oppWrapDir,
+      nodeIdOf,
       mcStackGroups,
-      coStackCandidates,
-      pinnedRoots,
-      rootsList,
+      nodePinned,
+      nodesList,
       edgeList,
       fpList,
+      coarseCp,
     };
     d._mcCache.set(cacheKey, cache);
     return cache;
   }
 
-  function solveMultiCrease3DJS(d, simStep, preState, postState, step, movingSet, hPre, hPost, gxFn, gyFn, undersideView, t, s, sinT, layerStep, baseHover) {
+  function solveMultiCrease3DJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, gxFn, gyFn, undersideView, t, s, sinT, layerStep, baseHover) {
+    if (step && step.fold_type === "cp_collapse") {
+      const cpCache = getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, undersideView);
+      if (cpCache.coarseCp !== null) {
+        return evalCoarseCp3DJS(cpCache.coarseCp, preState, postState, movingSet, hPre, hPost, t, sinT, LAYER_STEP_3D, baseHover);
+      }
+    }
     const numTris = preState.length;
     if (sinT < 1e-6) {
       const usePost = t >= 0.5;
@@ -693,7 +1373,6 @@
       const outRanks = new Float64Array(numTris);
       const outNormals = new Array(numTris);
       const outPlaneOffsets = new Array(numTris);
-      const outCoStacks = new Array(numTris);
       const movPts = [];
       for (let tid = 0; tid < numTris; tid++) {
         const ts = usePost ? postState[tid] : preState[tid];
@@ -705,16 +1384,26 @@
         outRanks[tid] = r;
         outNormals[tid] = [0.0, 0.0, 1.0];
         outPlaneOffsets[tid] = z;
-        outCoStacks[tid] = null;
         if (movingSet.has(tid)) {
           movPts.push(pts[0], pts[1], pts[2]);
         }
       }
-      return { outVerts, outPasses, outRanks, outNormals, outPlaneOffsets, outCoStacks, movPts };
+      return {
+        outVerts,
+        outPasses,
+        outRanks,
+        outNormals,
+        outPlaneOffsets,
+        outRigidFids: null,
+        coarseFaceTris: null,
+        coarseCreases3d: null,
+        movPts,
+        hoverLift: 0.0,
+      };
     }
 
-    const cache = getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, hPre, hPost, undersideView);
-    const { vPreAll, mot, rootOf, fid, faceSide, oppWrapDir, mcStackGroups, coStackCandidates, pinnedRoots, rootsList, edgeList, fpList } = cache;
+    const cache = getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, undersideView);
+    const { vPreAll, mot, nodeIdOf, mcStackGroups, nodePinned, nodesList, edgeList, fpList } = cache;
 
     const mcMeta = new Array(numTris).fill(null);
     for (let gIdx = 0; gIdx < mcStackGroups.length; gIdx++) {
@@ -727,16 +1416,11 @@
       }
     }
 
-    const archScale = oppWrapDir.size > 0 ? 0.62 : 0.96;
-    const rotZScale = oppWrapDir.size > 0 ? 0.24 : 0.42;
     const th = Math.PI * t;
     const cosTh = Math.cos(th);
     const sinTh = Math.sin(th);
 
     const evalFacePt = (tid, px0, py0, zRest) => {
-      const fi = fid[tid];
-      const side = faceSide[fi];
-      if (side === 0) return [px0, py0, zRest];
       const { a, b, c, dd, tx, ty } = mot[tid];
       const det = a * dd - b * c;
       const px1 = a * px0 + b * py0 + tx;
@@ -744,7 +1428,7 @@
       if (det === 1) {
         if (a === 1 && b === 0 && c === 0 && dd === 1) {
           const disp = Math.hypot(tx, ty);
-          return [px0 + s * tx, py0 + s * ty, zRest + side * 0.12 * disp * sinT];
+          return [px0 + s * tx, py0 + s * ty, zRest + MC_TRANSLATE_LIFT * disp * sinT];
         }
         const dInv = (1 - a) * (1 - dd) - b * c;
         const cx = ((1 - dd) * tx + b * ty) / dInv;
@@ -760,10 +1444,10 @@
           return [
             cx + rxR + dt * layerStep * sinTh * urx,
             cy + ryR + dt * layerStep * sinTh * ury,
-            zMid + side * rotZScale * rDist * sinT + dt * layerStep * cosTh,
+            zMid + MC_ROT_Z_SCALE * rDist * sinT + dt * layerStep * cosTh,
           ];
         }
-        return [cx + rxR, cy + ryR, zRest + side * rotZScale * rDist * sinT];
+        return [cx + rxR, cy + ryR, zRest + MC_ROT_Z_SCALE * rDist * sinT];
       }
 
       let ux, uy;
@@ -782,40 +1466,33 @@
       const sd = (px0 * nx + py0 * ny) - cLine;
       const glide = (px1 - px0) * ux + (py1 - py0) * uy;
       const fx = px0 - sd * nx, fy = py0 - sd * ny;
-      const ow = oppWrapDir.get(fi);
-      if (ow) {
-        const [ox, oy] = ow;
-        const x3 = fx + glide * s * ux + sd * cosTh * nx + Math.abs(sd) * sinTh * 0.45 * ox;
-        const y3 = fy + glide * s * uy + sd * cosTh * ny + Math.abs(sd) * sinTh * 0.45 * oy;
-        const z3 = zRest + side * (0.12 + 0.14 * Math.abs(sd)) * sinTh;
-        return [x3, y3, z3];
-      }
       if (mcMeta[tid] !== null && Math.abs(sd) > 1e-6) {
         const [zMid, dt] = mcMeta[tid];
         const signD = sd >= 0.0 ? 1.0 : -1.0;
-        const nLen = Math.hypot(cosTh, archScale * sinTh);
-        const nHoriz = (-side * signD * archScale * sinTh) / nLen;
+        const nLen = Math.hypot(cosTh, MC_ARCH_SCALE * sinTh);
+        const nHoriz = (-signD * MC_ARCH_SCALE * sinTh) / nLen;
         const nVert = cosTh / nLen;
         const x3 = fx + glide * s * ux + (sd * cosTh + dt * layerStep * nHoriz) * nx;
         const y3 = fy + glide * s * uy + (sd * cosTh + dt * layerStep * nHoriz) * ny;
-        const z3 = zMid + side * Math.abs(sd) * sinTh * archScale + dt * layerStep * nVert;
+        const z3 = zMid + Math.abs(sd) * sinTh * MC_ARCH_SCALE + dt * layerStep * nVert;
         return [x3, y3, z3];
       }
       return [
         fx + glide * s * ux + sd * cosTh * nx,
         fy + glide * s * uy + sd * cosTh * ny,
-        zRest + side * Math.abs(sd) * sinTh * archScale,
+        zRest + Math.abs(sd) * sinTh * MC_ARCH_SCALE,
       ];
     };
 
-    const pos = new Map();
-    for (let rIdx = 0; rIdx < rootsList.length; rIdx++) {
-      const { vr, isPinned, entries } = rootsList[rIdx];
+    const numNodes = nodesList.length;
+    const pos = new Array(numNodes);
+    for (let nid = 0; nid < numNodes; nid++) {
+      const { isPinned, entries } = nodesList[nid];
       if (isPinned) {
         const e = entries[0];
         const [px0, py0] = vPreAll[e.tid][e.k];
         const zPin = baseHover + ((1.0 - s) * hPre[e.tid] + s * hPost[e.tid]) * layerStep;
-        pos.set(vr, [px0, py0, zPin]);
+        pos[nid] = [px0, py0, zPin];
       } else {
         let sx = 0, sy = 0, sz = 0, cnt = 0;
         for (let j = 0; j < entries.length; j++) {
@@ -825,78 +1502,54 @@
           const p3 = evalFacePt(e.tid, px0, py0, zR);
           sx += p3[0]; sy += p3[1]; sz += p3[2]; cnt += 1;
         }
-        pos.set(vr, [sx / cnt, sy / cnt, sz / cnt]);
+        pos[nid] = [sx / cnt, sy / cnt, sz / cnt];
       }
     }
 
-    for (let iter = 0; iter < 22; iter++) {
+    const fpDMax = new Float64Array(fpList.length);
+    for (let fi = 0; fi < fpList.length; fi++) {
+      let best = layerStep * 0.8;
+      const pairs = fpList[fi].pairs;
+      for (let pi = 0; pi < pairs.length; pi++) {
+        const [hp1, hq1, hp2, hq2] = pairs[pi];
+        const targetD = Math.abs(((1.0 - s) * hp1 + s * hq1) - ((1.0 - s) * hp2 + s * hq2)) * layerStep;
+        if (targetD > best) best = targetD;
+      }
+      fpDMax[fi] = best;
+    }
+
+    for (let iter = 0; iter < MC_PBD_ITERATIONS; iter++) {
       for (let ei = 0; ei < edgeList.length; ei++) {
         const { a, b, l0 } = edgeList[ei];
-        const pa = pos.get(a), pb = pos.get(b);
+        const pa = pos[a], pb = pos[b];
         const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
         const distL = Math.hypot(dx, dy, dz);
         if (distL < 1e-9) continue;
         const err = (distL - l0) / distL;
-        const wa = pinnedRoots.has(a) ? 0.0 : 1.0;
-        const wb = pinnedRoots.has(b) ? 0.0 : 1.0;
-        const corr = (0.68 * err) / (wa + wb);
+        const wa = nodePinned[a] ? 0.0 : 1.0;
+        const wb = nodePinned[b] ? 0.0 : 1.0;
+        const corr = (MC_EDGE_STIFFNESS * err) / (wa + wb);
         if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
         if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
       }
       for (let fi = 0; fi < fpList.length; fi++) {
-        const { a, b, hp1, hq1, hp2, hq2 } = fpList[fi];
-        const targetD = Math.abs(((1.0 - s) * hp1 + s * hq1) - ((1.0 - s) * hp2 + s * hq2)) * layerStep;
-        const dMax = Math.max(layerStep * 0.8, targetD);
-        const pa = pos.get(a), pb = pos.get(b);
+        const { a, b } = fpList[fi];
+        const dMax = fpDMax[fi];
+        const pa = pos[a], pb = pos[b];
         const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
         const distL = Math.hypot(dx, dy, dz);
         if (distL <= dMax || distL < 1e-9) continue;
         const err = (distL - dMax) / distL;
-        const wa = pinnedRoots.has(a) ? 0.0 : 1.0;
-        const wb = pinnedRoots.has(b) ? 0.0 : 1.0;
-        const corr = (0.50 * err) / (wa + wb);
+        const wa = nodePinned[a] ? 0.0 : 1.0;
+        const wb = nodePinned[b] ? 0.0 : 1.0;
+        const corr = (MC_FOLD_PAIR_STIFFNESS * err) / (wa + wb);
         if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
         if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
       }
-    }
-
-    let minZ = Infinity;
-    pos.forEach((p) => { if (p[2] < minZ) minZ = p[2]; });
-    if (!Number.isFinite(minZ)) minZ = baseHover;
-    const hoverLift = Math.max(0.0, 0.05 - minZ);
-
-    const movPtsByTid = new Map();
-    const movCentByTid = new Map();
-    movingSet.forEach((tid) => {
-      const pts = [];
-      for (let k = 0; k < 3; k++) {
-        const p = pos.get(rootOf[tid * 3 + k]);
-        pts.push([p[0], p[1], p[2] + hoverLift]);
-      }
-      movPtsByTid.set(tid, pts);
-      movCentByTid.set(tid, [
-        (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0,
-        (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0,
-        (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0,
-      ]);
-    });
-
-    const coStackMap = new Map();
-    let nextCoStackId = 0;
-    for (let gIdx = 0; gIdx < coStackCandidates.length; gIdx++) {
-      const grp = coStackCandidates[gIdx];
-      let mxC = 0, myC = 0, mzC = 0;
-      for (let j = 0; j < grp.length; j++) {
-        const c = movCentByTid.get(grp[j]);
-        mxC += c[0]; myC += c[1]; mzC += c[2];
-      }
-      mxC /= grp.length; myC /= grp.length; mzC /= grp.length;
-      if (grp.every((i) => {
-        const c = movCentByTid.get(i);
-        return Math.hypot(c[0] - mxC, c[1] - myC, c[2] - mzC) < 0.25;
-      })) {
-        const cid = nextCoStackId++;
-        for (let j = 0; j < grp.length; j++) coStackMap.set(grp[j], cid);
+      for (let ni = 0; ni < numNodes; ni++) {
+        if (!nodePinned[ni] && pos[ni][2] < baseHover) {
+          pos[ni][2] = baseHover;
+        }
       }
     }
 
@@ -905,31 +1558,45 @@
     const outRanks = new Float64Array(numTris);
     const outNormals = new Array(numTris);
     const outPlaneOffsets = new Array(numTris);
-    const outCoStacks = new Array(numTris);
     const movPts = [];
     for (let tid = 0; tid < numTris; tid++) {
       const zEff = (1.0 - s) * hPre[tid] + s * hPost[tid];
       if (!movingSet.has(tid)) {
-        const zStat = baseHover + hoverLift + zEff * layerStep;
+        const zStat = baseHover + zEff * layerStep;
         outVerts[tid] = vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat]);
         outPasses[tid] = 1;
         outRanks[tid] = zEff;
         outNormals[tid] = [0.0, 0.0, 1.0];
         outPlaneOffsets[tid] = zStat;
-        outCoStacks[tid] = null;
       } else {
-        const pts = movPtsByTid.get(tid);
+        const p0v = pos[nodeIdOf[tid * 3]];
+        const p1v = pos[nodeIdOf[tid * 3 + 1]];
+        const p2v = pos[nodeIdOf[tid * 3 + 2]];
+        const pts = [
+          [p0v[0], p0v[1], p0v[2]],
+          [p1v[0], p1v[1], p1v[2]],
+          [p2v[0], p2v[1], p2v[2]],
+        ];
         outVerts[tid] = pts;
-        outPasses[tid] = faceSide[fid[tid]] < 0 ? 0 : 2;
+        outPasses[tid] = 2;
         outRanks[tid] = zEff;
         outNormals[tid] = null;
         outPlaneOffsets[tid] = null;
-        const cid = coStackMap.get(tid);
-        outCoStacks[tid] = cid === undefined ? null : cid;
         movPts.push(pts[0], pts[1], pts[2]);
       }
     }
-    return { outVerts, outPasses, outRanks, outNormals, outPlaneOffsets, outCoStacks, movPts };
+    return {
+      outVerts,
+      outPasses,
+      outRanks,
+      outNormals,
+      outPlaneOffsets,
+      outRigidFids: null,
+      coarseFaceTris: null,
+      coarseCreases3d: null,
+      movPts,
+      hoverLift: 0.0,
+    };
   }
 
   function buildStep3DSceneJS(d, simStep, progress3d, flipBack = false) {
@@ -960,9 +1627,28 @@
     const uLate = Math.min(1.0, Math.max(0.0, (t - 0.5) / 0.38));
     const sLate = uLate * uLate * (3.0 - 2.0 * uLate);
 
-    const movingSet = new Set(isAction && step.moved_tri_ids ? step.moved_tri_ids : []);
+    let movingSet = new Set(isAction && step.moved_tri_ids ? step.moved_tri_ids : []);
     const hingeRaw = isAction ? getHingeLineGridJS(step) : null;
     const isHingedFold = Boolean(isAction && hingeRaw !== null && HINGED_FOLD_TYPES_3D.has(step.fold_type));
+    if (isAction && !isHingedFold && movingSet.size > 0) {
+      const geomMoving = new Set();
+      movingSet.forEach((tid) => {
+        const vp = preState[tid].verts_2x;
+        const vq = postState[tid].verts_2x;
+        let sameVerts = preState[tid].nz === postState[tid].nz;
+        if (sameVerts) {
+          for (let k = 0; k < 3; k++) {
+            if (vp[k][0] !== vq[k][0] || vp[k][1] !== vq[k][1]) {
+              sameVerts = false;
+              break;
+            }
+          }
+        }
+        if (!sameVerts) geomMoving.add(tid);
+      });
+      if (geomMoving.size > 0) movingSet = geomMoving;
+    }
+    const movingIds = Array.from(movingSet).sort((a, b) => a - b);
     const foldsUnder = isHingedFold && !step.valley && step.fold_type !== "inside_reverse";
     const undersideView = isAction
       ? (isHingedFold ? (flipBack ? !foldsUnder : foldsUnder) : Boolean(flipBack))
@@ -1589,6 +2275,7 @@
     }
 
     let mcResult = null;
+    let mcHoverLift = 0.0;
     if (!isHingedFold && isAction) {
       mcResult = solveMultiCrease3DJS(
         d,
@@ -1597,6 +2284,7 @@
         postState,
         step,
         movingSet,
+        movingIds,
         hPre,
         hPost,
         gxFn,
@@ -1608,6 +2296,7 @@
         layerStep,
         baseHover
       );
+      mcHoverLift = mcResult ? mcResult.hoverLift : 0.0;
     }
 
     const tris = [];
@@ -1638,7 +2327,7 @@
       let stackRank = zp;
       let planeNormal = [0.0, 0.0, 1.0];
       let planeOffset = null;
-      let coStackId = null;
+      let rigidFaceId = null;
 
       if (!isAction) {
         const zFlat = layerZ(zp);
@@ -1702,7 +2391,12 @@
               } else {
                 planeNormal = movPlaneNormal;
               }
-              planeOffset = zMid * movPlaneNormal[2] + dt * layerStep;
+              const centM = [
+                (verts3d[0][0] + verts3d[1][0] + verts3d[2][0]) / 3.0,
+                (verts3d[0][1] + verts3d[1][1] + verts3d[2][1]) / 3.0,
+                (verts3d[0][2] + verts3d[1][2] + verts3d[2][2]) / 3.0,
+              ];
+              planeOffset = vDot3(centM, planeNormal);
             }
           } else {
             verts3d = vPreG.map(([px, py]) => evalMovingPtSingle(px, py, zp, zq));
@@ -1719,7 +2413,12 @@
                 planeOffset = null;
               } else {
                 planeNormal = movPlaneNormal;
-                planeOffset = restZ(zp, zq) * movPlaneNormal[2];
+                const centM = [
+                  (verts3d[0][0] + verts3d[1][0] + verts3d[2][0]) / 3.0,
+                  (verts3d[0][1] + verts3d[1][1] + verts3d[2][1]) / 3.0,
+                  (verts3d[0][2] + verts3d[1][2] + verts3d[2][2]) / 3.0,
+                ];
+                planeOffset = vDot3(centM, movPlaneNormal);
               }
             }
           }
@@ -1768,7 +2467,7 @@
         stackRank = mcResult.outRanks[tid];
         planeNormal = mcResult.outNormals[tid];
         planeOffset = mcResult.outPlaneOffsets[tid];
-        coStackId = mcResult.outCoStacks[tid];
+        rigidFaceId = mcResult.outRigidFids ? mcResult.outRigidFids[tid] : null;
       }
 
       for (let k = 0; k < 3; k++) {
@@ -1795,7 +2494,7 @@
         stackRank,
         planeNormal,
         planeOffset,
-        coStackId,
+        rigidFaceId,
       });
     }
 
@@ -1820,7 +2519,11 @@
 
     const creases3d = [];
     if (isAction) {
-      if (isHingedFold && hinge !== null) {
+      if (mcResult && mcResult.coarseCreases3d) {
+        for (let i = 0; i < mcResult.coarseCreases3d.length; i++) {
+          creases3d.push(mcResult.coarseCreases3d[i]);
+        }
+      } else if (isHingedFold && hinge !== null) {
         const movVTo3d = new Map();
         for (let i = 0; i < tris.length; i++) {
           const tri = tris[i];
@@ -1914,7 +2617,7 @@
           cyTw = mov3dPts.reduce((acc, p) => acc + p[1], 0) / mov3dPts.length;
         }
         if (mov3dPts.length > 0) {
-          maxZTw = mov3dPts.reduce((mx, p) => (p[2] > mx ? p[2] : mx), 0.5);
+          maxZTw = mov3dPts.reduce((mx, p) => (p[2] > mx ? p[2] : mx), -Infinity);
         }
         let crossSum = 0.0;
         movingSet.forEach((tid) => {
@@ -1940,7 +2643,7 @@
           const ang = ((startDeg + sweepDeg * (k / 18.0)) * Math.PI) / 180.0;
           motionArc3d.push([cxTw + radTw * Math.cos(ang), cyTw + radTw * Math.sin(ang), maxZTw + 0.35]);
         }
-      } else if (movingSet.size > 0 && Math.hypot(mdx, mdy) > 0.18) {
+      } else if (step.fold_type !== "cp_collapse" && movingSet.size > 0 && Math.hypot(mdx, mdy) > 0.18) {
         let tx, ty, tz, sx0, sy0, sz0;
         if (tuckZonePts.length > 0) {
           tx = tuckZonePts.reduce((acc, p) => acc + p[0], 0) / tuckZonePts.length;
@@ -1954,9 +2657,26 @@
         } else {
           tx = postCx;
           ty = postCy;
-          let sumPostZ = 0;
-          movingSet.forEach((tid) => { sumPostZ += zPostFn(postState[tid]); });
-          tz = baseHover + (sumPostZ / movingSet.size) * layerStep + 0.20;
+          let sumHPost = 0;
+          for (let j = 0; j < movingIds.length; j++) sumHPost += hPost[movingIds[j]];
+          const avgHPost = sumHPost / movingIds.length;
+          const trisById = new Map();
+          for (let j = 0; j < tris.length; j++) trisById.set(tris[j].tri_id, tris[j]);
+          let targetStatMaxZ = baseHover + mcHoverLift;
+          for (let j = 0; j < movingIds.length; j++) {
+            const tid = movingIds[j];
+            const list = postByPos.get(triPosKey(postState[tid])) || [];
+            for (let k = 0; k < list.length; k++) {
+              const other = list[k];
+              if (movingSet.has(other.tri_id)) continue;
+              const oTri = trisById.get(other.tri_id);
+              if (!oTri) continue;
+              for (let vIdx = 0; vIdx < 3; vIdx++) {
+                if (oTri.verts3d[vIdx][2] > targetStatMaxZ) targetStatMaxZ = oTri.verts3d[vIdx][2];
+              }
+            }
+          }
+          tz = Math.max(baseHover + mcHoverLift + avgHPost * layerStep, targetStatMaxZ) + 0.20;
           if (mov3dPts.length > 0) {
             sx0 = mov3dPts.reduce((acc, p) => acc + p[0], 0) / mov3dPts.length;
             sy0 = mov3dPts.reduce((acc, p) => acc + p[1], 0) / mov3dPts.length;
@@ -2015,7 +2735,9 @@
     const padMaxX = Math.min(n, maxX + 0.55);
     const padMinY = Math.max(0.0, minY - 0.55);
     const padMaxY = Math.min(n, maxY + 0.55);
-    const maxZRef = Math.max(1.2, maxReach * 0.78 + baseHover + 0.5);
+    const maxZRef = (step && step.fold_type === "cp_collapse")
+      ? Math.max(1.2, n * 0.36)
+      : Math.max(1.2, maxReach * 0.78 + baseHover + 0.5);
 
     return {
       tris,
@@ -2032,6 +2754,7 @@
       t,
       isAction,
       fitBounds: [padMinX, padMaxX, padMinY, padMaxY, maxZRef],
+      coarseFaceTris: mcResult ? (mcResult.coarseFaceTris || null) : null,
     };
   }
 
@@ -2111,29 +2834,249 @@
     return cam2;
   }
 
-  function rayTriHitDistJS(orig, rdir, v0, v1, v2) {
-    const e1 = vSub3(v1, v0);
-    const e2 = vSub3(v2, v0);
-    const h = vCross3(rdir, e2);
-    const a = vDot3(e1, h);
-    if (Math.abs(a) < 1e-8) return null;
-    const f = 1.0 / a;
-    const s = vSub3(orig, v0);
-    const u = f * vDot3(s, h);
-    if (u < 1e-4 || u > 1.0 - 1e-4) return null;
-    const q = vCross3(s, e1);
-    const v = f * vDot3(rdir, q);
-    if (v < 1e-4 || u + v > 1.0 - 1e-4) return null;
-    const tHit = f * vDot3(e2, q);
-    return tHit > 0.1 ? tHit : null;
+  function clipPolyHalfplane2DJS(poly, a, b) {
+    if (!poly || poly.length === 0) return [];
+    const ex = b[0] - a[0], ey = b[1] - a[1];
+    const out = [];
+    const nPts = poly.length;
+    for (let idx = 0; idx < nPts; idx++) {
+      const cur = poly[idx];
+      const nxt = poly[(idx + 1) % nPts];
+      const dCur = ex * (cur[1] - a[1]) - ey * (cur[0] - a[0]);
+      const dNxt = ex * (nxt[1] - a[1]) - ey * (nxt[0] - a[0]);
+      if (dCur >= -1e-9) {
+        out.push(cur);
+        if (dNxt < -1e-9) {
+          const tVal = dCur / (dCur - dNxt);
+          out.push([cur[0] + tVal * (nxt[0] - cur[0]), cur[1] + tVal * (nxt[1] - cur[1])]);
+        }
+      } else if (dNxt >= -1e-9) {
+        const tVal = dCur / (dCur - dNxt);
+        out.push([cur[0] + tVal * (nxt[0] - cur[0]), cur[1] + tVal * (nxt[1] - cur[1])]);
+      }
+    }
+    return out;
+  }
+
+  function triOverlapCentroid2DJS(sA, sB) {
+    const areaA = (sA[1][0] - sA[0][0]) * (sA[2][1] - sA[0][1]) - (sA[2][0] - sA[0][0]) * (sA[1][1] - sA[0][1]);
+    const areaB = (sB[1][0] - sB[0][0]) * (sB[2][1] - sB[0][1]) - (sB[2][0] - sB[0][0]) * (sB[1][1] - sB[0][1]);
+    if (Math.abs(areaA) < MIN_TRI_AREA2_OVERLAP || Math.abs(areaB) < MIN_TRI_AREA2_OVERLAP) return null;
+    let poly = [[sA[0][0], sA[0][1]], [sA[1][0], sA[1][1]], [sA[2][0], sA[2][1]]];
+    if (areaA < 0.0) poly = [poly[0], poly[2], poly[1]];
+    let clip = [[sB[0][0], sB[0][1]], [sB[1][0], sB[1][1]], [sB[2][0], sB[2][1]]];
+    if (areaB < 0.0) clip = [clip[0], clip[2], clip[1]];
+    for (let k = 0; k < 3; k++) {
+      poly = clipPolyHalfplane2DJS(poly, clip[k], clip[(k + 1) % 3]);
+      if (poly.length < 3) return null;
+    }
+    let area2 = 0.0, cx = 0.0, cy = 0.0;
+    for (let k = 0; k < poly.length; k++) {
+      const p0 = poly[k];
+      const p1 = poly[(k + 1) % poly.length];
+      const cross = p0[0] * p1[1] - p1[0] * p0[1];
+      area2 += cross;
+      cx += (p0[0] + p1[0]) * cross;
+      cy += (p0[1] + p1[1]) * cross;
+    }
+    if (Math.abs(area2) < MIN_OVERLAP_AREA2) return null;
+    return [cx / (3.0 * area2), cy / (3.0 * area2)];
+  }
+
+  function rayDepthAtScreenPtJS(tri, px, py, cam) {
+    const [p0, p1, p2] = tri.verts3d;
+    const n = vCross3(vSub3(p1, p0), vSub3(p2, p0));
+    if (vDot3(n, n) < 1e-18) return null;
+    const u = (px - cam.cx) / cam.focal;
+    const v = (cam.cy - py) / cam.focal;
+    const ray = [
+      cam.fwd[0] + u * cam.right[0] + v * cam.up[0],
+      cam.fwd[1] + u * cam.right[1] + v * cam.up[1],
+      cam.fwd[2] + u * cam.right[2] + v * cam.up[2],
+    ];
+    const denom = vDot3(ray, n);
+    if (Math.abs(denom) < 1e-9) return null;
+    return vDot3(vSub3(p0, cam.pos), n) / denom;
+  }
+
+  function triOverlapCentroidAndArea2DJS(sA, sB) {
+    const areaA = (sA[1][0] - sA[0][0]) * (sA[2][1] - sA[0][1]) - (sA[2][0] - sA[0][0]) * (sA[1][1] - sA[0][1]);
+    const areaB = (sB[1][0] - sB[0][0]) * (sB[2][1] - sB[0][1]) - (sB[2][0] - sB[0][0]) * (sB[1][1] - sB[0][1]);
+    if (Math.abs(areaA) < 0.35 || Math.abs(areaB) < 0.35) return null;
+    let poly = [[sA[0][0], sA[0][1]], [sA[1][0], sA[1][1]], [sA[2][0], sA[2][1]]];
+    if (areaA < 0.0) poly = [poly[0], poly[2], poly[1]];
+    let clip = [[sB[0][0], sB[0][1]], [sB[1][0], sB[1][1]], [sB[2][0], sB[2][1]]];
+    if (areaB < 0.0) clip = [clip[0], clip[2], clip[1]];
+    for (let k = 0; k < 3; k++) {
+      poly = clipPolyHalfplane2DJS(poly, clip[k], clip[(k + 1) % 3]);
+      if (poly.length < 3) return null;
+    }
+    let area2 = 0.0;
+    let cx = 0.0;
+    let cy = 0.0;
+    for (let k = 0; k < poly.length; k++) {
+      const p0 = poly[k];
+      const p1 = poly[(k + 1) % poly.length];
+      const cr = p0[0] * p1[1] - p1[0] * p0[1];
+      area2 += cr;
+      cx += (p0[0] + p1[0]) * cr;
+      cy += (p0[1] + p1[1]) * cr;
+    }
+    if (Math.abs(area2) < 1.0) return null;
+    return [cx / (3.0 * area2), cy / (3.0 * area2), 0.5 * Math.abs(area2)];
   }
 
   function sortSceneTrisJS(scene, cam) {
+    const m = scene.tris.length;
+    if (m === 0) return [];
     const round6 = (v) => Math.round(v * 1e6) / 1e6;
-    const coStackItems = new Map();
-    const precomputed = new Array(scene.tris.length);
 
-    for (let i = 0; i < scene.tris.length; i++) {
+    if (Array.isArray(scene.coarseFaceTris) && scene.coarseFaceTris.length > 0) {
+      const ctProj = [];
+      const fDsum = new Map();
+      const fDcnt = new Map();
+      let maxFi = -1;
+      for (let i = 0; i < scene.coarseFaceTris.length; i++) {
+        const [fi, p0, p1, p2] = scene.coarseFaceTris[i];
+        if (fi > maxFi) maxFi = fi;
+        const s0 = cam.project(p0);
+        const s1 = cam.project(p1);
+        const s2 = cam.project(p2);
+        const cen = [
+          (p0[0] + p1[0] + p2[0]) / 3.0,
+          (p0[1] + p1[1] + p2[1]) / 3.0,
+          (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        const cd = vDot3(vSub3(cen, cam.pos), cam.fwd);
+        fDsum.set(fi, (fDsum.get(fi) || 0.0) + cd);
+        fDcnt.set(fi, (fDcnt.get(fi) || 0) + 1);
+        const minX = Math.min(s0[0], s1[0], s2[0]);
+        const maxX = Math.max(s0[0], s1[0], s2[0]);
+        const minY = Math.min(s0[1], s1[1], s2[1]);
+        const maxY = Math.max(s0[1], s1[1], s2[1]);
+        ctProj.push([fi, [p0, p1, p2], [s0, s1, s2], minX, maxX, minY, maxY]);
+      }
+
+      const nf = maxFi + 1;
+      const fAvgD = new Float64Array(nf);
+      for (let fi = 0; fi < nf; fi++) {
+        const cnt = fDcnt.get(fi) || 0;
+        fAvgD[fi] = cnt > 0 ? fDsum.get(fi) / cnt : 0.0;
+      }
+
+      const rayDepthPts = (pts, px, py) => {
+        const [q0, q1, q2] = pts;
+        const nrm = vCross3(vSub3(q1, q0), vSub3(q2, q0));
+        if (vDot3(nrm, nrm) < 1e-18) return null;
+        const u = (px - cam.cx) / cam.focal;
+        const v = (cam.cy - py) / cam.focal;
+        const ray = [
+          cam.fwd[0] + u * cam.right[0] + v * cam.up[0],
+          cam.fwd[1] + u * cam.right[1] + v * cam.up[1],
+          cam.fwd[2] + u * cam.right[2] + v * cam.up[2],
+        ];
+        const denom = vDot3(ray, nrm);
+        if (Math.abs(denom) < 1e-9) return null;
+        return vDot3(vSub3(q0, cam.pos), nrm) / denom;
+      };
+
+      const wMat = Array.from({ length: nf }, () => new Float64Array(nf));
+      const mC = ctProj.length;
+      for (let i = 0; i < mC; i++) {
+        const [fi, ptsI, sI, x0i, x1i, y0i, y1i] = ctProj[i];
+        for (let j = i + 1; j < mC; j++) {
+          const [fj, ptsJ, sJ, x0j, x1j, y0j, y1j] = ctProj[j];
+          if (fi === fj) continue;
+          if (x1i <= x0j + 0.5 || x1j <= x0i + 0.5 || y1i <= y0j + 0.5 || y1j <= y0i + 0.5) continue;
+          const ov = triOverlapCentroidAndArea2DJS(sI, sJ);
+          if (!ov || ov[2] < 2.0) continue;
+          const di = rayDepthPts(ptsI, ov[0], ov[1]);
+          const dj = rayDepthPts(ptsJ, ov[0], ov[1]);
+          if (di === null || dj === null || Math.abs(di - dj) <= 1e-4) continue;
+          if (di > dj) wMat[fi][fj] += ov[2];
+          else wMat[fj][fi] += ov[2];
+        }
+      }
+
+      const net = Array.from({ length: nf }, () => new Float64Array(nf));
+      for (let i = 0; i < nf; i++) {
+        for (let j = i + 1; j < nf; j++) {
+          const diff = wMat[i][j] - wMat[j][i];
+          if (diff > 1.0) net[i][j] = diff;
+          else if (diff < -1.0) net[j][i] = -diff;
+        }
+      }
+
+      const rem = new Set();
+      for (let f = 0; f < nf; f++) rem.add(f);
+      const faceRank = new Int32Array(nf);
+      let rk = 0;
+      while (rem.size > 0) {
+        let bestF = -1;
+        let bestIn = Infinity;
+        let bestNegD = Infinity;
+        for (let f = 0; f < nf; f++) {
+          if (!rem.has(f)) continue;
+          let rawIncoming = 0.0;
+          for (let u = 0; u < nf; u++) {
+            if (rem.has(u)) rawIncoming += net[u][f];
+          }
+          const incoming = round6(rawIncoming);
+          const negD = -round6(fAvgD[f]);
+          if (
+            incoming < bestIn ||
+            (incoming === bestIn && (negD < bestNegD || (negD === bestNegD && f < bestF)))
+          ) {
+            bestF = f;
+            bestIn = incoming;
+            bestNegD = negD;
+          }
+        }
+        faceRank[bestF] = rk++;
+        rem.delete(bestF);
+      }
+
+      const dagItems = new Array(m);
+      for (let i = 0; i < m; i++) {
+        const tri = scene.tris[i];
+        const [p0, p1, p2] = tri.verts3d;
+        const s0 = cam.project(p0);
+        const s1 = cam.project(p1);
+        const s2 = cam.project(p2);
+        const centroid = [
+          (p0[0] + p1[0] + p2[0]) / 3.0,
+          (p0[1] + p1[1] + p2[1]) / 3.0,
+          (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        const camDepth = vDot3(vSub3(centroid, cam.pos), cam.fwd);
+        const fr = (tri.rigidFaceId !== null && tri.rigidFaceId !== undefined)
+          ? faceRank[tri.rigidFaceId]
+          : 0;
+        dagItems[i] = {
+          tri,
+          s0,
+          s1,
+          s2,
+          screenPts: [s0, s1, s2],
+          centroid,
+          camDepth,
+          layerKey: 0.0,
+          _fr: fr,
+          _negCamDepthR: -round6(camDepth),
+          _stackRankR: round6(tri.stackRank),
+        };
+      }
+      dagItems.sort((A, B) => {
+        if (A._fr !== B._fr) return A._fr - B._fr;
+        if (A._negCamDepthR !== B._negCamDepthR) return A._negCamDepthR - B._negCamDepthR;
+        if (A._stackRankR !== B._stackRankR) return A._stackRankR - B._stackRankR;
+        return A.tri.tri_id - B.tri.tri_id;
+      });
+      return dagItems;
+    }
+
+    const rawItems = new Array(m);
+    for (let i = 0; i < m; i++) {
       const tri = scene.tris[i];
       const [p0, p1, p2] = tri.verts3d;
       const s0 = cam.project(p0);
@@ -2145,106 +3088,270 @@
         (p0[2] + p1[2] + p2[2]) / 3.0,
       ];
       const camDepth = vDot3(vSub3(centroid, cam.pos), cam.fwd);
-      if (tri.planeNormal === null && tri.coStackId !== null) {
-        let grp = coStackItems.get(tri.coStackId);
-        if (!grp) { grp = []; coStackItems.set(tri.coStackId, grp); }
-        grp.push({ tri, centroid, camDepth });
-      }
-      precomputed[i] = { tri, s0, s1, s2, centroid, camDepth };
-    }
-
-    const coStackDepth = new Map();
-    const triSubWins = new Map();
-    const triSubRank = new Map();
-    coStackItems.forEach((entries, cid) => {
-      let sumD = 0, sx = 0, sy = 0, sz = 0;
-      for (let i = 0; i < entries.length; i++) {
-        sumD += entries[i].camDepth;
-        sx += entries[i].centroid[0];
-        sy += entries[i].centroid[1];
-        sz += entries[i].centroid[2];
-      }
-      coStackDepth.set(cid, sumD / entries.length);
-      const wins = new Array(entries.length).fill(0);
-      for (let i = 0; i < entries.length; i++) {
-        const trI = entries[i].tri;
-        const rdI = vNorm3(vSub3(entries[i].centroid, cam.pos));
-        for (let j = i + 1; j < entries.length; j++) {
-          const trJ = entries[j].tri;
-          const rdJ = vNorm3(vSub3(entries[j].centroid, cam.pos));
-          let score = 0.0;
-          for (const rd of [rdI, rdJ]) {
-            const ui = rayTriHitDistJS(cam.pos, rd, trI.verts3d[0], trI.verts3d[1], trI.verts3d[2]);
-            const uj = rayTriHitDistJS(cam.pos, rd, trJ.verts3d[0], trJ.verts3d[1], trJ.verts3d[2]);
-            if (ui !== null && uj !== null && Math.abs(ui - uj) > 1e-4) {
-              score += uj - ui;
-            }
-          }
-          if (score > 0.0) wins[i] += 1;
-          else if (score < 0.0) wins[j] += 1;
-        }
-      }
-      const cStk = [sx / entries.length, sy / entries.length, sz / entries.length];
-      const rdir = vNorm3(vSub3(cStk, cam.pos));
-      for (let i = 0; i < entries.length; i++) {
-        const { tri: trE, centroid: centE } = entries[i];
-        const [p0, p1, p2] = trE.verts3d;
-        const ni = vNorm3(vCross3(vSub3(p1, p0), vSub3(p2, p0)));
-        const denom = vDot3(rdir, ni);
-        const uHit = Math.abs(denom) > 1e-4
-          ? vDot3(vSub3(p0, cam.pos), ni) / denom
-          : vDot3(vSub3(centE, cam.pos), rdir);
-        triSubWins.set(trE.tri_id, wins[i]);
-        triSubRank.set(trE.tri_id, -round6(uHit));
-      }
-    });
-
-    const items = precomputed.map(({ tri, s0, s1, s2, centroid, camDepth }) => {
+      const euclidDist = Math.hypot(
+        centroid[0] - cam.pos[0],
+        centroid[1] - cam.pos[1],
+        centroid[2] - cam.pos[2]
+      );
       let layerKey = 0.0;
       if (tri.drawPass === 4 && tri.isLiftedPocket) {
         layerKey = round6(tri.stackRank);
       } else if (tri.planeNormal !== null) {
         const nrm = tri.planeNormal;
         const viewSign = vDot3(nrm, vSub3(cam.pos, centroid)) >= 0.0 ? 1.0 : -1.0;
-        layerKey = tri.planeOffset !== null
-          ? round6(tri.planeOffset * viewSign)
-          : round6(vDot3(centroid, nrm) * viewSign);
+        const rawOff = tri.planeOffset !== null ? tri.planeOffset : vDot3(centroid, nrm);
+        layerKey = round6(rawOff * viewSign);
       }
-
-      let effCamDepth = camDepth;
-      let subWins = 0;
-      let subRank = 0.0;
-      if (tri.coStackId !== null && tri.planeNormal === null) {
-        effCamDepth = coStackDepth.get(tri.coStackId);
-        subWins = triSubWins.get(tri.tri_id);
-        subRank = triSubRank.get(tri.tri_id);
-      }
-      return {
-        drawPass: tri.drawPass,
-        layerKey,
-        effCamDepth,
-        subWins,
-        subRank,
-        stackRank: tri.stackRank,
-        camDepth,
+      rawItems[i] = {
         tri,
         s0,
         s1,
         s2,
+        screenPts: [s0, s1, s2],
         centroid,
+        camDepth,
+        layerKey,
+        negEuclidR: -round6(euclidDist),
+        stackRankR: round6(tri.stackRank),
       };
-    });
+    }
 
-    items.sort((A, B) => {
-      if (A.drawPass !== B.drawPass) return A.drawPass - B.drawPass;
+    rawItems.sort((A, B) => {
+      if (A.tri.drawPass !== B.tri.drawPass) return A.tri.drawPass - B.tri.drawPass;
       if (A.layerKey !== B.layerKey) return A.layerKey - B.layerKey;
-      if (A.effCamDepth !== B.effCamDepth) return B.effCamDepth - A.effCamDepth;
-      if (A.subWins !== B.subWins) return A.subWins - B.subWins;
-      if (A.subRank !== B.subRank) return A.subRank - B.subRank;
-      if (A.stackRank !== B.stackRank) return A.stackRank - B.stackRank;
+      if (A.negEuclidR !== B.negEuclidR) return A.negEuclidR - B.negEuclidR;
+      if (A.stackRankR !== B.stackRankR) return A.stackRankR - B.stackRankR;
       return A.tri.tri_id - B.tri.tri_id;
     });
-    return items;
+    if (m === 1) return rawItems;
+
+    const bboxes = new Array(m);
+    for (let i = 0; i < m; i++) {
+      const [s0, s1, s2] = rawItems[i].screenPts;
+      bboxes[i] = [
+        Math.min(s0[0], s1[0], s2[0]),
+        Math.max(s0[0], s1[0], s2[0]),
+        Math.min(s0[1], s1[1], s2[1]),
+        Math.max(s0[1], s1[1], s2[1]),
+      ];
+    }
+
+    const xOrder = Array.from({ length: m }, (_, i) => i).sort(
+      (a, b) => (bboxes[a][0] - bboxes[b][0]) || (a - b)
+    );
+    const adj = Array.from({ length: m }, () => []);
+
+    for (let posA = 0; posA < m; posA++) {
+      const i = xOrder[posA];
+      const [x0i, x1i, y0i, y1i] = bboxes[i];
+      for (let posB = posA + 1; posB < m; posB++) {
+        const j = xOrder[posB];
+        const [x0j, x1j, y0j, y1j] = bboxes[j];
+        if (x0j >= x1i - BBOX_OVERLAP_PAD) break;
+        if (
+          x1j <= x0i + BBOX_OVERLAP_PAD ||
+          y1i <= y0j + BBOX_OVERLAP_PAD ||
+          y1j <= y0i + BBOX_OVERLAP_PAD
+        ) {
+          continue;
+        }
+        const u = i < j ? i : j;
+        const v = i < j ? j : i;
+        const itemU = rawItems[u];
+        const itemV = rawItems[v];
+        const ov = triOverlapCentroid2DJS(itemU.screenPts, itemV.screenPts);
+        if (ov === null) continue;
+        const triU = itemU.tri;
+        const triV = itemV.tri;
+        const du = rayDepthAtScreenPtJS(triU, ov[0], ov[1], cam);
+        const dv = rayDepthAtScreenPtJS(triV, ov[0], ov[1], cam);
+        if (du !== null && dv !== null && du > 0.0 && dv > 0.0 && Math.abs(du - dv) > OVERLAP_DEPTH_EPS) {
+          const far = du > dv ? u : v;
+          const near = du > dv ? v : u;
+          adj[far].push(near);
+        } else if (
+          triU.planeNormal !== null &&
+          triV.planeNormal !== null &&
+          Math.abs(vDot3(triU.planeNormal, triV.planeNormal)) > COPLANAR_NORMAL_DOT
+        ) {
+          const nRef = triU.planeNormal;
+          const ndot = vDot3(nRef, triV.planeNormal);
+          const mid = [
+            0.5 * (itemU.centroid[0] + itemV.centroid[0]),
+            0.5 * (itemU.centroid[1] + itemV.centroid[1]),
+            0.5 * (itemU.centroid[2] + itemV.centroid[2]),
+          ];
+          const vsgn = vDot3(nRef, vSub3(cam.pos, mid));
+          const offDiff =
+            Math.abs(ndot) > 1.0 - 1e-6 && triU.planeOffset !== null && triV.planeOffset !== null
+              ? triU.planeOffset - (ndot >= 0.0 ? triV.planeOffset : -triV.planeOffset)
+              : vDot3(vSub3(itemU.centroid, itemV.centroid), nRef);
+          const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
+          if (Math.abs(dn) > 1e-6) {
+            const far = dn > 0.0 ? v : u;
+            const near = dn > 0.0 ? u : v;
+            adj[far].push(near);
+          } else if (triU.drawPass !== triV.drawPass) {
+            const lo = triU.drawPass < triV.drawPass ? u : v;
+            const hi = triU.drawPass < triV.drawPass ? v : u;
+            adj[lo].push(hi);
+          } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
+            const lo = triU.stackRank < triV.stackRank ? u : v;
+            const hi = triU.stackRank < triV.stackRank ? v : u;
+            adj[lo].push(hi);
+          }
+        } else if (triU.drawPass !== triV.drawPass) {
+          const lo = triU.drawPass < triV.drawPass ? u : v;
+          const hi = triU.drawPass < triV.drawPass ? v : u;
+          adj[lo].push(hi);
+        } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
+          const lo = triU.stackRank < triV.stackRank ? u : v;
+          const hi = triU.stackRank < triV.stackRank ? v : u;
+          adj[lo].push(hi);
+        }
+      }
+    }
+
+    for (let i = 0; i < m; i++) {
+      if (adj[i].length > 1) adj[i].sort((a, b) => a - b);
+    }
+
+    let indexCounter = 0;
+    const indices = new Int32Array(m).fill(-1);
+    const lowlink = new Int32Array(m);
+    const onStack = new Uint8Array(m);
+    const tarjanStack = [];
+    const sccs = [];
+
+    for (let start = 0; start < m; start++) {
+      if (indices[start] !== -1) continue;
+      const callStack = [[start, 0]];
+      indices[start] = indexCounter;
+      lowlink[start] = indexCounter;
+      indexCounter += 1;
+      onStack[start] = 1;
+      tarjanStack.push(start);
+
+      while (callStack.length > 0) {
+        const top = callStack[callStack.length - 1];
+        const v = top[0];
+        const ni = top[1];
+        const nbrs = adj[v];
+        if (ni < nbrs.length) {
+          top[1] = ni + 1;
+          const w = nbrs[ni];
+          if (indices[w] === -1) {
+            indices[w] = indexCounter;
+            lowlink[w] = indexCounter;
+            indexCounter += 1;
+            onStack[w] = 1;
+            tarjanStack.push(w);
+            callStack.push([w, 0]);
+          } else if (onStack[w] && indices[w] < lowlink[v]) {
+            lowlink[v] = indices[w];
+          }
+        } else {
+          callStack.pop();
+          if (callStack.length > 0) {
+            const pIdx = callStack[callStack.length - 1][0];
+            if (lowlink[v] < lowlink[pIdx]) lowlink[pIdx] = lowlink[v];
+          }
+          if (lowlink[v] === indices[v]) {
+            const comp = [];
+            while (true) {
+              const w = tarjanStack.pop();
+              onStack[w] = 0;
+              comp.push(w);
+              if (w === v) break;
+            }
+            comp.sort((a, b) => a - b);
+            sccs.push(comp);
+          }
+        }
+      }
+    }
+
+    const numScc = sccs.length;
+    const compOf = new Int32Array(m);
+    const compKey = new Int32Array(numScc);
+    for (let cid = 0; cid < numScc; cid++) {
+      const comp = sccs[cid];
+      compKey[cid] = comp[0];
+      for (let k = 0; k < comp.length; k++) {
+        compOf[comp[k]] = cid;
+      }
+    }
+    const dagAdj = Array.from({ length: numScc }, () => []);
+    const inDeg = new Int32Array(numScc);
+    const seenMark = new Int32Array(numScc).fill(-1);
+    for (let cid = 0; cid < numScc; cid++) {
+      const comp = sccs[cid];
+      const outList = dagAdj[cid];
+      for (let k = 0; k < comp.length; k++) {
+        const nbrs = adj[comp[k]];
+        for (let r = 0; r < nbrs.length; r++) {
+          const cw = compOf[nbrs[r]];
+          if (cw !== cid && seenMark[cw] !== cid) {
+            seenMark[cw] = cid;
+            outList.push(cw);
+            inDeg[cw] += 1;
+          }
+        }
+      }
+    }
+    const heap = [];
+    const heapPush = (cid) => {
+      heap.push(cid);
+      let idx = heap.length - 1;
+      const key = compKey[cid];
+      while (idx > 0) {
+        const p = (idx - 1) >> 1;
+        if (compKey[heap[p]] <= key) break;
+        heap[idx] = heap[p];
+        idx = p;
+      }
+      heap[idx] = cid;
+    };
+    const heapPop = () => {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length > 0) {
+        let idx = 0;
+        const len = heap.length;
+        const key = compKey[last];
+        while (true) {
+          let best = idx;
+          const l = idx * 2 + 1;
+          const r = l + 1;
+          if (l < len && compKey[heap[l]] < key) best = l;
+          if (r < len && compKey[heap[r]] < (best === idx ? key : compKey[heap[best]])) best = r;
+          if (best === idx) break;
+          heap[idx] = heap[best];
+          idx = best;
+        }
+        heap[idx] = last;
+      }
+      return top;
+    };
+    for (let cid = 0; cid < numScc; cid++) {
+      if (inDeg[cid] === 0) heapPush(cid);
+    }
+    const result = new Array(m);
+    let outIdx = 0;
+    while (heap.length > 0) {
+      const cid = heapPop();
+      const comp = sccs[cid];
+      for (let cIdx = 0; cIdx < comp.length; cIdx++) {
+        result[outIdx++] = rawItems[comp[cIdx]];
+      }
+      const outList = dagAdj[cid];
+      for (let k = 0; k < outList.length; k++) {
+        const nxt = outList[k];
+        inDeg[nxt] -= 1;
+        if (inDeg[nxt] === 0) heapPush(nxt);
+      }
+    }
+    return result;
   }
 
   if (typeof globalThis !== "undefined" && globalThis.__FP_EXPORT_3D__) {
@@ -2253,6 +3360,8 @@
       sortSceneTrisJS,
       lookAtCameraJS,
       fitCamera3DJS,
+      triOverlapCentroid2DJS,
+      rayDepthAtScreenPtJS,
       buildTopoAdjJS,
       computeStructuralEdgesJS,
       getGuideSteps,
