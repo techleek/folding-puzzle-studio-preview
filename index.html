@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FoldingPuzzle Studio — Printable Origami Picture Puzzle Generator</title>
+    <meta
+      name="description"
+      content="Transform any photograph or illustration into a physically foldable, print-ready paper folding picture puzzle with duplex alignment grid and visual solution sheet."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">折</span>
+        <h1>FoldingPuzzle Studio</h1>
+        <span class="brand-tagline">Printable Origami Picture Puzzle Generator</span>
+      </div>
+      <div class="topbar-actions">
+        <div id="runtime-switch" class="runtime-switch" role="group" aria-label="Generation Engine">
+          <button
+            id="btn-mode-server"
+            type="button"
+            class="runtime-btn active"
+            data-mode="server"
+          >
+            Server
+          </button>
+          <button
+            id="btn-mode-wasm"
+            type="button"
+            class="runtime-btn"
+            data-mode="wasm"
+          >
+            Browser (WASM)
+          </button>
+        </div>
+        <span id="wasm-status-pill" class="wasm-status-pill" data-state="checking" aria-live="polite">
+          Checking engine…
+        </span>
+        <button id="btn-print-browser" type="button" class="btn">Print Sheet</button>
+        <a id="btn-download-pdf" href="#" class="btn btn-primary" download>
+          Download Print-Ready PDF (300 DPI)
+        </a>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="controls-pane" aria-label="Puzzle Configuration">
+        <div id="error-toast" class="status-toast" role="alert"></div>
+        <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
+
+        <section class="control-group">
+          <div class="group-label">
+            <span>1. Base Artwork</span>
+          </div>
+          <div id="sample-strip" class="sample-strip"></div>
+
+          <label id="upload-dropzone" class="dropzone" for="file-input">
+            <img
+              id="source-thumb"
+              class="dropzone-thumb"
+              src="samples/red_panda.jpg"
+              alt="Selected base artwork preview"
+            />
+            <div class="dropzone-copy">
+              <strong id="source-name">Upload your own image</strong>
+              <small>Drop PNG, JPG, or WebP — auto center-crops to square</small>
+            </div>
+            <input id="file-input" type="file" accept="image/*" hidden />
+          </label>
+        </section>
+
+        <section class="control-group">
+          <div class="group-label">
+            <span>2. Folding Complexity</span>
+          </div>
+          <div class="segmented" role="radiogroup" aria-label="Difficulty">
+            <button type="button" class="seg-btn" data-difficulty="easy" id="diff-easy">Easy</button>
+            <button type="button" class="seg-btn active" data-difficulty="medium" id="diff-medium">
+              Medium
+            </button>
+            <button type="button" class="seg-btn" data-difficulty="hard" id="diff-hard">Hard</button>
+            <button type="button" class="seg-btn" data-difficulty="expert" id="diff-expert">
+              Expert
+            </button>
+            <button type="button" class="seg-btn" data-difficulty="master" id="diff-master">
+              Master
+            </button>
+          </div>
+          <p id="difficulty-note" class="hint-note">
+            Combines orthogonal pleats with 45° diagonal corner folds for rotated picture islands.
+          </p>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="select-grid">Grid Format</label>
+              <select id="select-grid">
+                <option value="8,4" selected>8×8 → 4×4 (Classic)</option>
+                <option value="6,3">6×6 → 3×3 (Compact)</option>
+                <option value="8,3">8×8 → 3×3 (Twist Ready)</option>
+                <option value="10,4">10×10 → 4×4 (Grand)</option>
+                <option value="10,5">10×10 → 5×5 (Large)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="input-seed">Puzzle Seed</label>
+              <div class="seed-row">
+                <input id="input-seed" type="text" placeholder="Random" value="2026" />
+                <button
+                  id="btn-shuffle-seed"
+                  type="button"
+                  class="btn btn-sm"
+                  title="Pick a new random fold layout"
+                >
+                  Shuffle
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <label class="check-row" for="chk-diagonal">
+            <input id="chk-diagonal" type="checkbox" checked />
+            <span>Allow 45° diagonal miter folds</span>
+          </label>
+          <label class="check-row" for="chk-advanced">
+            <input id="chk-advanced" type="checkbox" />
+            <span>Allow advanced &amp; compound folds (flaps, tucks, reverse, squash, sink, twist)</span>
+          </label>
+          <label class="check-row" for="chk-half-grid">
+            <input id="chk-half-grid" type="checkbox" />
+            <span>Allow half-grid creases (between grid lines, 0.5×)</span>
+          </label>
+        </section>
+
+        <section class="control-group">
+          <div class="group-label">
+            <span>3. Print &amp; Paper Layout</span>
+          </div>
+          <div class="field">
+            <label for="input-title">Sheet Header Title</label>
+            <input id="input-title" type="text" value="FoldingPuzzle" maxlength="60" />
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="select-paper">Paper Size</label>
+              <select id="select-paper">
+                <option value="letter" selected>US Letter (8.5 × 11")</option>
+                <option value="a4">ISO A4 (210 × 297 mm)</option>
+                <option value="square">Origami Square (6 × 6")</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="range-inches">Cut Size: <span id="lbl-inches">6.0"</span></label>
+              <input id="range-inches" type="range" min="4.0" max="7.2" step="0.2" value="6.0" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Solid Reverse-Side Square Color</label>
+            <div class="color-row">
+              <button
+                type="button"
+                class="swatch-btn active"
+                data-color="#1E293B"
+                style="background: #1e293b"
+                aria-label="Slate Navy"
+              ></button>
+              <button
+                type="button"
+                class="swatch-btn"
+                data-color="#7F1D1D"
+                style="background: #7f1d1d"
+                aria-label="Deep Crimson"
+              ></button>
+              <button
+                type="button"
+                class="swatch-btn"
+                data-color="#14532D"
+                style="background: #14532d"
+                aria-label="Forest Pine"
+              ></button>
+              <button
+                type="button"
+                class="swatch-btn"
+                data-color="#312E81"
+                style="background: #312e81"
+                aria-label="Indigo Ink"
+              ></button>
+              <input
+                id="input-back-color"
+                class="color-picker-native"
+                type="color"
+                value="#1E293B"
+                aria-label="Custom back square color"
+              />
+            </div>
+          </div>
+
+          <label class="check-row" for="chk-duplex">
+            <input id="chk-duplex" type="checkbox" checked />
+            <span>Include duplex back-side alignment grid (Page 2)</span>
+          </label>
+
+          <label class="check-row" for="chk-solution">
+            <input id="chk-solution" type="checkbox" checked />
+            <span>Include printable step-by-step solution sheet</span>
+          </label>
+        </section>
+
+        <div class="gen-action-row">
+          <button id="btn-generate" type="button" class="btn btn-ink btn-full">
+            Regenerate Puzzle
+          </button>
+          <button id="btn-cancel-gen" type="button" class="btn btn-sm" hidden>
+            Cancel
+          </button>
+        </div>
+      </aside>
+
+      <section class="stage-pane" aria-label="Puzzle Preview and Folding Simulator">
+        <div class="stage-toolbar">
+          <div class="view-tabs" role="tablist">
+            <button
+              id="tab-unfolded"
+              type="button"
+              class="tab-btn active"
+              role="tab"
+              data-panel="panel-unfolded"
+            >
+              Unfolded Puzzle
+            </button>
+            <button
+              id="tab-simulator"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              data-panel="panel-simulator"
+            >
+              Interactive Fold Simulator
+            </button>
+            <button
+              id="tab-print-sheets"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              data-panel="panel-print-sheets"
+            >
+              Print Pages &amp; Solution Sheet
+            </button>
+          </div>
+
+          <div id="metrics-bar" class="metrics-bar"></div>
+        </div>
+
+        <!-- Panel 1: Unfolded Puzzle View -->
+        <div id="panel-unfolded" class="view-panel active" role="tabpanel">
+          <div class="unfolded-layout">
+            <div class="paper-frame">
+              <div class="puzzle-canvas-wrap">
+                <img id="img-unfolded-main" alt="Generated unfolded FoldingPuzzle sheet" />
+                <svg id="svg-crease-hints" viewBox="0 0 800 800"></svg>
+              </div>
+              <div style="display: flex; gap: 14px; flex-wrap: wrap; justify-content: center">
+                <label class="check-row" for="chk-hint-clues">
+                  <input id="chk-hint-clues" type="checkbox" />
+                  <span>Highlight guaranteed boundary creases (picture touching dark back)</span>
+                </label>
+                <label class="check-row" for="chk-hint-all">
+                  <input id="chk-hint-all" type="checkbox" />
+                  <span>Peek at active fold crease lines</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="side-inspector">
+              <h2 class="inspector-title">Target Folded Goal</h2>
+              <div class="goal-preview-pair">
+                <div class="goal-card">
+                  <img id="img-goal-front" alt="Target 4x4 front side" />
+                  <span><strong>Front:</strong> Complete picture</span>
+                </div>
+                <div class="goal-card">
+                  <div id="div-goal-back" class="goal-back-swatch" style="background: #1e293b"></div>
+                  <span><strong>Reverse:</strong> Solid dark only</span>
+                </div>
+              </div>
+
+              <h2 class="inspector-title" style="margin-top: 4px">How FoldingPuzzle Works</h2>
+              <ul class="legend-list">
+                <li>
+                  <span class="legend-swatch" style="background: #e28743"></span>
+                  <strong>Picture islands</strong> fold to face outward on the front 4×4 square.
+                </li>
+                <li>
+                  <span id="swatch-legend-back" class="legend-swatch" style="background: #1e293b"></span>
+                  <strong>Dark solid pieces</strong> fold to face outward on the reverse 4×4 square.
+                </li>
+                <li>
+                  <span class="legend-swatch" style="background: #cbd5e1"></span>
+                  <strong>Neutral gray squares</strong> tuck completely inside the folded packet.
+                </li>
+              </ul>
+
+              <a id="btn-dl-square-png" href="#" class="btn btn-sm btn-full" download>
+                Download High-Res Square PNG
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Panel 2: Interactive Step-by-Step Folding Simulator -->
+        <div id="panel-simulator" class="view-panel" role="tabpanel">
+          <div class="sim-layout">
+            <div class="paper-frame">
+              <canvas id="sim-canvas" width="720" height="720"></canvas>
+              <div class="sim-controls-bar">
+                <button id="btn-step-prev" type="button" class="btn btn-sm">Prev</button>
+                <button id="btn-step-play" type="button" class="btn btn-sm btn-primary">
+                  Play Folds
+                </button>
+                <button id="btn-step-next" type="button" class="btn btn-sm">Next</button>
+                <input id="range-sim-step" type="range" min="0" max="1" step="1" value="0" />
+                <button id="btn-view-3d" type="button" class="btn btn-sm" title="Toggle 3D perspective fold view">
+                  3D View
+                </button>
+                <button id="btn-flip-side" type="button" class="btn btn-sm">
+                  View: Front Side
+                </button>
+              </div>
+              <div id="sim-3d-bar" class="sim-3d-bar" hidden>
+                <label for="range-3d-progress">Fold Angle: <span id="lbl-3d-progress">38%</span></label>
+                <input id="range-3d-progress" type="range" min="0" max="100" step="2" value="38" />
+                <button id="btn-reset-3d-cam" type="button" class="btn btn-sm">Reset Orbit</button>
+                <span class="sim-3d-hint">Drag canvas to orbit</span>
+              </div>
+            </div>
+
+            <div class="side-inspector">
+              <h2 class="inspector-title">Verified Folding Sequence</h2>
+              <p class="hint-note">
+                Click any step to inspect the paper stack, active crease line, and moving flap. Flip
+                the sheet at the final step to verify the solid dark reverse!
+              </p>
+              <div id="step-list" class="step-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Panel 3: Full 300-DPI Print Pages & Solution Sheet -->
+        <div id="panel-print-sheets" class="view-panel" role="tabpanel">
+          <div class="sheets-grid">
+            <article class="sheet-card">
+              <div class="sheet-card-head">
+                <h3>Page 1 — Printable Puzzle Sheet</h3>
+                <a id="btn-dl-sheet-png" href="#" class="btn btn-sm" download>PNG</a>
+              </div>
+              <img id="img-sheet-page" class="sheet-preview-img" alt="Printable puzzle page preview" />
+            </article>
+
+            <article id="card-back-page" class="sheet-card">
+              <div class="sheet-card-head">
+                <h3>Page 2 — Duplex Reverse Grid</h3>
+                <a id="btn-dl-back-png" href="#" class="btn btn-sm" download>PNG</a>
+              </div>
+              <img
+                id="img-back-page"
+                class="sheet-preview-img"
+                alt="Duplex reverse alignment grid preview"
+              />
+            </article>
+
+            <article id="card-solution-page" class="sheet-card">
+              <div class="sheet-card-head">
+                <h3>Page 3 — Folding Solution Guide</h3>
+                <a id="btn-dl-sol-png" href="#" class="btn btn-sm" download>PNG</a>
+              </div>
+              <img
+                id="img-solution-page"
+                class="sheet-preview-img"
+                alt="Step-by-step folding solution sheet preview"
+              />
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>

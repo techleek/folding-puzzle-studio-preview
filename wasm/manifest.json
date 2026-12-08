@@ -1,0 +1,38 @@
+{
+  "pyodide_index_url": "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/",
+  "packages": [
+    "pillow"
+  ],
+  "package_name": "folding_puzzle",
+  "asset_base": "wasm/pkg",
+  "files": [
+    "__init__.py",
+    "cp_solver.py",
+    "difficulty.py",
+    "engine.py",
+    "guide.py",
+    "perspective3d.py",
+    "renderer.py",
+    "wasm_bridge.py",
+    "fonts/DejaVuSans.ttf",
+    "fonts/DejaVuSans-Bold.ttf",
+    "fonts/DejaVuSansMono.ttf",
+    "fonts/LICENSE.txt"
+  ],
+  "python_files": [
+    "__init__.py",
+    "cp_solver.py",
+    "difficulty.py",
+    "engine.py",
+    "guide.py",
+    "perspective3d.py",
+    "renderer.py",
+    "wasm_bridge.py"
+  ],
+  "font_files": [
+    "fonts/DejaVuSans.ttf",
+    "fonts/DejaVuSans-Bold.ttf",
+    "fonts/DejaVuSansMono.ttf",
+    "fonts/LICENSE.txt"
+  ]
+}

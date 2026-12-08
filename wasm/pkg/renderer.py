@@ -1,0 +1,1149 @@
+"""High-DPI print & preview renderer for FoldingPuzzle.
+
+Renders:
+  1. Unfolded puzzle square image (exact vertex-to-vertex pixel mapping)
+  2. Print-formatted Puzzle Page (Letter / A4 / Square at 300 DPI with crop marks)
+  3. Optional Duplex Back-Side Alignment Grid Page (registered to Page 1)
+  4. Step-by-Step Visual Folding Solution Sheet (with origami valley/mountain
+     crease notation, moving-flap highlights, arrows, and Front/Back verification)
+  5. Multi-page print-ready PDF bundle
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from functools import lru_cache
+import io
+import math
+import os
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from PIL import Image, ImageColor, ImageDraw, ImageFont
+
+from .engine import FoldStep, PuzzleDesign, TriangleState
+from .guide import build_sequential_folding_guide
+
+PAPER_SIZES_INCHES: Dict[str, Tuple[float, float]] = {
+    "letter": (8.5, 11.0),
+    "a4": (8.27, 11.69),
+    "square": (6.0, 6.0),
+}
+
+PACKAGE_FONTS_DIR = Path(__file__).resolve().parent / "fonts"
+
+_FONT_FILENAMES_REGULAR = ["DejaVuSans.ttf"]
+_FONT_FILENAMES_BOLD = ["DejaVuSans-Bold.ttf"]
+_FONT_FILENAMES_MONO = ["DejaVuSansMono.ttf"]
+
+_FONT_PATHS_REGULAR = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+]
+_FONT_PATHS_BOLD = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+]
+_FONT_PATHS_MONO = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+]
+
+
+@lru_cache(maxsize=64)
+def _load_font_cached(
+    size: int,
+    bold: bool,
+    mono: bool,
+    env_dir: str,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    filenames = _FONT_FILENAMES_MONO if mono else (_FONT_FILENAMES_BOLD if bold else _FONT_FILENAMES_REGULAR)
+    candidates: List[str] = []
+    if env_dir:
+        for name in filenames:
+            candidates.append(str(Path(env_dir) / name))
+    for name in filenames:
+        candidates.append(str(PACKAGE_FONTS_DIR / name))
+    candidates.extend(_FONT_PATHS_MONO if mono else (_FONT_PATHS_BOLD if bold else _FONT_PATHS_REGULAR))
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _load_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    env_dir = os.environ.get("FOLDING_PUZZLE_FONT_DIR", "")
+    return _load_font_cached(size, bold, mono, env_dir)
+
+
+@dataclass
+class PrintOptions:
+    """Configuration for puzzle rendering and print page layout."""
+
+    title: str = "FoldingPuzzle"
+    paper_size: str = "letter"  # "letter", "a4", "square"
+    dpi: int = 300
+    puzzle_inches: float = 6.0
+    cell_px: int = 240  # Must be even; 240 * 8 = 1920 px crisp master square
+    back_color: str = "#1E293B"  # Rich slate-navy solid back squares
+    gray_color: str = "#CBD5E1"  # Neutral origami gray interior squares
+    grid_color: str = "#64748B"
+    show_grid: bool = True
+    show_back_diagonals: bool = True
+    include_duplex_back: bool = True
+    include_solution: bool = True
+    show_3d_diagrams: bool = True
+    crop_box: Optional[Tuple[float, float, float]] = None  # normalized (x0, y0, size) in [0, 1]
+
+
+_MASK_CACHE: Dict[int, Tuple[Image.Image, Image.Image, Image.Image, Image.Image]] = {}
+
+
+def _quarter_masks(cell_px: int) -> Tuple[Image.Image, Image.Image, Image.Image, Image.Image]:
+    """Build 4 exact, mutually-exclusive, exhaustive 1-bit masks partitioning [0..S-1]^2
+    into North (0), East (1), South (2), West (3) quarter-triangles.
+    """
+    if cell_px % 2 != 0:
+        raise ValueError(f"cell_px must be even, got {cell_px}")
+    if cell_px in _MASK_CACHE:
+        return _MASK_CACHE[cell_px]
+
+    buffers = [bytearray(cell_px * cell_px) for _ in range(4)]
+    s = cell_px
+    for ly in range(s):
+        for lx in range(s):
+            # Compare against main diagonal (lx == ly) and anti-diagonal (lx + ly == s - 1)
+            above_main = ly < lx
+            on_main = ly == lx
+            above_anti = (lx + ly) < (s - 1)
+            on_anti = (lx + ly) == (s - 1)
+            if (above_main or on_main) and above_anti:
+                q = 0  # North
+            elif above_main and (not above_anti):
+                q = 1  # East
+            elif (not above_main) and (not above_anti) and (not on_anti):
+                q = 2  # South
+            elif (not above_main) and (above_anti or on_anti):
+                q = 3  # West
+            else:
+                q = 2
+            buffers[q][ly * s + lx] = 255
+
+    masks = tuple(Image.frombytes("L", (s, s), bytes(buf)) for buf in buffers)
+    _MASK_CACHE[cell_px] = masks  # type: ignore[assignment]
+    return masks  # type: ignore[return-value]
+
+
+def prepare_square_base_image(
+    img: Image.Image,
+    target_px: int,
+    crop_box: Optional[Tuple[float, float, float]] = None,
+) -> Image.Image:
+    """Convert `img` to RGB and center-crop (or custom square-crop) to `target_px x target_px`."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if crop_box is not None:
+        nx, ny, nsize = crop_box
+        side = max(1, int(round(min(w, h) * max(0.05, min(1.0, nsize)))))
+        x0 = max(0, min(w - side, int(round(nx * w))))
+        y0 = max(0, min(h - side, int(round(ny * h))))
+        cropped = rgb.crop((x0, y0, x0 + side, y0 + side))
+    else:
+        side = min(w, h)
+        x0 = (w - side) // 2
+        y0 = (h - side) // 2
+        cropped = rgb.crop((x0, y0, x0 + side, y0 + side))
+    return cropped.resize((target_px, target_px), Image.Resampling.LANCZOS)
+
+
+def solve_2d_affine(
+    src_pts: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+    dst_pts: Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]],
+) -> Tuple[float, float, float, float, float, float]:
+    """Solve exact 2D affine matrix (a, b, c, d, e, f) mapping src_pts[k] -> dst_pts[k]:
+        dst_x = a * src_x + b * src_y + c
+        dst_y = d * src_x + e * src_y + f
+    """
+    (x0, y0), (x1, y1), (x2, y2) = src_pts
+    (u0, v0), (u1, v1), (u2, v2) = dst_pts
+    det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if abs(det) < 1e-9:
+        raise ValueError("Degenerate source triangle")
+    a = ((u1 - u0) * (y2 - y0) - (u2 - u0) * (y1 - y0)) / det
+    b = ((x1 - x0) * (u2 - u0) - (x2 - x0) * (u1 - u0)) / det
+    c = u0 - a * x0 - b * y0
+    d = ((v1 - v0) * (y2 - y0) - (v2 - v0) * (y1 - y0)) / det
+    e = ((x1 - x0) * (v2 - v0) - (x2 - x0) * (v1 - v0)) / det
+    f = v0 - d * x0 - e * y0
+    return (a, b, c, d, e, f)
+
+
+def render_puzzle_image(
+    base_image: Image.Image,
+    design: PuzzleDesign,
+    options: Optional[PrintOptions] = None,
+    draw_overlays: bool = True,
+) -> Image.Image:
+    """Render the unfolded N x N puzzle square sheet at `(N * s_vis)^2` pixels."""
+    opts = options or PrintOptions()
+    subgrid = max(1, design.subgrid)
+    sim_n = design.grid_size * subgrid
+    sim_m = design.target_size * subgrid
+    unit_mult = 2 * subgrid
+    s_vis = ((max(16, opts.cell_px) + unit_mult - 1) // unit_mult) * unit_mult
+    s_sim = s_vis // subgrid
+    half_s = s_sim // 2
+    n = design.grid_size
+    m = design.target_size
+    sheet_px = n * s_vis
+    base_px = m * s_vis
+
+    sq_base = prepare_square_base_image(base_image, base_px, opts.crop_box)
+    gray_rgb = ImageColor.getrgb(opts.gray_color)
+    back_rgb = ImageColor.getrgb(opts.back_color)
+    back_tile = Image.new("RGB", (s_sim, s_sim), back_rgb)
+    masks = _quarter_masks(s_sim)
+
+    canvas = Image.new("RGB", (sheet_px, sheet_px), gray_rgb)
+
+    # Render each simulation cell (i, j)
+    for j in range(sim_n):
+        for i in range(sim_n):
+            cell_x, cell_y = i * s_sim, j * s_sim
+            base_tid = (j * sim_n + i) * 4
+            cell_patch = Image.new("RGB", (s_sim, s_sim), gray_rgb)
+
+            cached_transforms: Dict[Tuple[int, ...], Image.Image] = {}
+            for q in range(4):
+                tid = base_tid + q
+                if tid in design.front_tri_to_target:
+                    u_verts = design.unfolded_verts_2x(tid)
+                    t_verts = design.front_tri_to_target[tid]
+                    src_local = tuple(
+                        ((vx * half_s) - cell_x, (vy * half_s) - cell_y) for vx, vy in u_verts
+                    )
+                    dst_base = tuple((vx * half_s, vy * half_s) for vx, vy in t_verts)
+                    aff = solve_2d_affine(src_local, dst_base)  # type: ignore[arg-type]
+                    key = tuple(int(round(v * 16)) for v in aff)
+                    if key not in cached_transforms:
+                        rounded_aff = tuple(round(v, 6) for v in aff)
+                        cached_transforms[key] = sq_base.transform(
+                            (s_sim, s_sim),
+                            Image.Transform.AFFINE,
+                            rounded_aff,
+                            resample=Image.Resampling.NEAREST,
+                        )
+                    cell_patch.paste(cached_transforms[key], (0, 0), masks[q])
+                elif tid in design.back_tri_ids:
+                    cell_patch.paste(back_tile, (0, 0), masks[q])
+
+            canvas.paste(cell_patch, (cell_x, cell_y))
+
+    if draw_overlays and opts.show_grid:
+        overlay = Image.new("RGBA", (sheet_px, sheet_px), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        g_rgb = ImageColor.getrgb(opts.grid_color)
+        line_w = max(2, s_vis // 96)
+        # Visual N x N grid across the sheet (half-grid pieces visibly cross grid cells)
+        for k in range(1, n):
+            pos = k * s_vis
+            odraw.line([(pos, 0), (pos, sheet_px)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 125), width=line_w)
+            odraw.line([(0, pos), (sheet_px, pos)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 125), width=line_w)
+            odraw.line([(pos, 0), (pos, sheet_px)], fill=(255, 255, 255, 42), width=1)
+            odraw.line([(0, pos), (sheet_px, pos)], fill=(255, 255, 255, 42), width=1)
+
+        border_w = max(3, s_vis // 60)
+        odraw.rectangle(
+            [(0, 0), (sheet_px - 1, sheet_px - 1)],
+            outline=(30, 41, 59, 220),
+            width=border_w,
+        )
+        canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+
+    return canvas
+
+
+def verify_rendered_puzzle_pixels(
+    base_image: Image.Image,
+    design: PuzzleDesign,
+    options: Optional[PrintOptions] = None,
+) -> Tuple[bool, float, float]:
+    """Digitally refold the rendered unfolded puzzle sheet (without grid overlay)
+    and check pixel-level accuracy of:
+      1. Reconstructed M x M Front vs `base_image` (returns max/mean RGB diff)
+      2. Reconstructed M x M Back vs solid `back_color` (returns max diff)
+    """
+    opts = options or PrintOptions()
+    subgrid = max(1, design.subgrid)
+    s_vis = 64  # fast exact check resolution (divisible by 2 and 4)
+    s_sim = s_vis // subgrid
+    sim_m = design.target_size * subgrid
+    test_opts = PrintOptions(
+        cell_px=s_vis,
+        back_color=opts.back_color,
+        gray_color=opts.gray_color,
+        show_grid=False,
+        crop_box=opts.crop_box,
+    )
+    unfolded_img = render_puzzle_image(base_image, design, test_opts, draw_overlays=False)
+    expected_front = prepare_square_base_image(base_image, sim_m * s_sim, opts.crop_box)
+    expected_back_rgb = ImageColor.getrgb(opts.back_color)
+
+    half_s = s_sim // 2
+    masks = _quarter_masks(s_sim)
+    ox2, oy2 = 2 * design.target_origin[0], 2 * design.target_origin[1]
+
+    final_state = design.states_by_step[-1]
+    stacks: Dict[Tuple[int, int], List[TriangleState]] = defaultdict(list)
+    for ts in final_state:
+        stacks[ts.pos_4x].append(ts)
+
+    reconstructed_front = Image.new("RGB", (sim_m * s_sim, sim_m * s_sim), (0, 0, 0))
+    reconstructed_back = Image.new("RGB", (sim_m * s_sim, sim_m * s_sim), (0, 0, 0))
+
+    for pos_4x, stk in stacks.items():
+        stk.sort(key=lambda t: t.z)
+        top_ts = stk[-1]
+        bot_ts = stk[0]
+
+        tx = (pos_4x[0] >> 2) - design.target_origin[0]
+        ty = (pos_4x[1] >> 2) - design.target_origin[1]
+        rx, ry = pos_4x[0] & 3, pos_4x[1] & 3
+        from .engine import OFFSET_4X_TO_Q
+        q_target = OFFSET_4X_TO_Q[(rx, ry)]
+        cell_px_x, cell_px_y = tx * s_sim, ty * s_sim
+
+        t_local = tuple(
+            (((vx - ox2) * half_s) - cell_px_x, ((vy - oy2) * half_s) - cell_px_y)
+            for vx, vy in top_ts.verts_2x
+        )
+        u_global_top = tuple((vx * half_s, vy * half_s) for vx, vy in design.unfolded_verts_2x(top_ts.tri_id))
+        aff_top = solve_2d_affine(t_local, u_global_top)  # type: ignore[arg-type]
+        sampled_top = unfolded_img.transform(
+            (s_sim, s_sim),
+            Image.Transform.AFFINE,
+            tuple(round(v, 6) for v in aff_top),
+            resample=Image.Resampling.NEAREST,
+        )
+        reconstructed_front.paste(sampled_top, (cell_px_x, cell_px_y), masks[q_target])
+
+        b_local = tuple(
+            (((vx - ox2) * half_s) - cell_px_x, ((vy - oy2) * half_s) - cell_px_y)
+            for vx, vy in bot_ts.verts_2x
+        )
+        u_global_bot = tuple((vx * half_s, vy * half_s) for vx, vy in design.unfolded_verts_2x(bot_ts.tri_id))
+        aff_bot = solve_2d_affine(b_local, u_global_bot)  # type: ignore[arg-type]
+        sampled_bot = unfolded_img.transform(
+            (s_sim, s_sim),
+            Image.Transform.AFFINE,
+            tuple(round(v, 6) for v in aff_bot),
+            resample=Image.Resampling.NEAREST,
+        )
+        reconstructed_back.paste(sampled_bot, (cell_px_x, cell_px_y), masks[q_target])
+
+    p_front = reconstructed_front.tobytes()
+    p_exp = expected_front.tobytes()
+    back_bytes = reconstructed_back.tobytes()
+
+    w_tot = sim_m * s_sim
+    total_abs = 0
+    count_channels = 0
+    max_back_err = 0.0
+
+    for y in range(w_tot):
+        ly = y % s_sim
+        for x in range(w_tot):
+            lx = x % s_sim
+            if lx == ly or (lx + ly) == (s_sim - 1):
+                continue
+            off = (y * w_tot + x) * 3
+            total_abs += (
+                abs(p_front[off] - p_exp[off])
+                + abs(p_front[off + 1] - p_exp[off + 1])
+                + abs(p_front[off + 2] - p_exp[off + 2])
+            )
+            count_channels += 3
+            err = max(
+                abs(back_bytes[off] - expected_back_rgb[0]),
+                abs(back_bytes[off + 1] - expected_back_rgb[1]),
+                abs(back_bytes[off + 2] - expected_back_rgb[2]),
+            )
+            if err > max_back_err:
+                max_back_err = float(err)
+
+    mean_front_err = total_abs / max(1, count_channels)
+    passed = (mean_front_err < 1.0) and (max_back_err == 0.0)
+    return passed, mean_front_err, max_back_err
+
+
+def _draw_crop_marks(draw: ImageDraw.ImageDraw, x0: int, y0: int, side: int, dpi: int) -> None:
+    """Draw clean printer's crop/scissor marks around [x0, y0, x0+side, y0+side]."""
+    gap = max(8, int(0.05 * dpi))
+    length = max(24, int(0.22 * dpi))
+    w = max(2, dpi // 120)
+    col = (51, 65, 85)
+    x1, y1 = x0 + side, y0 + side
+
+    # Top-left
+    draw.line([(x0 - gap - length, y0), (x0 - gap, y0)], fill=col, width=w)
+    draw.line([(x0, y0 - gap - length), (x0, y0 - gap)], fill=col, width=w)
+    # Top-right
+    draw.line([(x1 + gap, y0), (x1 + gap + length, y0)], fill=col, width=w)
+    draw.line([(x1, y0 - gap - length), (x1, y0 - gap)], fill=col, width=w)
+    # Bottom-left
+    draw.line([(x0 - gap - length, y0 + side), (x0 - gap, y0 + side)], fill=col, width=w)
+    draw.line([(x0, y1 + gap), (x0, y1 + gap + length)], fill=col, width=w)
+    # Bottom-right
+    draw.line([(x1 + gap, y1), (x1 + gap + length, y1)], fill=col, width=w)
+    draw.line([(x1, y1 + gap), (x1, y1 + gap + length)], fill=col, width=w)
+
+
+def _page_geometry(options: PrintOptions) -> Tuple[int, int, int, int, int]:
+    """Return (page_w_px, page_h_px, box_x, box_y, box_side_px) so front & back pages register 1:1."""
+    key = options.paper_size.lower()
+    if key not in PAPER_SIZES_INCHES:
+        key = "letter"
+    pw_in, ph_in = PAPER_SIZES_INCHES[key]
+    dpi = options.dpi
+    pw, ph = int(round(pw_in * dpi)), int(round(ph_in * dpi))
+
+    if key == "square":
+        margin = int(round(0.25 * dpi))
+        side = pw - 2 * margin
+        return pw, ph, margin, margin, side
+
+    max_side_in = min(pw_in - 1.1, ph_in - 2.6)
+    side_in = min(max(2.5, options.puzzle_inches), max_side_in)
+    side = int(round(side_in * dpi))
+    bx = (pw - side) // 2
+    by = int(round(1.35 * dpi)) + ((ph - int(round(2.45 * dpi)) - side) // 2)
+    return pw, ph, bx, by, side
+
+
+def render_printable_puzzle_page(
+    base_image: Image.Image,
+    design: PuzzleDesign,
+    options: Optional[PrintOptions] = None,
+) -> Image.Image:
+    """Render Page 1: Print-ready unfolded puzzle page with header, instructions & crop marks."""
+    opts = options or PrintOptions()
+    dpi = opts.dpi
+    pw, ph, bx, by, side = _page_geometry(opts)
+    page = Image.new("RGB", (pw, ph), (255, 255, 255))
+    draw = ImageDraw.Draw(page)
+
+    puzzle_sq = render_puzzle_image(base_image, design, opts, draw_overlays=True)
+    puzzle_resized = puzzle_sq.resize((side, side), Image.Resampling.LANCZOS)
+    page.paste(puzzle_resized, (bx, by))
+    _draw_crop_marks(draw, bx, by, side, dpi)
+
+    if opts.paper_size.lower() != "square":
+        f_title = _load_font(max(18, int(0.22 * dpi)), bold=True)
+        f_sub = _load_font(max(12, int(0.11 * dpi)), bold=False)
+        f_meta = _load_font(max(11, int(0.10 * dpi)), mono=True)
+        f_foot = _load_font(max(11, int(0.105 * dpi)), bold=False)
+
+        header_y = int(0.48 * dpi)
+        draw.text((bx, header_y), opts.title, fill=(15, 23, 42), font=f_title)
+        badge_txt = (
+            f"{design.difficulty.upper()}  •  {design.grid_size}×{design.grid_size} → "
+            f"{design.target_size}×{design.target_size}"
+            + ("  •  HALF-GRID" if design.subgrid > 1 else "")
+            + f"  •  SEED #{design.seed}"
+            + (
+                f"  •  RATING {design.metrics.deductive_score:.0f}/100 ({design.metrics.difficulty_grade.upper()})"
+                if design.metrics.difficulty_grade
+                else ""
+            )
+        )
+        for scale in (0.10, 0.095, 0.082, 0.072):
+            cand_meta = _load_font(max(9, int(scale * dpi)), mono=True)
+            mbox = draw.textbbox((0, 0), badge_txt, font=cand_meta)
+            f_meta = cand_meta
+            if (mbox[2] - mbox[0]) <= side:
+                break
+        draw.text((bx, header_y + int(0.30 * dpi)), badge_txt, fill=(71, 85, 105), font=f_meta)
+
+        # Goal instructions at bottom
+        fy = by + side + int(0.36 * dpi)
+        half_note = " (including ½-grid lines)" if design.subgrid > 1 else ""
+        rules = [
+            f"1. Cut cleanly along the outer square border ({opts.puzzle_inches:.1f}\" × {opts.puzzle_inches:.1f}\").",
+            f"2. Fold into a flat {design.target_size}×{design.target_size} square using horizontal, vertical, or 45° diagonal creases{half_note}:",
+            "   • FRONT SIDE must show the complete reassembled picture.",
+            "   • BACK SIDE must show ONLY the solid dark-colored squares (all gray squares fold inside).",
+        ]
+        for idx, line in enumerate(rules):
+            draw.text(
+                (bx, fy + idx * int(0.165 * dpi)),
+                line,
+                fill=(30, 41, 59) if idx < 2 else (71, 85, 105),
+                font=f_sub if idx < 2 else f_foot,
+            )
+
+    return page
+
+
+def render_back_grid_image(
+    design: PuzzleDesign,
+    options: Optional[PrintOptions] = None,
+) -> Image.Image:
+    """Render Page 2: Duplex Back-Side Alignment Grid registered identically to Page 1."""
+    opts = options or PrintOptions()
+    dpi = opts.dpi
+    pw, ph, bx, by, side = _page_geometry(opts)
+    # Mirror horizontal x for long-edge duplex flip (since bx is centered, pw - bx - side == bx,
+    # and mirroring explicitly guarantees exact registration even if asymmetric!)
+    bx_mirrored = pw - bx - side
+
+    page = Image.new("RGB", (pw, ph), (255, 255, 255))
+    draw = ImageDraw.Draw(page)
+    n = design.grid_size
+
+    # Subtle diagonal helper lines if enabled
+    if opts.show_back_diagonals:
+        diag_col = (226, 232, 240)
+        for j in range(n):
+            for i in range(n):
+                x0 = bx_mirrored + int(round(i * side / n))
+                y0 = by + int(round(j * side / n))
+                x1 = bx_mirrored + int(round((i + 1) * side / n))
+                y1 = by + int(round((j + 1) * side / n))
+                draw.line([(x0, y0), (x1, y1)], fill=diag_col, width=max(1, dpi // 200))
+                draw.line([(x1, y0), (x0, y1)], fill=diag_col, width=max(1, dpi // 200))
+
+    # Crisp orthogonal alignment grid
+    grid_col = (148, 163, 184)
+    major_col = (100, 116, 139)
+    for k in range(n + 1):
+        gx = bx_mirrored + int(round(k * side / n))
+        gy = by + int(round(k * side / n))
+        is_mid = (k == n // 2) or (k == 0) or (k == n)
+        col = major_col if is_mid else grid_col
+        w = max(2, dpi // 110) if is_mid else max(1, dpi // 160)
+        draw.line([(gx, by), (gx, by + side)], fill=col, width=w)
+        draw.line([(bx_mirrored, gy), (bx_mirrored + side, gy)], fill=col, width=w)
+
+    _draw_crop_marks(draw, bx_mirrored, by, side, dpi)
+
+    if opts.paper_size.lower() != "square":
+        f_meta = _load_font(max(11, int(0.10 * dpi)), mono=True)
+        draw.text(
+            (bx_mirrored, int(0.55 * dpi)),
+            f"REVERSE ALIGNMENT GRID  •  DUPLEX PRINT (FLIP ON LONG EDGE)  •  SEED #{design.seed}",
+            fill=(148, 163, 184),
+            font=f_meta,
+        )
+
+    return page
+
+
+def _step_style(step: FoldStep) -> Tuple[str, Tuple[int, int, int], Tuple[int, int, int, int]]:
+    """Return `(badge_label, rgb_color, flap_tint_rgba)` for a fold step."""
+    if step.fold_type == "precrease":
+        return "PRE-CREASE", (15, 118, 110), (0, 0, 0, 0)
+    if step.fold_type == "weave_tuck":
+        return "WEAVE TUCK", (5, 150, 105), (16, 185, 129, 44)
+    if step.fold_type == "miter_squash":
+        return "MITER SQUASH", (180, 83, 9), (245, 158, 11, 46)
+    if step.fold_type == "turn_over":
+        return "TURN OVER", (51, 65, 85), (0, 0, 0, 0)
+    if step.fold_type == "squash":
+        return "SQUASH FOLD", (180, 83, 9), (245, 158, 11, 64)
+    if step.fold_type == "swivel":
+        return "SWIVEL FOLD", (180, 83, 9), (245, 158, 11, 64)
+    if step.fold_type == "waterbomb":
+        return "WATERBOMB", (15, 118, 110), (20, 184, 166, 62)
+    if step.fold_type == "sink":
+        return "CLOSED SINK", (67, 56, 202), (99, 102, 241, 64)
+    if step.fold_type == "cp_collapse":
+        is_cyc = bool(step.compound_params and step.compound_params.get("is_cyclic"))
+        label = "CYCLIC CP COLLAPSE" if is_cyc else "CP COLLAPSE"
+        return label, (3, 105, 161), (14, 165, 233, 24)
+    if step.fold_type == "twist":
+        return "SQUARE TWIST", (190, 24, 93), (236, 72, 153, 58)
+    if step.fold_type == "pocket_tuck":
+        label = "FLAP TUCK" if step.is_subset else "POCKET TUCK"
+        return label, (5, 150, 105), (16, 185, 129, 58)
+    if step.fold_type == "inside_reverse":
+        return "INSIDE-REVERSE", (126, 34, 206), (147, 51, 234, 58)
+    if step.is_subset or step.fold_type == "flap":
+        if step.valley:
+            return "FLAP VALLEY", (29, 78, 216), (37, 99, 235, 64)
+        return "FLAP MOUNTAIN", (190, 18, 60), (225, 29, 72, 64)
+    if step.valley:
+        return "VALLEY", (29, 78, 216), (37, 99, 235, 52)
+    return "MOUNTAIN", (190, 18, 60), (225, 29, 72, 52)
+
+
+def _render_state_diagram(
+    unfolded_clean: Image.Image,
+    design: PuzzleDesign,
+    step_idx: int,
+    next_step: Optional[FoldStep],
+    diagram_px: int,
+    opts: PrintOptions,
+    flip_back: bool = False,
+    states_by_step: Optional[Sequence[Sequence[TriangleState]]] = None,
+) -> Image.Image:
+    """Render the folded paper state at `step_idx` inside an `N x N` reference frame,
+    optionally overlaying `next_step`'s crease line(s), moving flap tint, and fold arrow.
+    """
+    n = design.grid_size
+    subgrid = max(1, design.subgrid)
+    sim_n = n * subgrid
+    cell_s_sim = max(8, (diagram_px // sim_n) // 2 * 2)
+    cell_s_vis = cell_s_sim * subgrid
+    half_s = cell_s_sim // 2
+    canvas_px = sim_n * cell_s_sim
+    unfolded_scaled = unfolded_clean.resize((canvas_px, canvas_px), Image.Resampling.BILINEAR)
+    masks = _quarter_masks(cell_s_sim)
+
+    bg = Image.new("RGBA", (canvas_px, canvas_px), (248, 250, 252, 255))
+    bdraw = ImageDraw.Draw(bg)
+    # Faint reference N x N background grid
+    for k in range(n + 1):
+        p = k * cell_s_vis
+        bdraw.line([(p, 0), (p, canvas_px - 1)], fill=(226, 232, 240, 255), width=1)
+        bdraw.line([(0, p), (canvas_px - 1, p)], fill=(226, 232, 240, 255), width=1)
+
+    active_states = states_by_step if states_by_step is not None else design.states_by_step
+    state = active_states[step_idx]
+    stacks: Dict[Tuple[int, int], List[TriangleState]] = defaultdict(list)
+    for ts in state:
+        stacks[ts.pos_4x].append(ts)
+
+    from .engine import OFFSET_4X_TO_Q
+
+    paper_layer = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
+    hide_moving_tint = next_step is not None and next_step.fold_type in ("precrease", "turn_over")
+    moving_set = set(next_step.moved_tri_ids) if (next_step is not None and not hide_moving_tint) else set()
+    step_rgb = (29, 78, 216)
+    step_tint = (37, 99, 235, 52)
+    if next_step is not None:
+        _, step_rgb, step_tint = _step_style(next_step)
+    moving_mask_layer = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
+
+    reverse_side_tile = Image.new("RGBA", (cell_s_sim, cell_s_sim), (241, 245, 249, 255))
+    rdraw = ImageDraw.Draw(reverse_side_tile)
+    rdraw.rectangle([(0, 0), (cell_s_sim - 1, cell_s_sim - 1)], outline=(203, 213, 225, 255), width=1)
+
+    for pos_4x, stk in stacks.items():
+        stk.sort(key=lambda t: t.z)
+        vis_ts = stk[0] if flip_back else stk[-1]
+        cx_grid = pos_4x[0] >> 2
+        cy_grid = pos_4x[1] >> 2
+        if not (0 <= cx_grid < sim_n and 0 <= cy_grid < sim_n):
+            continue
+        q_slot = OFFSET_4X_TO_Q[(pos_4x[0] & 3, pos_4x[1] & 3)]
+        px0, py0 = cx_grid * cell_s_sim, cy_grid * cell_s_sim
+
+        side_a_visible = (vis_ts.nz == -1) if flip_back else (vis_ts.nz == 1)
+        if side_a_visible:
+            t_local = tuple(
+                ((vx * half_s) - px0, (vy * half_s) - py0) for vx, vy in vis_ts.verts_2x
+            )
+            u_global = tuple(
+                (vx * half_s, vy * half_s) for vx, vy in design.unfolded_verts_2x(vis_ts.tri_id)
+            )
+            aff = solve_2d_affine(t_local, u_global)  # type: ignore[arg-type]
+            sampled = unfolded_scaled.transform(
+                (cell_s_sim, cell_s_sim),
+                Image.Transform.AFFINE,
+                tuple(round(v, 6) for v in aff),
+                resample=Image.Resampling.NEAREST,
+            ).convert("RGBA")
+            paper_layer.paste(sampled, (px0, py0), masks[q_slot])
+        else:
+            paper_layer.paste(reverse_side_tile, (px0, py0), masks[q_slot])
+
+        if any(t.tri_id in moving_set for t in stk):
+            tint_tile = Image.new("RGBA", (cell_s_sim, cell_s_sim), step_tint)
+            moving_mask_layer.paste(tint_tile, (px0, py0), masks[q_slot])
+
+    # Subtle visual N x N grid over occupied paper slots
+    alpha_mask = paper_layer.getchannel("A")
+    grid_overlay = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(grid_overlay)
+    for k in range(n + 1):
+        p = k * cell_s_vis
+        gdraw.line([(p, 0), (p, canvas_px - 1)], fill=(71, 85, 105, 95), width=1)
+        gdraw.line([(0, p), (canvas_px - 1, p)], fill=(71, 85, 105, 95), width=1)
+    grid_overlay.putalpha(Image.composite(grid_overlay.getchannel("A"), Image.new("L", (canvas_px, canvas_px), 0), alpha_mask))
+
+    composed = Image.alpha_composite(bg, paper_layer)
+    composed = Image.alpha_composite(composed, grid_overlay)
+    composed = Image.alpha_composite(composed, moving_mask_layer)
+
+    # Draw crease line(s) + direction arrow (or turn-over flip icon) if next_step is provided
+    if next_step is not None:
+        cdraw = ImageDraw.Draw(composed)
+        col = (*step_rgb, 245)
+        lw = max(2, canvas_px // 95)
+
+        if next_step.fold_type == "turn_over":
+            vxs = [vx * half_s for ts in state for vx, _ in ts.verts_2x]
+            vys = [vy * half_s for ts in state for _, vy in ts.verts_2x]
+            if vxs and vys:
+                _draw_turn_over_icon(
+                    cdraw,
+                    (float(min(vxs)), float(min(vys)), float(max(vxs)), float(max(vys))),
+                    max(2, lw),
+                )
+        elif next_step.crease_segments:
+            is_mv_colored = next_step.fold_type in ("cp_collapse", "precrease", "weave_tuck", "miter_squash")
+            for (ax, ay), (bx, by), pol in next_step.crease_segments:
+                seg_col = col
+                if is_mv_colored:
+                    seg_col = (29, 78, 216, 245) if pol == "V" else (190, 18, 60, 245)
+                _draw_styled_line(
+                    cdraw,
+                    (ax * cell_s_vis, ay * cell_s_vis),
+                    (bx * cell_s_vis, by * cell_s_vis),
+                    seg_col,
+                    lw,
+                    valley=(pol == "V"),
+                )
+            mov_pts_pre = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
+            show_arrow = (
+                next_step.fold_type not in ("precrease", "turn_over")
+                and not (next_step.fold_type == "cp_collapse" and len(next_step.moved_tri_ids) > 0.7 * len(state))
+            )
+            if show_arrow and mov_pts_pre and step_idx + 1 < len(active_states):
+                nxt_state = active_states[step_idx + 1]
+                mov_pts_post = [nxt_state[tid].pos_4x for tid in next_step.moved_tri_ids]
+                mx0 = sum(p[0] for p in mov_pts_pre) / len(mov_pts_pre)
+                my0 = sum(p[1] for p in mov_pts_pre) / len(mov_pts_pre)
+                mx1 = sum(p[0] for p in mov_pts_post) / len(mov_pts_post)
+                my1 = sum(p[1] for p in mov_pts_post) / len(mov_pts_post)
+                scale4 = 4.0 * subgrid
+                _draw_arrow(
+                    cdraw,
+                    ((mx0 / scale4) * cell_s_vis, (my0 / scale4) * cell_s_vis),
+                    ((mx1 / scale4) * cell_s_vis, (my1 / scale4) * cell_s_vis),
+                    col,
+                    max(2, lw),
+                )
+        else:
+            (gx0, gy0), (gx1, gy1) = next_step.crease_endpoints_grid(n, subgrid)
+            lx0, ly0 = gx0 * cell_s_vis, gy0 * cell_s_vis
+            lx1, ly1 = gx1 * cell_s_vis, gy1 * cell_s_vis
+            dashed = (next_step.valley or next_step.fold_type == "pocket_tuck") and (
+                next_step.fold_type not in ("inside_reverse", "sink")
+            )
+            _draw_styled_line(cdraw, (lx0, ly0), (lx1, ly1), col, lw, valley=dashed)
+
+            mov_pts = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
+            if mov_pts:
+                from .engine import reflect_4x
+                mx4 = sum(p[0] for p in mov_pts) / len(mov_pts)
+                my4 = sum(p[1] for p in mov_pts) / len(mov_pts)
+                rx4, ry4 = reflect_4x(next_step.kind, next_step.param, int(round(mx4)), int(round(my4)))
+                scale4 = 4.0 * subgrid
+                sx, sy = (mx4 / scale4) * cell_s_vis, (my4 / scale4) * cell_s_vis
+                ex, ey = (rx4 / scale4) * cell_s_vis, (ry4 / scale4) * cell_s_vis
+                _draw_arrow(cdraw, (sx, sy), (ex, ey), col, max(2, lw))
+
+    fdraw = ImageDraw.Draw(composed)
+    fdraw.rectangle([(0, 0), (canvas_px - 1, canvas_px - 1)], outline=(148, 163, 184, 255), width=2)
+    return composed.convert("RGB").resize((diagram_px, diagram_px), Image.Resampling.LANCZOS)
+
+
+def _draw_styled_line(
+    draw: ImageDraw.ImageDraw,
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    color: Tuple[int, int, int, int],
+    width: int,
+    valley: bool,
+) -> None:
+    """Draw standard origami Valley (dashed) or Mountain (dash-dot) crease line."""
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    dist = math.hypot(dx, dy)
+    if dist < 1e-3:
+        return
+    ux, uy = dx / dist, dy / dist
+    dash = max(8.0, width * 4.0)
+    gap = max(5.0, width * 2.5)
+    pos = 0.0
+    idx = 0
+    while pos < dist:
+        if valley or idx % 2 == 0:
+            seg_len = min(dash, dist - pos)
+            a = (p0[0] + ux * pos, p0[1] + uy * pos)
+            b = (p0[0] + ux * (pos + seg_len), p0[1] + uy * (pos + seg_len))
+            draw.line([a, b], fill=color, width=width)
+            pos += seg_len + gap
+        else:
+            cx, cy = p0[0] + ux * pos, p0[1] + uy * pos
+            r = max(1.5, width * 0.7)
+            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], fill=color)
+            pos += gap
+        idx += 1
+
+
+def _draw_arrow(
+    draw: ImageDraw.ImageDraw,
+    start: Tuple[float, float],
+    end: Tuple[float, float],
+    color: Tuple[int, int, int, int],
+    width: int,
+) -> None:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    dist = math.hypot(dx, dy)
+    if dist < 6.0:
+        return
+    ux, uy = dx / dist, dy / dist
+    s_pt = (start[0] + ux * (dist * 0.15), start[1] + uy * (dist * 0.15))
+    e_pt = (start[0] + ux * (dist * 0.82), start[1] + uy * (dist * 0.82))
+    draw.line([s_pt, e_pt], fill=color, width=width)
+    head = max(7.0, width * 3.6)
+    angle = math.atan2(uy, ux)
+    p_left = (
+        e_pt[0] - head * math.cos(angle - 0.5),
+        e_pt[1] - head * math.sin(angle - 0.5),
+    )
+    p_right = (
+        e_pt[0] - head * math.cos(angle + 0.5),
+        e_pt[1] - head * math.sin(angle + 0.5),
+    )
+    draw.polygon([e_pt, p_left, p_right], fill=color)
+    r = max(2.5, width * 1.2)
+    draw.ellipse([(s_pt[0] - r, s_pt[1] - r), (s_pt[0] + r, s_pt[1] + r)], fill=color)
+
+
+def _draw_turn_over_icon(
+    draw: ImageDraw.ImageDraw,
+    bbox_px: Tuple[float, float, float, float],
+    width: int,
+) -> None:
+    """Draw a high-contrast curved turn-over flip arrow centered over `bbox_px`."""
+    bx0, by0, bx1, by1 = bbox_px
+    cx = (bx0 + bx1) / 2.0
+    cy = (by0 + by1) / 2.0
+    span = min(bx1 - bx0, by1 - by0)
+    rad = max(16.0, span * 0.29)
+    arc_w = max(4, width + 2)
+    halo_w = arc_w + 4
+
+    pts: List[Tuple[float, float]] = []
+    num_pts = 48
+    for i in range(num_pts + 1):
+        ang = math.radians(-162.0 + (144.0 * i / num_pts))
+        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    start_pt = pts[0]
+    end_pt = pts[-1]
+    prev_pt = pts[-2]
+    head_len = max(10.0, arc_w * 2.8)
+    tan_ang = math.atan2(end_pt[1] - prev_pt[1], end_pt[0] - prev_pt[0])
+    tip = (end_pt[0] + head_len * 0.45 * math.cos(tan_ang), end_pt[1] + head_len * 0.45 * math.sin(tan_ang))
+    h_left = (tip[0] - head_len * math.cos(tan_ang - 0.56), tip[1] - head_len * math.sin(tan_ang - 0.56))
+    h_right = (tip[0] - head_len * math.cos(tan_ang + 0.56), tip[1] - head_len * math.sin(tan_ang + 0.56))
+
+    halo_col = (15, 23, 42, 235)
+    core_col = (255, 255, 255, 252)
+
+    # Horizontal fold axis bar underneath the curved flip arc
+    axis_y = cy + rad * 0.28
+    ax0 = (cx - rad * 0.72, axis_y)
+    ax1 = (cx + rad * 0.72, axis_y)
+    draw.line([ax0, ax1], fill=halo_col, width=max(4, arc_w))
+    draw.line([ax0, ax1], fill=core_col, width=max(2, arc_w - 2))
+
+    # Dark outer halo + crisp bright white inner curved arrow (readable on both light & dark paper)
+    draw.line(pts, fill=halo_col, width=halo_w, joint="curve")
+    hr_s = halo_w / 2.0
+    draw.ellipse([(start_pt[0] - hr_s, start_pt[1] - hr_s), (start_pt[0] + hr_s, start_pt[1] + hr_s)], fill=halo_col)
+    pad_hl = head_len + 3.0
+    h_tip_o = (tip[0] + 2.5 * math.cos(tan_ang), tip[1] + 2.5 * math.sin(tan_ang))
+    h_lo = (h_tip_o[0] - pad_hl * math.cos(tan_ang - 0.62), h_tip_o[1] - pad_hl * math.sin(tan_ang - 0.62))
+    h_ro = (h_tip_o[0] - pad_hl * math.cos(tan_ang + 0.62), h_tip_o[1] - pad_hl * math.sin(tan_ang + 0.62))
+    draw.polygon([h_tip_o, h_lo, h_ro], fill=halo_col)
+
+    draw.line(pts, fill=core_col, width=arc_w, joint="curve")
+    cr_s = arc_w / 2.0
+    draw.ellipse([(start_pt[0] - cr_s, start_pt[1] - cr_s), (start_pt[0] + cr_s, start_pt[1] + cr_s)], fill=core_col)
+    draw.polygon([tip, h_left, h_right], fill=core_col)
+
+
+def _wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, draw: ImageDraw.ImageDraw) -> List[str]:
+    words = text.split()
+    lines: List[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip()
+        bbox = draw.textbbox((0, 0), cand, font=font)
+        if (bbox[2] - bbox[0]) <= max_width or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def render_folded_check_images(
+    base_image: Image.Image,
+    design: PuzzleDesign,
+    options: Optional[PrintOptions] = None,
+    size_px: int = 480,
+) -> Tuple[Image.Image, Image.Image]:
+    """Render clean `(front_4x4_img, back_4x4_img)` showing the solved folded result."""
+    opts = options or PrintOptions()
+    front = prepare_square_base_image(base_image, size_px, opts.crop_box)
+    back = Image.new("RGB", (size_px, size_px), ImageColor.getrgb(opts.back_color))
+    m = design.target_size
+    for img in (front, back):
+        d = ImageDraw.Draw(img)
+        for k in range(1, m):
+            p = int(round(k * size_px / m))
+            d.line([(p, 0), (p, size_px)], fill=(255, 255, 255), width=1)
+            d.line([(0, p), (size_px, p)], fill=(255, 255, 255), width=1)
+        d.rectangle([(0, 0), (size_px - 1, size_px - 1)], outline=(15, 23, 42), width=3)
+    return front, back
+
+
+def render_solution_image(
+    base_image: Image.Image,
+    design: PuzzleDesign,
+    options: Optional[PrintOptions] = None,
+) -> Image.Image:
+    """Render a standalone Printable Step-by-Step Folding Solution Guide sheet."""
+    opts = options or PrintOptions()
+    dpi = opts.dpi
+    key = opts.paper_size.lower()
+    pw_in, ph_in = PAPER_SIZES_INCHES.get(key if key != "square" else "letter", (8.5, 11.0))
+    pw, ph = int(round(pw_in * dpi)), int(round(ph_in * dpi))
+
+    page = Image.new("RGB", (pw, ph), (255, 255, 255))
+    draw = ImageDraw.Draw(page)
+
+    margin_x = int(0.55 * dpi)
+    f_title = _load_font(max(16, int(0.20 * dpi)), bold=True)
+    f_step_b = _load_font(max(10, int(0.095 * dpi)), bold=True)
+    f_step = _load_font(max(9, int(0.082 * dpi)), bold=False)
+
+    avail_w = pw - 2 * margin_x
+    guide = build_sequential_folding_guide(design)
+    g_steps = guide.steps
+    g_states = guide.states_by_step
+
+    draw.text((margin_x, int(0.42 * dpi)), f"{opts.title} — Folding Solution Guide", fill=(15, 23, 42), font=f_title)
+    step_count_label = (
+        f"{len(g_steps)} {'STEP' if len(g_steps) == 1 else 'STEPS'}"
+        if guide.is_expanded
+        else f"{len(design.steps)} {'FOLD' if len(design.steps) == 1 else 'FOLDS'}"
+    )
+    legend_parts = [
+        f"SEED #{design.seed}",
+        step_count_label,
+    ]
+    if design.metrics.difficulty_grade:
+        legend_parts.append(
+            f"SCORE {design.metrics.deductive_score:.0f}/100 ({design.metrics.difficulty_grade.upper()})"
+        )
+    legend_parts.extend([
+        "BLUE DASHED = VALLEY",
+        "RED DASH-DOT = MOUNTAIN",
+    ])
+    if design.subgrid > 1:
+        legend_parts.append("HALF-GRID (.5)")
+    if any(s.fold_type == "precrease" for s in g_steps):
+        legend_parts.append("TEAL = PRE-CREASE")
+    if any(s.fold_type == "weave_tuck" for s in g_steps):
+        legend_parts.append("GREEN = WEAVE TUCK")
+    elif design.metrics.pocket_tucks > 0:
+        legend_parts.append("GREEN = POCKET TUCK")
+    if design.metrics.inside_reverses > 0:
+        legend_parts.append("PURPLE = INSIDE-REVERSE")
+    if any(s.fold_type == "sink" for s in g_steps):
+        legend_parts.append("INDIGO = CLOSED SINK")
+    if any(s.fold_type == "miter_squash" for s in g_steps):
+        legend_parts.append("AMBER = MITER SQUASH")
+    if any(s.fold_type in ("squash", "swivel", "waterbomb", "twist") for s in g_steps):
+        legend_parts.append("AMBER/TEAL/PINK = COMPOUND")
+    from .perspective3d import render_3d_step_diagram, should_render_3d
+
+    has_3d_steps = opts.show_3d_diagrams and any(should_render_3d(s) for s in g_steps)
+    if any(s.fold_type == "cp_collapse" for s in g_steps):
+        legend_parts.append("CYAN = CP COLLAPSE")
+    if has_3d_steps:
+        legend_parts.append("3D VIEW = COMPLEX FOLDS")
+    legend = "  •  ".join(legend_parts)
+
+    legend_font = _load_font(max(9, int(0.095 * dpi)), mono=True)
+    for scale in (0.095, 0.082, 0.072, 0.064, 0.056):
+        cand_font = _load_font(max(7, int(scale * dpi)), mono=True)
+        lbox = draw.textbbox((0, 0), legend, font=cand_font)
+        legend_font = cand_font
+        if (lbox[2] - lbox[0]) <= avail_w:
+            break
+    draw.text((margin_x, int(0.70 * dpi)), legend, fill=(71, 85, 105), font=legend_font)
+
+    unfolded_clean = render_puzzle_image(
+        base_image,
+        design,
+        PrintOptions(
+            cell_px=96,
+            back_color=opts.back_color,
+            gray_color=opts.gray_color,
+            show_grid=False,
+            crop_box=opts.crop_box,
+        ),
+        draw_overlays=False,
+    )
+
+    # Cards include Step 1..S (each showing state before fold + crease & arrow) + Final Solved Front & Back
+    total_cards = len(g_steps) + 2
+    cols = 3 if total_cards <= 9 else 4
+    rows = math.ceil(total_cards / cols)
+
+    avail_h = ph - int(1.35 * dpi)
+    gap_x = int(0.18 * dpi)
+    gap_y = int(0.18 * dpi)
+    card_w = (avail_w - (cols - 1) * gap_x) // cols
+    card_h = (avail_h - (rows - 1) * gap_y) // rows
+    card_h = min(card_h, int(card_w * 1.48))
+    diag_px = min(card_w - int(0.16 * dpi), int(card_h * 0.66))
+
+    start_y = int(0.98 * dpi)
+    for idx in range(total_cards):
+        r = idx // cols
+        c = idx % cols
+        cx = margin_x + c * (card_w + gap_x)
+        cy = start_y + r * (card_h + gap_y)
+
+        draw.rounded_rectangle(
+            [(cx, cy), (cx + card_w, cy + card_h)],
+            radius=max(6, int(0.05 * dpi)),
+            fill=(248, 250, 252),
+            outline=(203, 213, 225),
+            width=max(1, dpi // 150),
+        )
+
+        dx = cx + (card_w - diag_px) // 2
+        dy = cy + int(0.08 * dpi)
+
+        if idx < len(g_steps):
+            st = g_steps[idx]
+            kind_tag, badge_col, badge_tint = _step_style(st)
+            if opts.show_3d_diagrams and should_render_3d(st) and (idx + 1 < len(g_states)):
+                diag = render_3d_step_diagram(
+                    unfolded_clean,
+                    design,
+                    g_states[idx],
+                    g_states[idx + 1],
+                    st,
+                    diag_px,
+                    badge_col,
+                    badge_tint,
+                    opts=opts,
+                )
+            else:
+                diag = _render_state_diagram(
+                    unfolded_clean,
+                    design,
+                    idx,
+                    st,
+                    diag_px,
+                    opts,
+                    flip_back=False,
+                    states_by_step=g_states,
+                )
+            page.paste(diag, (dx, dy))
+            title_line = f"Step {st.step_index}: {kind_tag}"
+            draw.text((cx + int(0.09 * dpi), dy + diag_px + int(0.05 * dpi)), title_line, fill=badge_col, font=f_step_b)
+            wrapped = _wrap_text(st.description.split(": ", 1)[-1], f_step, card_w - int(0.18 * dpi), draw)
+            for l_i, ln in enumerate(wrapped[:3]):
+                draw.text(
+                    (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi) + l_i * int(0.105 * dpi)),
+                    ln,
+                    fill=(51, 65, 85),
+                    font=f_step,
+                )
+        elif idx == len(g_steps):
+            diag = _render_state_diagram(
+                unfolded_clean,
+                design,
+                len(g_steps),
+                None,
+                diag_px,
+                opts,
+                flip_back=False,
+                states_by_step=g_states,
+            )
+            page.paste(diag, (dx, dy))
+            draw.text(
+                (cx + int(0.09 * dpi), dy + diag_px + int(0.05 * dpi)),
+                "Solved — Front Side",
+                fill=(21, 128, 61),
+                font=f_step_b,
+            )
+            draw.text(
+                (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi)),
+                f"Completed {design.target_size}×{design.target_size} picture!",
+                fill=(51, 65, 85),
+                font=f_step,
+            )
+        else:
+            diag = _render_state_diagram(
+                unfolded_clean,
+                design,
+                len(g_steps),
+                None,
+                diag_px,
+                opts,
+                flip_back=True,
+                states_by_step=g_states,
+            )
+            page.paste(diag, (dx, dy))
+            draw.text(
+                (cx + int(0.09 * dpi), dy + diag_px + int(0.05 * dpi)),
+                "Solved — Reverse Side",
+                fill=(15, 23, 42),
+                font=f_step_b,
+            )
+            draw.text(
+                (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi)),
+                f"Solid {design.target_size}×{design.target_size} dark squares.",
+                fill=(51, 65, 85),
+                font=f_step,
+            )
+
+    return page
+
+
+def render_pdf_bundle(
+    base_image: Image.Image,
+    design: PuzzleDesign,
+    options: Optional[PrintOptions] = None,
+) -> bytes:
+    """Render a multi-page 300-DPI print-ready PDF bundle in memory:
+      - Page 1: Unfolded Puzzle Sheet
+      - Page 2 (if include_duplex_back): Duplex Back-Side Alignment Grid (prints on back of Sheet 1!)
+      - Last Page (if include_solution): Step-by-Step Folding Solution Sheet (prints on Sheet 2!)
+    """
+    opts = options or PrintOptions()
+    pages: List[Image.Image] = [render_printable_puzzle_page(base_image, design, opts)]
+    if opts.include_duplex_back:
+        pages.append(render_back_grid_image(design, opts))
+    if opts.include_solution:
+        pages.append(render_solution_image(base_image, design, opts))
+
+    buf = io.BytesIO()
+    pages[0].save(
+        buf,
+        format="PDF",
+        resolution=float(opts.dpi),
+        save_all=True,
+        append_images=pages[1:],
+    )
+    return buf.getvalue()
