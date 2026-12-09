@@ -664,8 +664,32 @@
         }
       }
     }
+    for (let vi = 0; vi < vList.length; vi++) {
+      const elist = vCreases[vi];
+      if (elist.length < 4) continue;
+      const pv = vList[vi];
+      const vdirs = [];
+      for (let j = 0; j < elist.length; j++) {
+        const ek = elist[j];
+        const crObj = creases.get(ek);
+        const other = crObj.va === vi ? crObj.vb : crObj.va;
+        const po = vList[other];
+        const dx = po[0] - pv[0];
+        const dy = po[1] - pv[1];
+        const dm = Math.hypot(dx, dy) || 1.0;
+        vdirs.push([dx / dm, dy / dm, ek, crObj.pol]);
+      }
+      for (let i = 0; i < vdirs.length; i++) {
+        for (let j = i + 1; j < vdirs.length; j++) {
+          if (vdirs[i][0] * vdirs[j][0] + vdirs[i][1] * vdirs[j][1] < -0.999 && vdirs[i][3] !== vdirs[j][3]) {
+            if (!creasePhase.has(vdirs[i][2])) creasePhase.set(vdirs[i][2], 0.25);
+            if (!creasePhase.has(vdirs[j][2])) creasePhase.set(vdirs[j][2], 0.25);
+          }
+        }
+      }
+    }
     creases.forEach((_, ek) => {
-      if (!creasePhase.has(ek)) creasePhase.set(ek, 0.25);
+      if (!creasePhase.has(ek)) creasePhase.set(ek, -1.0);
     });
 
     const coarseTris = [];
@@ -768,7 +792,8 @@
           let tgt = 0.0;
           if (pol !== 0) {
             let t0, t1;
-            if (ph <= 0.1) { t0 = 0.0; t1 = 0.50; }
+            if (ph < -0.5) { t0 = 0.0; t1 = 0.45; }
+            else if (ph <= 0.1) { t0 = 0.05; t1 = 0.60; }
             else if (ph >= 0.9) { t0 = 0.40; t1 = 0.94; }
             else { t0 = 0.05; t1 = 0.88; }
             const uu = Math.max(0.0, Math.min(1.0, (tv - t0) / (t1 - t0)));
@@ -1649,9 +1674,10 @@
       if (geomMoving.size > 0) movingSet = geomMoving;
     }
     const movingIds = Array.from(movingSet).sort((a, b) => a - b);
-    const foldsUnder = isHingedFold && !step.valley && step.fold_type !== "inside_reverse";
+    const isUndersideFold = isHingedFold || step.fold_type === "miter_squash";
+    const foldsUnder = isUndersideFold && !step.valley && step.fold_type !== "inside_reverse";
     const undersideView = isAction
-      ? (isHingedFold ? (flipBack ? !foldsUnder : foldsUnder) : Boolean(flipBack))
+      ? (isUndersideFold ? (flipBack ? !foldsUnder : foldsUnder) : Boolean(flipBack))
       : Boolean(flipBack);
     const swingsUp = isAction && isHingedFold
       ? (step.fold_type === "inside_reverse" ? !flipBack : (step.valley ? !undersideView : undersideView))

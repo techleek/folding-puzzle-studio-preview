@@ -605,9 +605,34 @@ def _build_coarse_cp_solution(
                     crease_phase[dirs[0][3]] = 1.0
                     crease_phase[dirs[2][3]] = 1.0
 
+        # Collinear opposite-polarity crease pairs at higher-degree vertices cannot reach 180°
+        # before transversal creases open; keep them on the neutral ramp instead of leading.
+        for vi in range(len(v_list)):
+            elist = v_creases.get(vi)
+            if not elist or len(elist) < 4:
+                continue
+            pv = v_list[vi]
+            vdirs = []
+            for ek in elist:
+                other = ek[1] if ek[0] == vi else ek[0]
+                po = v_list[other]
+                dx, dy = po[0] - pv[0], po[1] - pv[1]
+                dm = math.hypot(dx, dy) or 1.0
+                vdirs.append((dx / dm, dy / dm, ek, creases[ek][2]))
+            for i in range(len(vdirs)):
+                for j in range(i + 1, len(vdirs)):
+                    if (
+                        vdirs[i][0] * vdirs[j][0] + vdirs[i][1] * vdirs[j][1] < -0.999
+                        and vdirs[i][3] != vdirs[j][3]
+                    ):
+                        if vdirs[i][2] not in crease_phase:
+                            crease_phase[vdirs[i][2]] = 0.25
+                        if vdirs[j][2] not in crease_phase:
+                            crease_phase[vdirs[j][2]] = 0.25
+
         for ek in creases:
             if ek not in crease_phase:
-                crease_phase[ek] = 0.25
+                crease_phase[ek] = -1.0
 
         coarse_tris: List[Tuple[int, int, int, int]] = []
         face_ctris: List[List[int]] = [[] for _ in range(len(faces))]
@@ -699,8 +724,10 @@ def _build_coarse_cp_solution(
                     if pol == 0:
                         tgt = 0.0
                     else:
-                        if ph <= 0.1:
-                            t0, t1 = 0.0, 0.50
+                        if ph < -0.5:
+                            t0, t1 = 0.0, 0.45
+                        elif ph <= 0.1:
+                            t0, t1 = 0.05, 0.60
                         elif ph >= 0.9:
                             t0, t1 = 0.40, 0.94
                         else:
@@ -1490,7 +1517,11 @@ def build_step_3d_scene(
         hinge_raw is not None
         and step.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse", "simple", "flap")
     )
-    folds_under = is_hinged_fold and (not step.valley) and step.fold_type != "inside_reverse"
+    folds_under = (
+        (is_hinged_fold or step.fold_type == "miter_squash")
+        and (not step.valley)
+        and step.fold_type != "inside_reverse"
+    )
     # A mountain fold swings the flap BEHIND the sheet, i.e. below the tabletop, which cannot be
     # drawn from above. Show every hinged mountain fold from the active underside instead (paper
     # turned over left-to-right): there it swings up toward the camera, and for weaves & pocket

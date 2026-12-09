@@ -1149,6 +1149,410 @@ def _decompose_blintz_cross(
     return steps, states
 
 
+def _decompose_hybrid_corner_miter(
+    topo: SheetTopology,
+    design: PuzzleDesign,
+    fe: FrozenSet[int],
+    is_cyclic: bool,
+    anchor_tri: int,
+    aligned_state: Sequence[TriangleState],
+    init_state: Sequence[TriangleState],
+) -> Optional[Tuple[List[FoldStep], List[List[TriangleState]]]]:
+    if is_cyclic:
+        return None
+    by_line, vs, hs, diags = _group_creases_by_line(topo, fe)
+    if len(vs) != 2 or len(hs) != 2 or not diags:
+        return None
+    x0, x1 = vs
+    y0, y1 = hs
+    if not _anchor_in_rect(topo, anchor_tri, x0, x1, y0, y1):
+        return None
+
+    mv_aligned = extract_mv_assignment(topo, aligned_state, fe)
+    sub = design.subgrid
+    anc_pos4 = topo.init_pos_4x[anchor_tri]
+    anc_z = aligned_state[anchor_tri].z
+
+    full_diags: List[Tuple[str, int]] = []
+    corner_diags: Dict[Tuple[int, int], Set[int]] = defaultdict(set)
+    box_corners = [(bx, by) for bx in (x0, x1) for by in (y0, y1)]
+    for lk in diags:
+        es = by_line[lk]
+        if check_kawasaki(topo, frozenset(es)) and len({mv_aligned[e] for e in es}) == 1:
+            full_diags.append(lk)
+        else:
+            line_verts: Set[Tuple[int, int]] = set()
+            for e in es:
+                t1, t2 = topo.edges[e]
+                line_verts.update(set(topo.init_verts_2x[t1]) & set(topo.init_verts_2x[t2]))
+            matched = [(bx, by) for (bx, by) in box_corners if (2 * bx, 2 * by) in line_verts]
+            if len(matched) != 1:
+                return None
+            corner_diags[matched[0]].update(es)
+
+    if not full_diags or not corner_diags:
+        return None
+
+    def _diag_z_dist(lk: Tuple[str, int]) -> Tuple[float, str, int]:
+        k, par = lk
+        anc_side = 1 if eval_side_4x(k, par, anc_pos4[0], anc_pos4[1]) > 0 else -1
+        ts = [
+            aligned_state[t].z
+            for t in range(topo.num_tris)
+            if eval_side_4x(k, par, topo.init_pos_4x[t][0], topo.init_pos_4x[t][1]) * anc_side < 0
+        ]
+        dist = abs((sum(ts) / len(ts)) - anc_z) if ts else 0.0
+        return (dist, k, par)
+
+    steps: List[FoldStep] = []
+    states: List[List[TriangleState]] = [list(init_state)]
+    cur_fe: Set[int] = set()
+    cur_state = list(init_state)
+
+    # Fold all uniform full 45-degree corner(s) first so they never complicate the miter strip collapse
+    for lk in sorted(full_diags, key=_diag_z_dist):
+        k, par = lk
+        nxt_fe = frozenset(cur_fe | by_line[lk])
+        nxt_state = _inherit_intermediate_state(topo, nxt_fe, anchor_tri, aligned_state)
+        if nxt_state is None:
+            return None
+        mv_nxt = extract_mv_assignment(topo, nxt_state, nxt_fe)
+        pols = {mv_nxt[e] for e in by_line[lk]}
+        if len(pols) != 1:
+            return None
+        val = next(iter(pols)) == "V"
+        anc_side = 1 if eval_side_4x(k, par, anc_pos4[0], anc_pos4[1]) > 0 else -1
+        sgn = -anc_side
+        moved = tuple(
+            t for t in range(topo.num_tris)
+            if nxt_state[t].verts_2x != cur_state[t].verts_2x
+            or nxt_state[t].nz != cur_state[t].nz
+        )
+        if not moved:
+            return None
+        expected = apply_fold_to_subset(cur_state, moved, k, par, valley=val)
+        if not (
+            check_mesh_isometry(topo, expected)
+            and check_non_crossing(topo, expected)
+            and _in_bounds(expected, topo.grid_size)
+            and _states_match_by_stack(expected, nxt_state)
+        ):
+            return None
+        action = "Valley-fold" if val else "Mountain-fold"
+        dir_word = "forward" if val else "behind"
+        steps.append(
+            FoldStep(
+                step_index=0,
+                kind=k,
+                param=par,
+                move_sign=sgn,
+                valley=val,
+                is_subset=_is_actual_subset_fold(cur_state, k, par, sgn, moved),
+                moved_tri_ids=moved,
+                description=f"{action} {_side_word(k, sgn)} corner {dir_word} across {_line_label(k, par, sub)}.",
+                fold_type="simple",
+            )
+        )
+        states.append(nxt_state)
+        cur_fe = set(nxt_fe)
+        cur_state = nxt_state
+
+    first_diag_pol = "V" if steps[0].valley else "M"
+    raw_box_lines: List[Tuple[str, int, int]] = [("H", y0, -1), ("H", y1, +1), ("V", x0, -1), ("V", x1, +1)]
+
+    def _box_pols_for(k: str, par: int) -> FrozenSet[str]:
+        in_box = [
+            e for e in by_line[(k, par)]
+            if (
+                2 * x0 <= _edge_mid_2x(topo, e)[0] <= 2 * x1
+                if k == "H"
+                else 2 * y0 <= _edge_mid_2x(topo, e)[1] <= 2 * y1
+            )
+        ]
+        src = in_box if in_box else by_line[(k, par)]
+        return frozenset(mv_aligned[e] for e in src)
+
+    def _touches_miter(k: str, par: int) -> bool:
+        return any(
+            (k == "H" and cy == par) or (k == "V" and cx == par)
+            for cx, cy in corner_diags
+        )
+
+    line_box_pols: Dict[Tuple[str, int], FrozenSet[str]] = {
+        (k, par): _box_pols_for(k, par) for k, par, _ in raw_box_lines
+    }
+    box_lines = sorted(
+        raw_box_lines,
+        key=lambda item: (
+            0 if line_box_pols[(item[0], item[1])] == frozenset((first_diag_pol,)) else 1,
+            not _touches_miter(item[0], item[1]),
+            item[0],
+            item[1],
+        ),
+    )
+
+    def _non_moving_order_matches(
+        state_prev: Sequence[TriangleState],
+        state_next: Sequence[TriangleState],
+        mov_set: Set[int],
+    ) -> bool:
+        by_pos_p: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+        by_pos_n: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+        for t in range(topo.num_tris):
+            if t not in mov_set:
+                by_pos_p[state_prev[t].pos_4x].append((state_prev[t].z, t))
+                by_pos_n[state_next[t].pos_4x].append((state_next[t].z, t))
+        for pos, stk_p in by_pos_p.items():
+            stk_n = by_pos_n.get(pos)
+            if stk_n is None or len(stk_p) != len(stk_n):
+                return False
+            stk_p.sort()
+            stk_n.sort()
+            if [tid for _, tid in stk_p] != [tid for _, tid in stk_n]:
+                return False
+        return True
+
+    def _search(
+        rem_lines: List[Tuple[str, int, int]],
+        s_now: List[TriangleState],
+        fe_now: FrozenSet[int],
+        done_lines: Set[Tuple[str, int]],
+    ) -> Optional[Tuple[List[FoldStep], List[List[TriangleState]]]]:
+        if not rem_lines:
+            return ([], []) if _states_equal(s_now, aligned_state) else None
+        is_last = len(rem_lines) == 1
+
+        candidates_info: List[Tuple[int, int, Tuple[str, int, int], Set[int], Set[Tuple[int, int]]]] = []
+        for idx, (k, par, sgn) in enumerate(rem_lines):
+            attached: Set[int] = set()
+            miter_pts_2x: Set[Tuple[int, int]] = set()
+            for (cx, cy), d_es in corner_diags.items():
+                if d_es.issubset(fe_now):
+                    continue
+                if k == "H" and cy == par and ("V", cx) in done_lines:
+                    attached.update(d_es)
+                    miter_pts_2x.add((2 * cx, 2 * cy))
+                elif k == "V" and cx == par and ("H", cy) in done_lines:
+                    attached.update(d_es)
+                    miter_pts_2x.add((2 * cx, 2 * cy))
+            pol_match = line_box_pols[(k, par)] == frozenset((first_diag_pol,))
+            if attached and pol_match:
+                prio = 0
+            elif attached or pol_match:
+                prio = 1
+            else:
+                prio = 2
+            candidates_info.append((prio, idx, (k, par, sgn), attached, miter_pts_2x))
+
+        candidates_info.sort(key=lambda item: (item[0], item[1]))
+
+        for _, idx, (k, par, sgn), attached, miter_pts_2x in candidates_info:
+            rest = rem_lines[:idx] + rem_lines[idx + 1:]
+
+            if not attached:
+                moving = tuple(
+                    ts.tri_id
+                    for ts in s_now
+                    if eval_side_4x(k, par, ts.pos_4x[0], ts.pos_4x[1]) * sgn > 0
+                )
+                if not moving:
+                    continue
+                mov_set = set(moving)
+                b_pols = line_box_pols[(k, par)]
+                prefer_val = (next(iter(b_pols)) == "V") if len(b_pols) == 1 else True
+                for val in (prefer_val, not prefer_val):
+                    cand = apply_fold_to_subset(s_now, moving, k, par, valley=val)
+                    if not (
+                        check_mesh_isometry(topo, cand)
+                        and check_non_crossing(topo, cand)
+                        and _in_bounds(cand, topo.grid_size)
+                    ):
+                        continue
+                    fe_c = extract_folded_edges(topo, cand)
+                    if not fe_c.issubset(fe):
+                        continue
+                    new_es = fe_c - fe_now
+                    if not new_es:
+                        continue
+                    mv_c = extract_mv_assignment(topo, cand, fe_c)
+                    if any(mv_c[e] != mv_aligned[e] for e in new_es):
+                        continue
+
+                    side_name = _side_word(k, sgn)
+                    line_s = _line_label(k, par, sub)
+                    if is_last:
+                        if fe_c != fe:
+                            continue
+                        if any(
+                            cand[t].verts_2x != aligned_state[t].verts_2x
+                            or cand[t].nz != aligned_state[t].nz
+                            for t in range(topo.num_tris)
+                        ):
+                            continue
+                        if not _non_moving_order_matches(s_now, aligned_state, mov_set):
+                            continue
+                        if _states_equal(cand, aligned_state):
+                            action = "Valley-fold" if val else "Mountain-fold"
+                            dir_word = "forward" if val else "behind"
+                            step_last = FoldStep(
+                                step_index=0,
+                                kind=k,
+                                param=par,
+                                move_sign=sgn,
+                                valley=val,
+                                is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moving),
+                                moved_tri_ids=moving,
+                                description=f"{action} {side_name} strip {dir_word} across {line_s}.",
+                                fold_type="simple",
+                            )
+                            return [step_last], [cand]
+                        mv_now = extract_mv_assignment(topo, s_now, fe_now)
+                        active_mv = {
+                            e: mv_aligned[e]
+                            for e in fe
+                            if (e not in fe_now) or (mv_now.get(e) != mv_aligned[e])
+                        }
+                        segs = _extract_folded_crease_segments(topo, s_now, active_mv, sub)
+                        if not segs:
+                            continue
+                        dir_word = "forward" if val else "behind"
+                        step_last = FoldStep(
+                            step_index=0,
+                            kind=k,
+                            param=par,
+                            move_sign=sgn,
+                            valley=val,
+                            is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moving),
+                            moved_tri_ids=moving,
+                            description=(
+                                f"Fold {side_name} strip {dir_word} across {line_s} "
+                                f"and tuck between front and back layers."
+                            ),
+                            fold_type="weave_tuck",
+                            crease_segments=segs,
+                        )
+                        return [step_last], [list(aligned_state)]
+
+                    tail = _search(rest, cand, fe_c, done_lines | {(k, par)})
+                    if tail is not None:
+                        action = "Valley-fold" if val else "Mountain-fold"
+                        dir_word = "forward" if val else "behind"
+                        step_mid = FoldStep(
+                            step_index=0,
+                            kind=k,
+                            param=par,
+                            move_sign=sgn,
+                            valley=val,
+                            is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moving),
+                            moved_tri_ids=moving,
+                            description=f"{action} {side_name} strip {dir_word} across {line_s}.",
+                            fold_type="simple",
+                        )
+                        return [step_mid] + tail[0], [cand] + tail[1]
+            else:
+                extra_on_line = {
+                    e
+                    for e in (fe - fe_now)
+                    if all(
+                        eval_side_4x(k, par, 2 * vx, 2 * vy) == 0
+                        for vx, vy in (
+                            set(s_now[topo.edges[e][0]].verts_2x)
+                            & set(s_now[topo.edges[e][1]].verts_2x)
+                        )
+                    )
+                }
+                nxt_fe = (
+                    fe
+                    if is_last
+                    else frozenset(fe_now | by_line[(k, par)] | attached | extra_on_line)
+                )
+                nxt_state = (
+                    list(aligned_state)
+                    if is_last
+                    else _inherit_intermediate_state(topo, nxt_fe, anchor_tri, aligned_state)
+                )
+                if nxt_state is None:
+                    continue
+                if extract_folded_edges(topo, nxt_state) != nxt_fe:
+                    continue
+                new_es = nxt_fe - fe_now
+                if not new_es:
+                    continue
+                mv_nxt = extract_mv_assignment(topo, nxt_state, nxt_fe)
+                if any(mv_nxt[e] != mv_aligned[e] for e in new_es):
+                    continue
+                moved = tuple(
+                    t for t in range(topo.num_tris)
+                    if nxt_state[t].verts_2x != s_now[t].verts_2x
+                    or nxt_state[t].nz != s_now[t].nz
+                )
+                if not moved or not _non_moving_order_matches(s_now, nxt_state, set(moved)):
+                    continue
+                segs = _extract_folded_crease_segments(
+                    topo, s_now, {e: mv_nxt[e] for e in new_es}, sub
+                )
+                if not segs:
+                    continue
+
+                line_new_es = by_line[(k, par)] & new_es
+                if k == "H":
+                    main_es = [
+                        e for e in line_new_es
+                        if 2 * x0 <= _edge_mid_2x(topo, e)[0] <= 2 * x1
+                    ]
+                else:
+                    main_es = [
+                        e for e in line_new_es
+                        if 2 * y0 <= _edge_mid_2x(topo, e)[1] <= 2 * y1
+                    ]
+                if not main_es:
+                    main_es = list(line_new_es)
+                line_pols = {mv_nxt[e] for e in main_es}
+                if len(line_pols) == 1:
+                    line_val = next(iter(line_pols)) == "V"
+                    main_word = "Valley-fold" if line_val else "Mountain-fold"
+                else:
+                    line_val = True
+                    main_word = "Pleat"
+
+                side_name = _side_word(k, sgn)
+                line_s = _line_label(k, par, sub)
+                corners_str = " & ".join(
+                    _format_pt(px / 2.0, py / 2.0, sub) for px, py in sorted(miter_pts_2x)
+                )
+                desc = (
+                    f"{main_word} {side_name} strip along {line_s} while squashing "
+                    f"45° miter at {corners_str}."
+                    if corners_str
+                    else f"{main_word} {side_name} strip along {line_s} with 45° miter squash."
+                )
+                step_m = FoldStep(
+                    step_index=0,
+                    kind=k,
+                    param=par,
+                    move_sign=sgn,
+                    valley=line_val,
+                    is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moved),
+                    moved_tri_ids=moved,
+                    description=desc,
+                    fold_type="miter_squash",
+                    tuck_after_z=None,
+                    compound_params=None,
+                    crease_segments=segs,
+                )
+                tail = _search(rest, nxt_state, nxt_fe, done_lines | {(k, par)})
+                if tail is not None:
+                    return [step_m] + tail[0], [nxt_state] + tail[1]
+        return None
+
+    box_res = _search(box_lines, cur_state, frozenset(cur_fe), set())
+    if box_res is None:
+        return None
+    steps.extend(box_res[0])
+    states.extend(box_res[1])
+    return steps, states
+
+
 def _decompose_phased_precrease(
     topo: SheetTopology,
     design: PuzzleDesign,
@@ -1272,6 +1676,7 @@ def _decompose_cp_step(
         _decompose_cyclic_pinwheel,
         _decompose_miter_windmill,
         _decompose_blintz_cross,
+        _decompose_hybrid_corner_miter,
     ):
         cand = decomposer(topo, design, fe, is_cyclic, anchor_tri, aligned_state, init_state)
         if cand is not None:
