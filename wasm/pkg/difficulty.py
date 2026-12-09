@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 DEFAULT_SOLVER_BEAM_WIDTH = 12
 DEFAULT_SOLVER_MAX_DEPTH = 8
 DEFAULT_SOLVER_MAX_NODES = 60
+_INTACT_BACK_DEDUCTIVE_PENALTY = 3.0
 
 ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "easy": {
@@ -504,26 +505,26 @@ def _evaluate_solver_state(
     zs: Tuple[int, ...],
 ) -> Optional[Tuple[bool, float, int, Tuple[int, int, int, int], int]]:
     """Verify Side A/B exposure invariants and compute greedy alignment heuristic."""
-    front_pos: Dict[Tuple[int, int], int] = {}
+    front_pos: Dict[int, int] = {}
     for tid in ctx.front_ids:
-        pos = (px[tid], py[tid])
+        pos = (px[tid] << 16) | (py[tid] & 0xFFFF)
         if pos in front_pos:
             return None
         front_pos[pos] = tid
 
-    back_pos: Dict[Tuple[int, int], int] = {}
+    back_pos: Dict[int, int] = {}
     for tid in ctx.back_ids:
-        pos = (px[tid], py[tid])
+        pos = (px[tid] << 16) | (py[tid] & 0xFFFF)
         if pos in back_pos:
             return None
         back_pos[pos] = tid
 
-    top_z: Dict[Tuple[int, int], int] = {}
-    top_i: Dict[Tuple[int, int], int] = {}
-    bot_z: Dict[Tuple[int, int], int] = {}
-    bot_i: Dict[Tuple[int, int], int] = {}
+    top_z: Dict[int, int] = {}
+    top_i: Dict[int, int] = {}
+    bot_z: Dict[int, int] = {}
+    bot_i: Dict[int, int] = {}
     for i in range(ctx.num_tris):
-        pos = (px[i], py[i])
+        pos = (px[i] << 16) | (py[i] & 0xFFFF)
         z = zs[i]
         tz = top_z.get(pos)
         if tz is None:
@@ -539,12 +540,13 @@ def _evaluate_solver_state(
                 bot_z[pos] = z
                 bot_i[pos] = i
 
+    d4_det = _D4_DET
     for pos, tid in front_pos.items():
-        nz = _D4_DET[d4[tid]]
+        nz = d4_det[d4[tid]]
         if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
             return None
     for pos, tid in back_pos.items():
-        nz = _D4_DET[d4[tid]]
+        nz = d4_det[d4[tid]]
         if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
             return None
 
@@ -558,7 +560,7 @@ def _evaluate_solver_state(
         frame_counts[(f, ox, oy)] += 1
     (best_f, best_ox, best_oy), aligned_front = frame_counts.most_common(1)[0]
     bm = _D4_MATS[best_f]
-    front_nz = _D4_DET[best_f]
+    front_nz = d4_det[best_f]
 
     c2x = bm[0] * ctx.span_4x + bm[1] * ctx.span_4x + best_ox
     c2y = bm[2] * ctx.span_4x + bm[3] * ctx.span_4x + best_oy
@@ -572,8 +574,10 @@ def _evaluate_solver_state(
             outside += 1
 
     back_ok = 0
-    for (x, y), tid in back_pos.items():
-        if tx0 <= x <= tx1 and ty0 <= y <= ty1 and _D4_DET[d4[tid]] == -front_nz:
+    for pos, tid in back_pos.items():
+        x = pos >> 16
+        y = ((pos & 0xFFFF) ^ 0x8000) - 0x8000
+        if tx0 <= x <= tx1 and ty0 <= y <= ty1 and d4_det[d4[tid]] == -front_nz:
             back_ok += 1
 
     npos = len(top_i)
@@ -593,7 +597,7 @@ def _evaluate_solver_state(
     return solved, h, outside, (tx0, tx1, ty0, ty1), sig
 
 
-def _apply_whole_packet_fold(
+def _evaluate_whole_packet_fold_pair(
     ctx: _GreedySolverContext,
     px: Tuple[int, ...],
     py: Tuple[int, ...],
@@ -601,106 +605,34 @@ def _apply_whole_packet_fold(
     zs: Tuple[int, ...],
     kind: str,
     param: int,
-    valley: bool,
-) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]]:
-    """Fold the smaller half-plane packet across `(kind, param)` if no picture seam tears."""
-    T = ctx.num_tris
-    p4 = 4 * param
-    pos_side: List[int] = []
-    neg_side: List[int] = []
-    if kind == "V":
-        for i in range(T):
-            (pos_side if px[i] > p4 else neg_side).append(i)
-    elif kind == "H":
-        for i in range(T):
-            (pos_side if py[i] > p4 else neg_side).append(i)
-    elif kind == "D1":
-        for i in range(T):
-            (pos_side if (px[i] - py[i]) > p4 else neg_side).append(i)
-    else:
-        for i in range(T):
-            (pos_side if (px[i] + py[i]) > p4 else neg_side).append(i)
-
-    if not pos_side or not neg_side:
-        return None
-    moving = pos_side if len(pos_side) <= len(neg_side) else neg_side
-    mset = set(moving)
-    for t1, t2 in ctx.intact_front_edges:
-        if (t1 in mset) != (t2 in mset):
-            return None
-
-    npx = list(px)
-    npy = list(py)
-    nd4 = list(d4)
-    nzs = list(zs)
-    rtab = _KIND_REF_TABLE[kind]
-    p8 = 8 * param
-
-    if kind == "V":
-        for i in moving:
-            npx[i] = p8 - px[i]
-            nd4[i] = rtab[d4[i]]
-    elif kind == "H":
-        for i in moving:
-            npy[i] = p8 - py[i]
-            nd4[i] = rtab[d4[i]]
-    elif kind == "D1":
-        for i in moving:
-            npx[i] = py[i] + p4
-            npy[i] = px[i] - p4
-            nd4[i] = rtab[d4[i]]
-    else:
-        for i in moving:
-            npx[i] = p4 - py[i]
-            npy[i] = p4 - px[i]
-            nd4[i] = rtab[d4[i]]
-
-    max_z = max(zs)
-    min_z = min(zs)
-    if valley:
-        for i in moving:
-            nzs[i] = 2 * max_z + 1 - zs[i]
-    else:
-        for i in moving:
-            nzs[i] = 2 * min_z - 1 - zs[i]
-    uniq_z = sorted(set(nzs))
-    zmap = {zv: idx for idx, zv in enumerate(uniq_z)}
-    return (tuple(npx), tuple(npy), tuple(nd4), tuple(zmap[zv] for zv in nzs))
-
-
-def _apply_whole_packet_fold_pair(
-    ctx: _GreedySolverContext,
-    px: Tuple[int, ...],
-    py: Tuple[int, ...],
-    d4: Tuple[int, ...],
-    zs: Tuple[int, ...],
-    kind: str,
-    param: int,
-) -> Optional[
-    Tuple[
-        Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
-        Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
-    ]
+) -> Tuple[
+    List[
+        Tuple[
+            Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
+            Tuple[bool, float, int, Tuple[int, int, int, int], int],
+        ]
+    ],
+    int,
 ]:
-    """Evaluate both valley and mountain whole-packet folds sharing one geometric split."""
+    """Evaluate valley and mountain whole-packet folds while sharing 2D geometry checks."""
     p4 = 4 * param
     intact = ctx.intact_front_edges
     if kind == "V":
         for t1, t2 in intact:
             if (px[t1] > p4) != (px[t2] > p4):
-                return None
+                return ([], 0)
     elif kind == "H":
         for t1, t2 in intact:
             if (py[t1] > p4) != (py[t2] > p4):
-                return None
+                return ([], 0)
     elif kind == "D1":
         for t1, t2 in intact:
             if ((px[t1] - py[t1]) > p4) != ((px[t2] - py[t2]) > p4):
-                return None
+                return ([], 0)
     else:
         for t1, t2 in intact:
             if ((px[t1] + py[t1]) > p4) != ((px[t2] + py[t2]) > p4):
-                return None
+                return ([], 0)
 
     T = ctx.num_tris
     if kind == "V":
@@ -714,7 +646,7 @@ def _apply_whole_packet_fold_pair(
 
     n_pos = len(pos_side)
     if n_pos == 0 or n_pos == T:
-        return None
+        return ([], 0)
     if n_pos <= T - n_pos:
         moving = pos_side
     else:
@@ -746,26 +678,136 @@ def _apply_whole_packet_fold_pair(
             npy[i] = p4 - px[i]
             nd4[i] = rtab[d4[i]]
 
-    t_npx = tuple(npx)
-    t_npy = tuple(npy)
-    t_nd4 = tuple(nd4)
+    pos_keys = [(npx[i] << 16) | (npy[i] & 0xFFFF) for i in range(T)]
+    front_pos: Dict[int, int] = {}
+    for tid in ctx.front_ids:
+        pos = pos_keys[tid]
+        if pos in front_pos:
+            return ([], 2)
+        front_pos[pos] = tid
+
+    back_pos: Dict[int, int] = {}
+    for tid in ctx.back_ids:
+        pos = pos_keys[tid]
+        if pos in back_pos:
+            return ([], 2)
+        back_pos[pos] = tid
+
+    d4_det = _D4_DET
+    front_pairs = [(pos, tid, d4_det[nd4[tid]]) for pos, tid in front_pos.items()]
+    back_pairs = [(pos, tid, d4_det[nd4[tid]]) for pos, tid in back_pos.items()]
+
+    def _check_exposure(nzs_raw: List[int]) -> Optional[int]:
+        top_z: Dict[int, int] = {}
+        top_i: Dict[int, int] = {}
+        bot_z: Dict[int, int] = {}
+        bot_i: Dict[int, int] = {}
+        for i in range(T):
+            pos = pos_keys[i]
+            z = nzs_raw[i]
+            tz = top_z.get(pos)
+            if tz is None:
+                top_z[pos] = z
+                top_i[pos] = i
+                bot_z[pos] = z
+                bot_i[pos] = i
+            else:
+                if z > tz:
+                    top_z[pos] = z
+                    top_i[pos] = i
+                if z < bot_z[pos]:
+                    bot_z[pos] = z
+                    bot_i[pos] = i
+        for pos, tid, nz in front_pairs:
+            if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
+                return None
+        for pos, tid, nz in back_pairs:
+            if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
+                return None
+        return len(top_i)
+
     max_z = max(zs)
     min_z = min(zs)
-
     nzs_val = list(zs)
     base_val = 2 * max_z + 1
     for i in moving:
         nzs_val[i] = base_val - zs[i]
-    zmap_val = {zv: idx for idx, zv in enumerate(sorted(set(nzs_val)))}
-    res_val = (t_npx, t_npy, t_nd4, tuple(zmap_val[zv] for zv in nzs_val))
+    npos_val = _check_exposure(nzs_val)
 
     nzs_mtn = list(zs)
     base_mtn = 2 * min_z - 1
     for i in moving:
         nzs_mtn[i] = base_mtn - zs[i]
-    zmap_mtn = {zv: idx for idx, zv in enumerate(sorted(set(nzs_mtn)))}
-    res_mtn = (t_npx, t_npy, t_nd4, tuple(zmap_mtn[zv] for zv in nzs_mtn))
-    return res_val, res_mtn
+    npos_mtn = _check_exposure(nzs_mtn)
+
+    pair_dead_ends = (1 if npos_val is None else 0) + (1 if npos_mtn is None else 0)
+    if npos_val is None and npos_mtn is None:
+        return ([], pair_dead_ends)
+
+    t_npx = tuple(npx)
+    t_npy = tuple(npy)
+    t_nd4 = tuple(nd4)
+
+    frame_counts: Counter[Tuple[int, int, int]] = Counter()
+    for tid in ctx.front_ids:
+        f = _D4_MUL[nd4[tid]][ctx.t_inv_u2t[tid]]
+        m = _D4_MATS[f]
+        tx, ty = ctx.t_pos_x[tid], ctx.t_pos_y[tid]
+        ox = npx[tid] - (m[0] * tx + m[1] * ty)
+        oy = npy[tid] - (m[2] * tx + m[3] * ty)
+        frame_counts[(f, ox, oy)] += 1
+    (best_f, best_ox, best_oy), aligned_front = frame_counts.most_common(1)[0]
+    bm = _D4_MATS[best_f]
+    front_nz = d4_det[best_f]
+
+    c2x = bm[0] * ctx.span_4x + bm[1] * ctx.span_4x + best_ox
+    c2y = bm[2] * ctx.span_4x + bm[3] * ctx.span_4x + best_oy
+    tx0, tx1 = (best_ox, c2x) if best_ox < c2x else (c2x, best_ox)
+    ty0, ty1 = (best_oy, c2y) if best_oy < c2y else (c2y, best_oy)
+
+    outside = 0
+    for i in range(T):
+        x, y = npx[i], npy[i]
+        if x < tx0 or x > tx1 or y < ty0 or y > ty1:
+            outside += 1
+
+    back_ok = 0
+    for pos, tid in back_pos.items():
+        x = pos >> 16
+        y = ((pos & 0xFFFF) ^ 0x8000) - 0x8000
+        if tx0 <= x <= tx1 and ty0 <= y <= ty1 and d4_det[nd4[tid]] == -front_nz:
+            back_ok += 1
+
+    box = (tx0, tx1, ty0, ty1)
+    npos = npos_val if npos_val is not None else npos_mtn
+    assert npos is not None
+    solved = (
+        outside == 0
+        and npos == ctx.n_front
+        and aligned_front == ctx.n_front
+        and back_ok == ctx.n_back
+    )
+    h = ctx.unit_scale * (
+        aligned_front * _HEUR_ALIGNED_FRONT_WEIGHT
+        + back_ok * _HEUR_BACK_ALIGNED_WEIGHT
+        - outside * _HEUR_OUTSIDE_PENALTY
+        - npos * _HEUR_FOOTPRINT_PENALTY
+    )
+
+    out_states = []
+    if npos_val is not None:
+        zmap_val = {zv: idx for idx, zv in enumerate(sorted(set(nzs_val)))}
+        t_nzs_val = tuple(zmap_val[zv] for zv in nzs_val)
+        out_states.append(
+            ((t_npx, t_npy, t_nd4, t_nzs_val), (solved, h, outside, box, hash((t_npx, t_npy, t_nzs_val))))
+        )
+    if npos_mtn is not None:
+        zmap_mtn = {zv: idx for idx, zv in enumerate(sorted(set(nzs_mtn)))}
+        t_nzs_mtn = tuple(zmap_mtn[zv] for zv in nzs_mtn)
+        out_states.append(
+            ((t_npx, t_npy, t_nd4, t_nzs_mtn), (solved, h, outside, box, hash((t_npx, t_npy, t_nzs_mtn))))
+        )
+    return (out_states, pair_dead_ends)
 
 
 def simulate_greedy_human_solver(
@@ -857,14 +899,9 @@ def simulate_greedy_human_solver(
                     or (kind == "H" and p4 in (ty0, ty1))
                 )
 
-                fold_pair = _apply_whole_packet_fold_pair(ctx, px, py, d4, zs, kind, param)
-                if fold_pair is None:
-                    continue
-                for res in fold_pair:
-                    ev = _evaluate_solver_state(ctx, *res)
-                    if ev is None:
-                        dead_ends += 1
-                        continue
+                surviving, pair_dead = _evaluate_whole_packet_fold_pair(ctx, px, py, d4, zs, kind, param)
+                dead_ends += pair_dead
+                for res, ev in surviving:
                     solved, h, nout, nbox, nsig = ev
                     if solved:
                         backtracks = max(0, nodes_expanded - depth) + dead_branches
@@ -980,9 +1017,12 @@ def evaluate_deductive_difficulty(
     # 3. Fragmentation & orientation entropy (0-16 pts)
     frag_pts = min(7.0, max(0, m.front_islands - 1) * 1.1)
     rot_pts = min(5.0, max(0, len(m.rotations_used) - 1) * 1.7)
+    from .engine import has_intact_back
+
+    intact_back = has_intact_back(m.back_islands)
     anchor_ratio = m.max_fragment_tris / max(1, len(design.front_tri_to_target))
-    anchor_pts = 0.0 if m.back_islands <= 1 else min(4.0, max(0.0, (0.60 - anchor_ratio) * 10.0))
-    intact_back_pen = 3.0 if m.back_islands <= 1 else 0.0
+    anchor_pts = 0.0 if intact_back else min(4.0, max(0.0, (0.60 - anchor_ratio) * 10.0))
+    intact_back_pen = _INTACT_BACK_DEDUCTIVE_PENALTY if intact_back else 0.0
 
     # 4. Origami technique depth (0-28 pts)
     diag_pts = min(4.0, m.diagonal_folds * 1.5)

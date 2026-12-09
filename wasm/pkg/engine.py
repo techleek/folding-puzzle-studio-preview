@@ -1701,6 +1701,18 @@ def _clue_bonus(
     return base - max(0.0, (forced_ratio - 0.30) * 10.0)
 
 
+INTACT_BACK_MAX_ISLANDS = 1
+# An intact 1-island reverse lets a solver treat the entire back as a rigid box-lid giveaway.
+_INTACT_BACK_PENALTY_MASTER = 26.0
+_INTACT_BACK_PENALTY_HARD_EXPERT = 12.0
+_DOMINANT_BACK_FRAG_PENALTY_MASTER = 6.0
+
+
+def has_intact_back(back_islands: int) -> bool:
+    """Return True when the reverse face remains a single intact island (box-lid giveaway)."""
+    return back_islands <= INTACT_BACK_MAX_ISLANDS
+
+
 def score_puzzle_candidate(
     topo: SheetTopology,
     steps: Sequence[FoldStep],
@@ -1779,14 +1791,15 @@ def score_puzzle_candidate(
     elif max_frag > max_ratio * total_front:
         island_fit -= (max_frag - max_ratio * total_front) * (0.35 if difficulty in ("expert", "master") else 1.1)
 
+    intact_back = has_intact_back(back_islands)
     if difficulty == "master":
-        if back_islands <= 1:
-            island_fit -= 26.0
+        if intact_back:
+            island_fit -= _INTACT_BACK_PENALTY_MASTER
         elif max_back_frag > 0.80 * max(1, len(back_ids)):
-            island_fit -= 6.0
+            island_fit -= _DOMINANT_BACK_FRAG_PENALTY_MASTER
     elif difficulty in ("expert", "hard"):
-        if back_islands <= 1:
-            island_fit -= 12.0
+        if intact_back:
+            island_fit -= _INTACT_BACK_PENALTY_HARD_EXPERT
 
     rot_bonus = (
         min(len(rots), 3) * 3.0 if difficulty in ("expert", "master") else len(rots) * (4.5 if difficulty != "easy" else 2.0)
@@ -1953,8 +1966,20 @@ def _transform_line_d4(
 
 # Tuple format: (kind, param, move_sign, valley, fold_type, tuck_after_z)
 _CuratedStepSpec = Tuple[str, int, int, bool, str, Optional[int]]
-# Extended tuple supporting multi-crease compound specs:
+# Extended tuple supporting multi-crease compound specs; for non-MULTI flap steps,
+# the optional 7th dict may specify {"pleat_prev": True} to refold the prior moving packet.
 _CompoundStepSpec = Tuple[str, int, int, bool, str, Optional[int], Optional[Dict[str, object]]]
+_ALLOWED_NON_MULTI_CSPEC_KEYS = frozenset({"pleat_prev"})
+
+
+def _in_bounds(state: Sequence[TriangleState], sim_grid: int) -> bool:
+    """Return True when all state vertices remain within [0, 2 * sim_grid]."""
+    g2 = 2 * sim_grid
+    return all(
+        0 <= vx <= g2 and 0 <= vy <= g2
+        for ts in state
+        for vx, vy in ts.verts_2x
+    )
 
 
 def _curated_seed_sequences(
@@ -2788,7 +2813,6 @@ def _run_curated_sequence(
     flip_y: bool,
 ) -> Optional[PuzzleDesign]:
     sim_grid = vis_grid * max(1, subgrid)
-    g2 = 2 * sim_grid
     cur_state = init_state
     states: List[List[TriangleState]] = [cur_state]
     built_steps: List[FoldStep] = []
@@ -2809,7 +2833,7 @@ def _run_curated_sequence(
             )
             if not mov_ids or not check_mesh_isometry(topo, nxt_state) or not check_non_crossing(topo, nxt_state):
                 return None
-            if any(vx < 0 or vx > g2 or vy < 0 or vy > g2 for ts in nxt_state for vx, vy in ts.verts_2x):
+            if not _in_bounds(nxt_state, sim_grid):
                 return None
             desc = describe_fold("MULTI", 0, 1, val, False, vis_grid, fold_type=ftype, subgrid=subgrid, compound_params=cp)
             built_steps.append(
@@ -2819,6 +2843,11 @@ def _run_curated_sequence(
             states.append(cur_state)
             prev_mov = mov_ids
             continue
+
+        if cspec is not None:
+            unknown = set(cspec.keys()) - _ALLOWED_NON_MULTI_CSPEC_KEYS
+            if unknown:
+                raise ValueError(f"Unknown cspec keys for non-MULTI step {ftype}: {sorted(unknown)}")
 
         k2, p2, ms2 = _transform_line_d4(kind, param, ms, sim_grid, transpose, flip_x, flip_y)
         is_sub = False
@@ -2873,7 +2902,7 @@ def _run_curated_sequence(
             if not _verify_step(topo, cur_state, nxt_state, set(mov_ids_single), ftype, tz, val, is_subset=is_sub):
                 return None
 
-        if any(vx < 0 or vx > g2 or vy < 0 or vy > g2 for ts in nxt_state for vx, vy in ts.verts_2x):
+        if not _in_bounds(nxt_state, sim_grid):
             return None
 
         desc = describe_fold(k2, p2, ms2, val, is_sub, vis_grid, fold_type=ftype, subgrid=subgrid)
@@ -3183,7 +3212,7 @@ def _rerank_candidates_adversarially(
         adj = adversarial_rerank_adjustment(
             rep,
             difficulty,
-            is_interlocked=(cand.metrics.is_interlocked and cand.metrics.back_islands > 1),
+            is_interlocked=(cand.metrics.is_interlocked and not has_intact_back(cand.metrics.back_islands)),
         )
         cand.metrics = replace(
             cand.metrics,

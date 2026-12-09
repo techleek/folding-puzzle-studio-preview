@@ -167,6 +167,19 @@
     twist: 0.42,
     cp_collapse: 0.38,
   };
+  const _TOPO_ADJ_CACHE = new WeakMap();
+  const _MC_CACHE = new WeakMap();
+  const _STRUCT_EDGE_CACHE = new WeakMap();
+  const _IMG_DOWNSAMPLE_CACHE = new WeakMap();
+
+  function getTopoAdjCachedJS(step0) {
+    let cached = _TOPO_ADJ_CACHE.get(step0);
+    if (!cached) {
+      cached = buildTopoAdjJS(step0);
+      _TOPO_ADJ_CACHE.set(step0, cached);
+    }
+    return cached;
+  }
 
   function triPosKey(ts) {
     return ts && Array.isArray(ts.pos_4x) && ts.pos_4x.length >= 2
@@ -249,6 +262,12 @@
   }
 
   function computeStructuralEdgesJS(stateArr, subgrid) {
+    let subMap = _STRUCT_EDGE_CACHE.get(stateArr);
+    if (!subMap) {
+      subMap = new Map();
+      _STRUCT_EDGE_CACHE.set(stateArr, subMap);
+    }
+    if (subMap.has(subgrid)) return subMap.get(subgrid);
     const numTris = stateArr.length;
     const edgeCounts = new Map();
     const triEdgeKeys = new Array(numTris);
@@ -286,6 +305,7 @@
       }
       result[ts.tri_id] = flags;
     }
+    subMap.set(subgrid, result);
     return result;
   }
 
@@ -397,7 +417,8 @@
       }
       if (!found) break;
     }
-    if (pts.length === 3) tris.push([pts[0], pts[1], pts[2]]);
+    if (pts.length !== 3) return [];
+    tris.push([pts[0], pts[1], pts[2]]);
     return tris;
   }
 
@@ -696,7 +717,7 @@
     const faceCtris = Array.from({ length: faces.length }, () => []);
     for (let fi = 0; fi < polysIdx.length; fi++) {
       const ect = earClipTriangulate2DJS(polysIdx[fi], vList);
-      if (ect.length === 0) return null;
+      if (ect.length !== polysIdx[fi].length - 2) return null;
       for (let j = 0; j < ect.length; j++) {
         const [aI, bI, cI] = ect[j];
         const ti = coarseTris.length;
@@ -1153,9 +1174,19 @@
   }
 
   function getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, undersideView) {
-    if (!d._mcCache) d._mcCache = new Map();
-    const cacheKey = `${simStep}:${undersideView ? 1 : 0}`;
-    if (d._mcCache.has(cacheKey)) return d._mcCache.get(cacheKey);
+    let stepCache = _MC_CACHE.get(preState);
+    if (!stepCache) {
+      stepCache = new WeakMap();
+      _MC_CACHE.set(preState, stepCache);
+    }
+    const stepObj = step || preState;
+    let viewCache = stepCache.get(stepObj);
+    if (!viewCache) {
+      viewCache = new Map();
+      stepCache.set(stepObj, viewCache);
+    }
+    const cacheKey = `${simStep}:${undersideView ? 1 : 0}:${movingIds.length}`;
+    if (viewCache.has(cacheKey)) return viewCache.get(cacheKey);
 
     const n = d.grid_size;
     const sub = Math.max(1, d.subgrid || 1);
@@ -1163,8 +1194,7 @@
     const numTris = preState.length;
     const gStates = getGuideStates(d);
     const step0 = gStates[0];
-    if (!d._topoAdj) d._topoAdj = buildTopoAdjJS(step0);
-    const topo = d._topoAdj;
+    const topo = getTopoAdjCachedJS(step0);
 
     const gxFn = (vx2x) => {
       const g = vx2x / scale2x;
@@ -1187,12 +1217,12 @@
       } else {
         const dx1 = v1[1][0] - v1[0][0], dy1 = v1[1][1] - v1[0][1];
         const ex1 = v1[2][0] - v1[0][0], ey1 = v1[2][1] - v1[0][1];
-        const a = Math.round((dx1 * ey0 - ex1 * dy0) / det);
-        const b = Math.round((-dx1 * ex0 + ex1 * dx0) / det);
-        const c = Math.round((dy1 * ey0 - ey1 * dy0) / det);
-        const dd = Math.round((-dy1 * ex0 + ey1 * dx0) / det);
-        const tx = Math.round((v1[0][0] - (a * v0[0][0] + b * v0[0][1])) * 1e6) / 1e6;
-        const ty = Math.round((v1[0][1] - (c * v0[0][0] + dd * v0[0][1])) * 1e6) / 1e6;
+        const a = Math.round((dx1 * ey0 - ex1 * dy0) / det) || 0;
+        const b = Math.round((-dx1 * ex0 + ex1 * dx0) / det) || 0;
+        const c = Math.round((dy1 * ey0 - ey1 * dy0) / det) || 0;
+        const dd = Math.round((-dy1 * ex0 + ey1 * dx0) / det) || 0;
+        const tx = (Math.round((v1[0][0] - (a * v0[0][0] + b * v0[0][1])) * 1e6) / 1e6) || 0;
+        const ty = (Math.round((v1[0][1] - (c * v0[0][0] + dd * v0[0][1])) * 1e6) / 1e6) || 0;
         mot[tid] = { a, b, c, dd, tx, ty, key: `${a},${b},${c},${dd},${tx},${ty}` };
       }
     }
@@ -1379,7 +1409,7 @@
       fpList,
       coarseCp,
     };
-    d._mcCache.set(cacheKey, cache);
+    viewCache.set(cacheKey, cache);
     return cache;
   }
 
@@ -1637,12 +1667,11 @@
     const postState = hasNext ? gStates[simStep + 1] : preState;
     const stepVis = step ? stepVisuals(step) : null;
     const step0 = gStates[0];
-    if (!d._topoAdj) d._topoAdj = buildTopoAdjJS(step0);
-    const topo = d._topoAdj;
+    const topo = getTopoAdjCachedJS(step0);
 
     const isAction = Boolean(step && !["precrease", "turn_over", "rotate"].includes(step.fold_type));
     let t = 0.0;
-    if (isAction) {
+    if (step) {
       t = (progress3d === null || progress3d === undefined)
         ? (DEFAULT_PROGRESS_3D[step.fold_type] !== undefined ? DEFAULT_PROGRESS_3D[step.fold_type] : 0.50)
         : Math.max(0.0, Math.min(1.0, Number(progress3d)));
@@ -1674,8 +1703,8 @@
       if (geomMoving.size > 0) movingSet = geomMoving;
     }
     const movingIds = Array.from(movingSet).sort((a, b) => a - b);
-    const isUndersideFold = isHingedFold || step.fold_type === "miter_squash";
-    const foldsUnder = isUndersideFold && !step.valley && step.fold_type !== "inside_reverse";
+    const isUndersideFold = Boolean(step && (isHingedFold || step.fold_type === "miter_squash"));
+    const foldsUnder = Boolean(step && isUndersideFold && !step.valley && step.fold_type !== "inside_reverse");
     const undersideView = isAction
       ? (isUndersideFold ? (flipBack ? !foldsUnder : foldsUnder) : Boolean(flipBack))
       : Boolean(flipBack);
@@ -1779,6 +1808,154 @@
     }
 
     const edgeFlags = computeStructuralEdgesJS(preState, subgrid);
+    if (!isAction) {
+      let rotInfo = null;
+      if (step && step.fold_type === "rotate") {
+        for (let i = 0; i < preState.length; i++) {
+          const v0 = preState[i].verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
+          const v1 = postState[i].verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
+          const dx0 = v0[1][0] - v0[0][0], dy0 = v0[1][1] - v0[0][1];
+          const ex0 = v0[2][0] - v0[0][0], ey0 = v0[2][1] - v0[0][1];
+          const det0 = dx0 * ey0 - dy0 * ex0;
+          if (Math.abs(det0) < 1e-9) continue;
+          const dx1 = v1[1][0] - v1[0][0], dy1 = v1[1][1] - v1[0][1];
+          const ex1 = v1[2][0] - v1[0][0], ey1 = v1[2][1] - v1[0][1];
+          const aR = Math.round((dx1 * ey0 - ex1 * dy0) / det0) || 0;
+          const bR = Math.round((-dx1 * ex0 + ex1 * dx0) / det0) || 0;
+          const cR = Math.round((dy1 * ey0 - ey1 * dy0) / det0) || 0;
+          const dR = Math.round((-dy1 * ex0 + ey1 * dx0) / det0) || 0;
+          if (aR * dR - bR * cR === 1) {
+            const phiTotal = Math.atan2(cR, aR);
+            let sx0 = 0, sy0 = 0, cnt0 = 0, sx1 = 0, sy1 = 0, cnt1 = 0;
+            for (let j = 0; j < preState.length; j++) {
+              for (let k = 0; k < 3; k++) {
+                sx0 += gxFn(preState[j].verts_2x[k][0]);
+                sy0 += gyFn(preState[j].verts_2x[k][1]);
+                cnt0 += 1;
+              }
+            }
+            for (let j = 0; j < postState.length; j++) {
+              for (let k = 0; k < 3; k++) {
+                sx1 += gxFn(postState[j].verts_2x[k][0]);
+                sy1 += gyFn(postState[j].verts_2x[k][1]);
+                cnt1 += 1;
+              }
+            }
+            rotInfo = [
+              phiTotal,
+              [sx0 / Math.max(1, cnt0), sy0 / Math.max(1, cnt0)],
+              [sx1 / Math.max(1, cnt1), sy1 / Math.max(1, cnt1)],
+            ];
+          }
+          break;
+        }
+      }
+
+      const flatTris = [];
+      const flatVTo3d = new Map();
+      const usePostFlat = Boolean(step && step.fold_type === "turn_over" && t >= 0.5);
+      for (let i = 0; i < preState.length; i++) {
+        const tsPre = preState[i];
+        const tid = tsPre.tri_id;
+        const vPreG = tsPre.verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
+        const e1x = vPreG[1][0] - vPreG[0][0], e1y = vPreG[1][1] - vPreG[0][1];
+        const e2x = vPreG[2][0] - vPreG[0][0], e2y = vPreG[2][1] - vPreG[0][1];
+        const pwz = e1x * e2y - e1y * e2x;
+        let rFl, zFl, v3;
+        if (step && step.fold_type === "rotate" && rotInfo !== null) {
+          const [phiTotal, cPre, cPost] = rotInfo;
+          rFl = (1.0 - s) * hPre[tid] + s * hPost[tid];
+          zFl = BASE_HOVER_3D + rFl * LAYER_STEP_3D;
+          const phiS = phiTotal * s;
+          const cpR = Math.cos(phiS), spR = Math.sin(phiS);
+          const cxS = (1.0 - s) * cPre[0] + s * cPost[0];
+          const cyS = (1.0 - s) * cPre[1] + s * cPost[1];
+          v3 = vPreG.map(([px0, py0]) => [
+            cxS + (px0 - cPre[0]) * cpR - (py0 - cPre[1]) * spR,
+            cyS + (px0 - cPre[0]) * spR + (py0 - cPre[1]) * cpR,
+            zFl,
+          ]);
+        } else {
+          const usePost = usePostFlat || Boolean(step && step.fold_type === "rotate" && t >= 0.5);
+          const tsSrc = usePost ? postState[tid] : tsPre;
+          rFl = usePost ? hPost[tid] : hPre[tid];
+          zFl = BASE_HOVER_3D + rFl * LAYER_STEP_3D;
+          v3 = tsSrc.verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy), zFl]);
+        }
+        for (let k = 0; k < 3; k++) {
+          const p3 = v3[k];
+          const vk = `${Math.round(p3[0] * 4)},${Math.round(p3[1] * 4)}`;
+          const prev = flatVTo3d.get(vk);
+          if (!prev || p3[2] > prev[2]) flatVTo3d.set(vk, p3);
+        }
+        flatTris.push({
+          tri_id: tid,
+          verts3d: v3,
+          uv2x: step0[tid].verts_2x,
+          preNz: nzPreFn(tsPre),
+          preWindingZ: pwz,
+          isMoving: false,
+          isLiftedPocket: false,
+          borderEdges: edgeFlags[tid],
+          drawPass: 1,
+          stackRank: rFl,
+          planeNormal: [0.0, 0.0, 1.0],
+          planeOffset: zFl,
+          rigidFaceId: null,
+        });
+      }
+      const flatCreases = [];
+      if (step && step.fold_type === "precrease" && Array.isArray(step.crease_segments)) {
+        for (let i = 0; i < step.crease_segments.length; i++) {
+          const [[ax0, ay0], [bx0, by0], pol0] = step.crease_segments[i];
+          const ax = undersideView ? (n - Number(ax0)) : Number(ax0);
+          const bx = undersideView ? (n - Number(bx0)) : Number(bx0);
+          const ay = Number(ay0);
+          const by = Number(by0);
+          const pol = undersideView ? (pol0 === "M" ? "V" : "M") : pol0;
+          const za = (flatVTo3d.get(`${Math.round(ax * 4)},${Math.round(ay * 4)}`)?.[2] ?? BASE_HOVER_3D) + 0.03;
+          const zb = (flatVTo3d.get(`${Math.round(bx * 4)},${Math.round(by * 4)}`)?.[2] ?? BASE_HOVER_3D) + 0.03;
+          flatCreases.push([[ax, ay, za], [bx, by, zb], pol]);
+        }
+      }
+      let fMinX = Infinity, fMaxX = -Infinity, fMinY = Infinity, fMaxY = -Infinity;
+      for (let i = 0; i < preState.length; i++) {
+        for (const stItem of [preState[i], postState[i]]) {
+          const vs = stItem.verts_2x;
+          for (let k = 0; k < 3; k++) {
+            const x = gxFn(vs[k][0]), y = gyFn(vs[k][1]);
+            if (x < fMinX) fMinX = x;
+            if (x > fMaxX) fMaxX = x;
+            if (y < fMinY) fMinY = y;
+            if (y > fMaxY) fMaxY = y;
+          }
+        }
+      }
+      if (!Number.isFinite(fMinX)) {
+        fMinX = 0; fMaxX = n; fMinY = 0; fMaxY = n;
+      }
+      const padMinX = Math.max(0.0, fMinX - 0.55);
+      const padMaxX = Math.min(n, fMaxX + 0.55);
+      const padMinY = Math.max(0.0, fMinY - 0.55);
+      const padMaxY = Math.min(n, fMaxY + 0.55);
+      return {
+        tris: flatTris,
+        creases3d: flatCreases,
+        motionArc3d: null,
+        liftArrow3d: null,
+        azimuthDeg: -26.0,
+        elevationDeg: 38.0,
+        gridSize: n,
+        subgrid,
+        foldsUnder: undersideView,
+        step,
+        stepVis,
+        t,
+        isAction: false,
+        fitBounds: [padMinX, padMaxX, padMinY, padMaxY, 1.2],
+        coarseFaceTris: null,
+      };
+    }
     const layerStep = (!isAction || isHingedFold)
       ? LAYER_STEP_3D
       : (0.032 + (0.14 * sinT) / Math.max(1.0, Math.min(maxZAll, 4.0)));
@@ -1877,28 +2054,39 @@
         const rXs = anchorXs.map((qx) => Math.round(qx * 1000) / 1000);
         const rYs = anchorYs.map((qy) => Math.round(qy * 1000) / 1000);
         const countsY = new Map();
-        let bestY = rYs[0], cntY = -1;
         for (let j = 0; j < rYs.length; j++) {
-          const c = (countsY.get(rYs[j]) || 0) + 1;
-          countsY.set(rYs[j], c);
-          if (c > cntY) { cntY = c; bestY = rYs[j]; }
+          countsY.set(rYs[j], (countsY.get(rYs[j]) || 0) + 1);
+        }
+        const sortedYs = Array.from(countsY.keys()).sort((a, b) => a - b);
+        let bestY = sortedYs[0], cntY = -1;
+        for (let j = 0; j < sortedYs.length; j++) {
+          const c = countsY.get(sortedYs[j]);
+          if (c > cntY) { cntY = c; bestY = sortedYs[j]; }
         }
         const countsX = new Map();
-        let bestX = rXs[0], cntX = -1;
         for (let j = 0; j < rXs.length; j++) {
-          const c = (countsX.get(rXs[j]) || 0) + 1;
-          countsX.set(rXs[j], c);
-          if (c > cntX) { cntX = c; bestX = rXs[j]; }
+          countsX.set(rXs[j], (countsX.get(rXs[j]) || 0) + 1);
+        }
+        const sortedXs = Array.from(countsX.keys()).sort((a, b) => a - b);
+        let bestX = sortedXs[0], cntX = -1;
+        for (let j = 0; j < sortedXs.length; j++) {
+          const c = countsX.get(sortedXs[j]);
+          if (c > cntX) { cntX = c; bestX = sortedXs[j]; }
         }
         let bestDiag = null;
         for (const sgn of [1, -1]) {
           const counts = new Map();
           for (let j = 0; j < rXs.length; j++) {
             const cv = Math.round((rXs[j] + sgn * rYs[j]) * 1000) / 1000;
-            const cnt = (counts.get(cv) || 0) + 1;
-            counts.set(cv, cnt);
-            if (!bestDiag || cnt > bestDiag.cnt) bestDiag = { cnt, cVal: cv, sgn };
+            counts.set(cv, (counts.get(cv) || 0) + 1);
           }
+          const sortedCs = Array.from(counts.keys()).sort((a, b) => a - b);
+          let cMode = sortedCs[0], cntMode = -1;
+          for (let j = 0; j < sortedCs.length; j++) {
+            const c = counts.get(sortedCs[j]);
+            if (c > cntMode) { cntMode = c; cMode = sortedCs[j]; }
+          }
+          if (!bestDiag || cntMode > bestDiag.cnt) bestDiag = { cnt: cntMode, cVal: cMode, sgn };
         }
         if (bestDiag && bestDiag.cnt > Math.max(cntY, cntX) && bestDiag.cnt >= 3) {
           liftedAnchorLine = [[bestDiag.cVal, 0.0], [bestDiag.cVal - bestDiag.sgn * 1.0, 1.0]];
@@ -1913,7 +2101,7 @@
             liftedAnchorEdge = ["H", bestY];
           } else if (spanX <= spanY * 0.35) {
             liftedAnchorEdge = ["V", bestX];
-          } else if (bestDiag && bestDiag.cnt >= 3) {
+          } else if (bestDiag && bestDiag.cnt >= 2) {
             liftedAnchorLine = [[bestDiag.cVal, 0.0], [bestDiag.cVal - bestDiag.sgn * 1.0, 1.0]];
           }
         }
@@ -2105,9 +2293,13 @@
           const dAnchor = akind === "H" ? Math.abs(py - aval) : Math.abs(px - aval);
           const sdistH = projectPtToLine2D(px, py, ha, hb)[2];
           let mouthBias;
-          if (pinDist !== null && pinDist > 1e-6) {
-            const uPin = Math.max(0.0, 1.0 - Math.abs(sdistH) / pinDist);
-            mouthBias = uPin * uPin * (3.0 - 2.0 * uPin);
+          if (pinDist !== null) {
+            if (pinDist > 1e-6) {
+              const uPin = Math.max(0.0, 1.0 - Math.abs(sdistH) / pinDist);
+              mouthBias = uPin * uPin * (3.0 - 2.0 * uPin);
+            } else {
+              mouthBias = 0.0;
+            }
           } else {
             mouthBias = Math.max(0.35, 1.0 - 0.55 * (Math.abs(sdistH) / peelMaxDist));
           }
@@ -2116,9 +2308,13 @@
           const dAnchor = Math.abs(projectPtToLine2D(px, py, liftedAnchorLine[0], liftedAnchorLine[1])[2]);
           const sdistH = projectPtToLine2D(px, py, ha, hb)[2];
           let mouthBias;
-          if (pinDist !== null && pinDist > 1e-6) {
-            const uPin = Math.max(0.0, 1.0 - Math.abs(sdistH) / pinDist);
-            mouthBias = uPin * uPin * (3.0 - 2.0 * uPin);
+          if (pinDist !== null) {
+            if (pinDist > 1e-6) {
+              const uPin = Math.max(0.0, 1.0 - Math.abs(sdistH) / pinDist);
+              mouthBias = uPin * uPin * (3.0 - 2.0 * uPin);
+            } else {
+              mouthBias = 0.0;
+            }
           } else {
             mouthBias = Math.max(0.35, 1.0 - 0.55 * (Math.abs(sdistH) / peelMaxDist));
           }
@@ -2326,11 +2522,12 @@
     }
 
     const tris = [];
+    const preV2dAll = [];
     const liftPts = [];
     const preVTo3d = new Map();
     const mov3dPts = mcResult ? mcResult.movPts.slice() : [];
     const tuckZonePts = [];
-    const isFlat = !isAction || sinT < 1e-4;
+    const isFlat = sinT < 1e-4;
 
     for (let i = 0; i < preState.length; i++) {
       const tsPre = preState[i];
@@ -2340,6 +2537,7 @@
       const isLifted = swingsUp && (liftedPocketSet.has(tid) || isInnerPocket);
 
       const vPreG = tsPre.verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
+      preV2dAll.push(vPreG);
       const e1x = vPreG[1][0] - vPreG[0][0], e1y = vPreG[1][1] - vPreG[0][1];
       const e2x = vPreG[2][0] - vPreG[0][0], e2y = vPreG[2][1] - vPreG[0][1];
       const preWindingZ = e1x * e2y - e1y * e2x;
@@ -2355,24 +2553,29 @@
       let planeOffset = null;
       let rigidFaceId = null;
 
-      if (!isAction) {
-        const zFlat = layerZ(zp);
-        verts3d = vPreG.map(([px, py]) => [px, py, zFlat]);
-        drawPass = 1;
-        stackRank = zp;
-        planeNormal = [0.0, 0.0, 1.0];
-        planeOffset = zFlat;
-      } else if (isHingedFold && hinge !== null) {
+      if (isHingedFold && hinge !== null) {
         const [ha, hb] = hinge;
         if (swingsUp && isInnerPocket && pocketCorner2d !== null && liftedAnchorEdge !== null) {
           const [akind, aval] = liftedAnchorEdge;
           const pc = [pocketCorner2d[0], pocketCorner2d[1], restZ(zp, zq)];
+          const dhx = hb[0] - ha[0], dhy = hb[1] - ha[1];
           for (let k = 0; k < 3; k++) {
             const [px, py] = vPreG[k];
-            const projH = projectPtToLine2D(px, py, ha, hb);
-            const pLift = evalLiftedPt(projH[0], projH[1], zp, zq);
-            const ax = akind === "H" ? px : aval;
-            const ay = akind === "H" ? aval : py;
+            let hx, hy, ax, ay;
+            if (akind === "H") {
+              const slope = dhx / dhy;
+              hx = pc[0] + (py - pc[1]) * slope;
+              hy = py;
+              ax = px - (py - aval) * slope;
+              ay = aval;
+            } else {
+              const slope = dhy / dhx;
+              hx = px;
+              hy = pc[1] + (px - pc[0]) * slope;
+              ax = aval;
+              ay = py - (px - aval) * slope;
+            }
+            const pLift = evalLiftedPt(hx, hy, zp, zq);
             const pMov = evalMovingPtSingle(ax, ay, zp, zq);
             verts3d.push([
               pMov[0] + pLift[0] - pc[0],
@@ -2400,7 +2603,7 @@
               planeNormal = [0.0, 0.0, 1.0];
               planeOffset = layerZ(stackRank);
             } else {
-              stackRank = dt;
+              stackRank = cosThH >= 0.0 ? dt : -dt;
               const touchesHinge = vPreG.some(
                 ([px, py]) => Math.abs(projectPtToLine2D(px, py, ha, hb)[2]) < 1e-6
               );
@@ -2521,21 +2724,38 @@
     }
 
     const mapCreasePt = (gx, gy) => {
-      const vk = `${Math.round(gx * 4)},${Math.round(gy * 4)}`;
-      const exact = preVTo3d.get(vk);
-      if (exact) {
-        const p = exact[2];
-        return [p[0], p[1], p[2] + 0.03];
+      if (Math.abs(gx * 4 - Math.round(gx * 4)) < 1e-4 && Math.abs(gy * 4 - Math.round(gy * 4)) < 1e-4) {
+        const vk = `${Math.round(gx * 4)},${Math.round(gy * 4)}`;
+        const exact = preVTo3d.get(vk);
+        if (exact) {
+          const p = exact[2];
+          return [p[0], p[1], p[2] + 0.03];
+        }
       }
       let bestP = null;
-      let bestD2 = 0.35 * 0.35;
-      preVTo3d.forEach(([kx, ky, p3]) => {
-        const d2 = (kx - gx) * (kx - gx) + (ky - gy) * (ky - gy);
-        if (d2 < bestD2) {
-          bestD2 = d2;
-          bestP = p3;
+      for (let i = 0; i < tris.length; i++) {
+        const p0 = preV2dAll[i][0], p1 = preV2dAll[i][1], p2 = preV2dAll[i][2];
+        const d0x = p1[0] - p0[0], d0y = p1[1] - p0[1];
+        const d1x = p2[0] - p0[0], d1y = p2[1] - p0[1];
+        const d2x = gx - p0[0], d2y = gy - p0[1];
+        const denom = d0x * d1y - d1x * d0y;
+        if (Math.abs(denom) < 1e-9) continue;
+        const u = (d2x * d1y - d1x * d2y) / denom;
+        const v = (d0x * d2y - d2x * d0y) / denom;
+        const w = 1.0 - u - v;
+        if (
+          u >= -1e-5 && v >= -1e-5 && w >= -1e-5 &&
+          u <= 1.0 + 1e-5 && v <= 1.0 + 1e-5 && w <= 1.0 + 1e-5
+        ) {
+          const q0 = tris[i].verts3d[0], q1 = tris[i].verts3d[1], q2 = tris[i].verts3d[2];
+          const px3 = w * q0[0] + u * q1[0] + v * q2[0];
+          const py3 = w * q0[1] + u * q1[1] + v * q2[1];
+          const pz3 = w * q0[2] + u * q1[2] + v * q2[2];
+          if (bestP === null || pz3 > bestP[2]) {
+            bestP = [px3, py3, pz3];
+          }
         }
-      });
+      }
       return bestP ? [bestP[0], bestP[1], bestP[2] + 0.03] : null;
     };
 
@@ -2673,9 +2893,15 @@
           tz = tuckZonePts.reduce((acc, p) => acc + p[2], 0) / tuckZonePts.length;
           const nearMov = mov3dPts.filter((p) => Math.abs(p[1] - ty) < 1.2);
           const srcPool = nearMov.length > 0 ? nearMov : mov3dPts;
-          sx0 = srcPool.reduce((acc, p) => acc + p[0], 0) / srcPool.length;
-          sy0 = srcPool.reduce((acc, p) => acc + p[1], 0) / srcPool.length;
-          sz0 = srcPool.reduce((acc, p) => acc + p[2], 0) / srcPool.length + 0.12;
+          if (srcPool.length > 0) {
+            sx0 = srcPool.reduce((acc, p) => acc + p[0], 0) / srcPool.length;
+            sy0 = srcPool.reduce((acc, p) => acc + p[1], 0) / srcPool.length;
+            sz0 = srcPool.reduce((acc, p) => acc + p[2], 0) / srcPool.length + 0.12;
+          } else {
+            sx0 = preCx;
+            sy0 = preCy;
+            sz0 = baseHover + 0.2;
+          }
         } else {
           tx = postCx;
           ty = postCy;
@@ -2921,181 +3147,18 @@
     return vDot3(vSub3(p0, cam.pos), n) / denom;
   }
 
-  function triOverlapCentroidAndArea2DJS(sA, sB) {
-    const areaA = (sA[1][0] - sA[0][0]) * (sA[2][1] - sA[0][1]) - (sA[2][0] - sA[0][0]) * (sA[1][1] - sA[0][1]);
-    const areaB = (sB[1][0] - sB[0][0]) * (sB[2][1] - sB[0][1]) - (sB[2][0] - sB[0][0]) * (sB[1][1] - sB[0][1]);
-    if (Math.abs(areaA) < 0.35 || Math.abs(areaB) < 0.35) return null;
-    let poly = [[sA[0][0], sA[0][1]], [sA[1][0], sA[1][1]], [sA[2][0], sA[2][1]]];
-    if (areaA < 0.0) poly = [poly[0], poly[2], poly[1]];
-    let clip = [[sB[0][0], sB[0][1]], [sB[1][0], sB[1][1]], [sB[2][0], sB[2][1]]];
-    if (areaB < 0.0) clip = [clip[0], clip[2], clip[1]];
-    for (let k = 0; k < 3; k++) {
-      poly = clipPolyHalfplane2DJS(poly, clip[k], clip[(k + 1) % 3]);
-      if (poly.length < 3) return null;
-    }
-    let area2 = 0.0;
-    let cx = 0.0;
-    let cy = 0.0;
-    for (let k = 0; k < poly.length; k++) {
-      const p0 = poly[k];
-      const p1 = poly[(k + 1) % poly.length];
-      const cr = p0[0] * p1[1] - p1[0] * p0[1];
-      area2 += cr;
-      cx += (p0[0] + p1[0]) * cr;
-      cy += (p0[1] + p1[1]) * cr;
-    }
-    if (Math.abs(area2) < 1.0) return null;
-    return [cx / (3.0 * area2), cy / (3.0 * area2), 0.5 * Math.abs(area2)];
-  }
-
   function sortSceneTrisJS(scene, cam) {
     const m = scene.tris.length;
     if (m === 0) return [];
     const round6 = (v) => Math.round(v * 1e6) / 1e6;
 
-    if (Array.isArray(scene.coarseFaceTris) && scene.coarseFaceTris.length > 0) {
-      const ctProj = [];
-      const fDsum = new Map();
-      const fDcnt = new Map();
-      let maxFi = -1;
-      for (let i = 0; i < scene.coarseFaceTris.length; i++) {
-        const [fi, p0, p1, p2] = scene.coarseFaceTris[i];
-        if (fi > maxFi) maxFi = fi;
-        const s0 = cam.project(p0);
-        const s1 = cam.project(p1);
-        const s2 = cam.project(p2);
-        const cen = [
-          (p0[0] + p1[0] + p2[0]) / 3.0,
-          (p0[1] + p1[1] + p2[1]) / 3.0,
-          (p0[2] + p1[2] + p2[2]) / 3.0,
-        ];
-        const cd = vDot3(vSub3(cen, cam.pos), cam.fwd);
-        fDsum.set(fi, (fDsum.get(fi) || 0.0) + cd);
-        fDcnt.set(fi, (fDcnt.get(fi) || 0) + 1);
-        const minX = Math.min(s0[0], s1[0], s2[0]);
-        const maxX = Math.max(s0[0], s1[0], s2[0]);
-        const minY = Math.min(s0[1], s1[1], s2[1]);
-        const maxY = Math.max(s0[1], s1[1], s2[1]);
-        ctProj.push([fi, [p0, p1, p2], [s0, s1, s2], minX, maxX, minY, maxY]);
-      }
-
-      const nf = maxFi + 1;
-      const fAvgD = new Float64Array(nf);
-      for (let fi = 0; fi < nf; fi++) {
-        const cnt = fDcnt.get(fi) || 0;
-        fAvgD[fi] = cnt > 0 ? fDsum.get(fi) / cnt : 0.0;
-      }
-
-      const rayDepthPts = (pts, px, py) => {
-        const [q0, q1, q2] = pts;
-        const nrm = vCross3(vSub3(q1, q0), vSub3(q2, q0));
-        if (vDot3(nrm, nrm) < 1e-18) return null;
-        const u = (px - cam.cx) / cam.focal;
-        const v = (cam.cy - py) / cam.focal;
-        const ray = [
-          cam.fwd[0] + u * cam.right[0] + v * cam.up[0],
-          cam.fwd[1] + u * cam.right[1] + v * cam.up[1],
-          cam.fwd[2] + u * cam.right[2] + v * cam.up[2],
-        ];
-        const denom = vDot3(ray, nrm);
-        if (Math.abs(denom) < 1e-9) return null;
-        return vDot3(vSub3(q0, cam.pos), nrm) / denom;
-      };
-
-      const wMat = Array.from({ length: nf }, () => new Float64Array(nf));
-      const mC = ctProj.length;
-      for (let i = 0; i < mC; i++) {
-        const [fi, ptsI, sI, x0i, x1i, y0i, y1i] = ctProj[i];
-        for (let j = i + 1; j < mC; j++) {
-          const [fj, ptsJ, sJ, x0j, x1j, y0j, y1j] = ctProj[j];
-          if (fi === fj) continue;
-          if (x1i <= x0j + 0.5 || x1j <= x0i + 0.5 || y1i <= y0j + 0.5 || y1j <= y0i + 0.5) continue;
-          const ov = triOverlapCentroidAndArea2DJS(sI, sJ);
-          if (!ov || ov[2] < 2.0) continue;
-          const di = rayDepthPts(ptsI, ov[0], ov[1]);
-          const dj = rayDepthPts(ptsJ, ov[0], ov[1]);
-          if (di === null || dj === null || Math.abs(di - dj) <= 1e-4) continue;
-          if (di > dj) wMat[fi][fj] += ov[2];
-          else wMat[fj][fi] += ov[2];
-        }
-      }
-
-      const net = Array.from({ length: nf }, () => new Float64Array(nf));
-      for (let i = 0; i < nf; i++) {
-        for (let j = i + 1; j < nf; j++) {
-          const diff = wMat[i][j] - wMat[j][i];
-          if (diff > 1.0) net[i][j] = diff;
-          else if (diff < -1.0) net[j][i] = -diff;
-        }
-      }
-
-      const rem = new Set();
-      for (let f = 0; f < nf; f++) rem.add(f);
-      const faceRank = new Int32Array(nf);
-      let rk = 0;
-      while (rem.size > 0) {
-        let bestF = -1;
-        let bestIn = Infinity;
-        let bestNegD = Infinity;
-        for (let f = 0; f < nf; f++) {
-          if (!rem.has(f)) continue;
-          let rawIncoming = 0.0;
-          for (let u = 0; u < nf; u++) {
-            if (rem.has(u)) rawIncoming += net[u][f];
-          }
-          const incoming = round6(rawIncoming);
-          const negD = -round6(fAvgD[f]);
-          if (
-            incoming < bestIn ||
-            (incoming === bestIn && (negD < bestNegD || (negD === bestNegD && f < bestF)))
-          ) {
-            bestF = f;
-            bestIn = incoming;
-            bestNegD = negD;
-          }
-        }
-        faceRank[bestF] = rk++;
-        rem.delete(bestF);
-      }
-
-      const dagItems = new Array(m);
-      for (let i = 0; i < m; i++) {
-        const tri = scene.tris[i];
-        const [p0, p1, p2] = tri.verts3d;
-        const s0 = cam.project(p0);
-        const s1 = cam.project(p1);
-        const s2 = cam.project(p2);
-        const centroid = [
-          (p0[0] + p1[0] + p2[0]) / 3.0,
-          (p0[1] + p1[1] + p2[1]) / 3.0,
-          (p0[2] + p1[2] + p2[2]) / 3.0,
-        ];
-        const camDepth = vDot3(vSub3(centroid, cam.pos), cam.fwd);
-        const fr = (tri.rigidFaceId !== null && tri.rigidFaceId !== undefined)
-          ? faceRank[tri.rigidFaceId]
-          : 0;
-        dagItems[i] = {
-          tri,
-          s0,
-          s1,
-          s2,
-          screenPts: [s0, s1, s2],
-          centroid,
-          camDepth,
-          layerKey: 0.0,
-          _fr: fr,
-          _negCamDepthR: -round6(camDepth),
-          _stackRankR: round6(tri.stackRank),
-        };
-      }
-      dagItems.sort((A, B) => {
-        if (A._fr !== B._fr) return A._fr - B._fr;
-        if (A._negCamDepthR !== B._negCamDepthR) return A._negCamDepthR - B._negCamDepthR;
-        if (A._stackRankR !== B._stackRankR) return A._stackRankR - B._stackRankR;
-        return A.tri.tri_id - B.tri.tri_id;
-      });
-      return dagItems;
-    }
+    const [camPx, camPy, camPz] = cam.pos;
+    const [camFx, camFy, camFz] = cam.fwd;
+    const [camRx, camRy, camRz] = cam.right;
+    const [camUx, camUy, camUz] = cam.up;
+    const camFocal = cam.focal;
+    const camCx = cam.cx;
+    const camCy = cam.cy;
 
     const rawItems = new Array(m);
     for (let i = 0; i < m; i++) {
@@ -3109,19 +3172,28 @@
         (p0[1] + p1[1] + p2[1]) / 3.0,
         (p0[2] + p1[2] + p2[2]) / 3.0,
       ];
-      const camDepth = vDot3(vSub3(centroid, cam.pos), cam.fwd);
-      const euclidDist = Math.hypot(
-        centroid[0] - cam.pos[0],
-        centroid[1] - cam.pos[1],
-        centroid[2] - cam.pos[2]
-      );
+      const dxC = centroid[0] - camPx;
+      const dyC = centroid[1] - camPy;
+      const dzC = centroid[2] - camPz;
+      const camDepth = dxC * camFx + dyC * camFy + dzC * camFz;
+      const euclidDist = Math.sqrt(dxC * dxC + dyC * dyC + dzC * dzC);
       let layerKey = 0.0;
       if (tri.drawPass === 4 && tri.isLiftedPocket) {
         layerKey = round6(tri.stackRank);
       } else if (tri.planeNormal !== null) {
         const nrm = tri.planeNormal;
-        const viewSign = vDot3(nrm, vSub3(cam.pos, centroid)) >= 0.0 ? 1.0 : -1.0;
-        const rawOff = tri.planeOffset !== null ? tri.planeOffset : vDot3(centroid, nrm);
+        const viewSign =
+          (
+            (camPx - centroid[0]) * nrm[0] +
+            (camPy - centroid[1]) * nrm[1] +
+            (camPz - centroid[2]) * nrm[2]
+          ) >= 0.0
+            ? 1.0
+            : -1.0;
+        const rawOff =
+          tri.planeOffset !== null
+            ? tri.planeOffset
+            : (centroid[0] * nrm[0] + centroid[1] * nrm[1] + centroid[2] * nrm[2]);
         layerKey = round6(rawOff * viewSign);
       }
       rawItems[i] = {
@@ -3147,89 +3219,307 @@
     });
     if (m === 1) return rawItems;
 
-    const bboxes = new Array(m);
+    const x0Arr = new Float64Array(m);
+    const x1Arr = new Float64Array(m);
+    const y0Arr = new Float64Array(m);
+    const y1Arr = new Float64Array(m);
+    const triOk = new Uint8Array(m);
+    const sx0Arr = new Float64Array(m);
+    const sy0Arr = new Float64Array(m);
+    const sx1Arr = new Float64Array(m);
+    const sy1Arr = new Float64Array(m);
+    const sx2Arr = new Float64Array(m);
+    const sy2Arr = new Float64Array(m);
+    const pnxArr = new Float64Array(m);
+    const pnyArr = new Float64Array(m);
+    const pnzArr = new Float64Array(m);
+    const pnumArr = new Float64Array(m);
+    const planeOk = new Uint8Array(m);
+    const isFlatZ = new Uint8Array(m);
+    const flatZ = new Float64Array(m);
+
+    let gx0 = Infinity;
+    let gx1 = -Infinity;
+    let gy0 = Infinity;
+    let gy1 = -Infinity;
+
     for (let i = 0; i < m; i++) {
-      const [s0, s1, s2] = rawItems[i].screenPts;
-      bboxes[i] = [
-        Math.min(s0[0], s1[0], s2[0]),
-        Math.max(s0[0], s1[0], s2[0]),
-        Math.min(s0[1], s1[1], s2[1]),
-        Math.max(s0[1], s1[1], s2[1]),
-      ];
+      const item = rawItems[i];
+      const tri = item.tri;
+      const [s0, s1, s2] = item.screenPts;
+      const x0 = Math.min(s0[0], s1[0], s2[0]);
+      const x1 = Math.max(s0[0], s1[0], s2[0]);
+      const y0 = Math.min(s0[1], s1[1], s2[1]);
+      const y1 = Math.max(s0[1], s1[1], s2[1]);
+      x0Arr[i] = x0;
+      x1Arr[i] = x1;
+      y0Arr[i] = y0;
+      y1Arr[i] = y1;
+
+      const area = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
+      if (Math.abs(area) >= MIN_TRI_AREA2_OVERLAP) {
+        triOk[i] = 1;
+        if (x0 < gx0) gx0 = x0;
+        if (x1 > gx1) gx1 = x1;
+        if (y0 < gy0) gy0 = y0;
+        if (y1 > gy1) gy1 = y1;
+        sx0Arr[i] = s0[0];
+        sy0Arr[i] = s0[1];
+        if (area >= 0.0) {
+          sx1Arr[i] = s1[0];
+          sy1Arr[i] = s1[1];
+          sx2Arr[i] = s2[0];
+          sy2Arr[i] = s2[1];
+        } else {
+          sx1Arr[i] = s2[0];
+          sy1Arr[i] = s2[1];
+          sx2Arr[i] = s1[0];
+          sy2Arr[i] = s1[1];
+        }
+      }
+
+      const [p0, p1, p2] = tri.verts3d;
+      const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+      const e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      if (nx * nx + ny * ny + nz * nz >= 1e-18) {
+        planeOk[i] = 1;
+        pnxArr[i] = nx;
+        pnyArr[i] = ny;
+        pnzArr[i] = nz;
+        pnumArr[i] = (p0[0] - camPx) * nx + (p0[1] - camPy) * ny + (p0[2] - camPz) * nz;
+      }
+
+      if (
+        tri.drawPass === 1 &&
+        tri.planeNormal !== null &&
+        tri.planeNormal[0] === 0.0 &&
+        tri.planeNormal[1] === 0.0 &&
+        tri.planeNormal[2] === 1.0 &&
+        tri.planeOffset !== null &&
+        tri.planeOffset !== undefined &&
+        Math.abs(p0[2] - tri.planeOffset) < 1e-9 &&
+        Math.abs(p1[2] - tri.planeOffset) < 1e-9 &&
+        Math.abs(p2[2] - tri.planeOffset) < 1e-9
+      ) {
+        isFlatZ[i] = 1;
+        flatZ[i] = tri.planeOffset;
+      }
     }
 
-    const xOrder = Array.from({ length: m }, (_, i) => i).sort(
-      (a, b) => (bboxes[a][0] - bboxes[b][0]) || (a - b)
-    );
     const adj = Array.from({ length: m }, () => []);
-
-    for (let posA = 0; posA < m; posA++) {
-      const i = xOrder[posA];
-      const [x0i, x1i, y0i, y1i] = bboxes[i];
-      for (let posB = posA + 1; posB < m; posB++) {
-        const j = xOrder[posB];
-        const [x0j, x1j, y0j, y1j] = bboxes[j];
-        if (x0j >= x1i - BBOX_OVERLAP_PAD) break;
-        if (
-          x1j <= x0i + BBOX_OVERLAP_PAD ||
-          y1i <= y0j + BBOX_OVERLAP_PAD ||
-          y1j <= y0i + BBOX_OVERLAP_PAD
-        ) {
-          continue;
-        }
-        const u = i < j ? i : j;
-        const v = i < j ? j : i;
-        const itemU = rawItems[u];
-        const itemV = rawItems[v];
-        const ov = triOverlapCentroid2DJS(itemU.screenPts, itemV.screenPts);
-        if (ov === null) continue;
-        const triU = itemU.tri;
-        const triV = itemV.tri;
-        const du = rayDepthAtScreenPtJS(triU, ov[0], ov[1], cam);
-        const dv = rayDepthAtScreenPtJS(triV, ov[0], ov[1], cam);
-        if (du !== null && dv !== null && du > 0.0 && dv > 0.0 && Math.abs(du - dv) > OVERLAP_DEPTH_EPS) {
-          const far = du > dv ? u : v;
-          const near = du > dv ? v : u;
-          adj[far].push(near);
-        } else if (
-          triU.planeNormal !== null &&
-          triV.planeNormal !== null &&
-          Math.abs(vDot3(triU.planeNormal, triV.planeNormal)) > COPLANAR_NORMAL_DOT
-        ) {
-          const nRef = triU.planeNormal;
-          const ndot = vDot3(nRef, triV.planeNormal);
-          const mid = [
-            0.5 * (itemU.centroid[0] + itemV.centroid[0]),
-            0.5 * (itemU.centroid[1] + itemV.centroid[1]),
-            0.5 * (itemU.centroid[2] + itemV.centroid[2]),
-          ];
-          const vsgn = vDot3(nRef, vSub3(cam.pos, mid));
-          const offDiff =
-            Math.abs(ndot) > 1.0 - 1e-6 && triU.planeOffset !== null && triV.planeOffset !== null
-              ? triU.planeOffset - (ndot >= 0.0 ? triV.planeOffset : -triV.planeOffset)
-              : vDot3(vSub3(itemU.centroid, itemV.centroid), nRef);
-          const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
-          if (Math.abs(dn) > 1e-6) {
-            const far = dn > 0.0 ? v : u;
-            const near = dn > 0.0 ? u : v;
-            adj[far].push(near);
-          } else if (triU.drawPass !== triV.drawPass) {
-            const lo = triU.drawPass < triV.drawPass ? u : v;
-            const hi = triU.drawPass < triV.drawPass ? v : u;
-            adj[lo].push(hi);
-          } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-            const lo = triU.stackRank < triV.stackRank ? u : v;
-            const hi = triU.stackRank < triV.stackRank ? v : u;
-            adj[lo].push(hi);
+    if (gx0 < Infinity) {
+      const invGw = 16.0 / Math.max(1e-6, gx1 - gx0);
+      const invGh = 16.0 / Math.max(1e-6, gy1 - gy0);
+      const cx0Arr = new Int32Array(m);
+      const cy0Arr = new Int32Array(m);
+      const buckets = Array.from({ length: 256 }, () => []);
+      for (let i = 0; i < m; i++) {
+        if (!triOk[i]) continue;
+        const cx0 = Math.max(0, Math.min(15, Math.floor((x0Arr[i] - gx0) * invGw)));
+        const cx1 = Math.max(0, Math.min(15, Math.floor((x1Arr[i] - gx0) * invGw)));
+        const cy0 = Math.max(0, Math.min(15, Math.floor((y0Arr[i] - gy0) * invGh)));
+        const cy1 = Math.max(0, Math.min(15, Math.floor((y1Arr[i] - gy0) * invGh)));
+        cx0Arr[i] = cx0;
+        cy0Arr[i] = cy0;
+        for (let cy = cy0; cy <= cy1; cy++) {
+          const rowOff = cy * 16;
+          for (let cx = cx0; cx <= cx1; cx++) {
+            buckets[rowOff + cx].push(i);
           }
-        } else if (triU.drawPass !== triV.drawPass) {
-          const lo = triU.drawPass < triV.drawPass ? u : v;
-          const hi = triU.drawPass < triV.drawPass ? v : u;
-          adj[lo].push(hi);
-        } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-          const lo = triU.stackRank < triV.stackRank ? u : v;
-          const hi = triU.stackRank < triV.stackRank ? v : u;
-          adj[lo].push(hi);
+        }
+      }
+
+      const pxBuf0 = new Float64Array(8);
+      const pyBuf0 = new Float64Array(8);
+      const pxBuf1 = new Float64Array(8);
+      const pyBuf1 = new Float64Array(8);
+      const cbx = new Float64Array(3);
+      const cby = new Float64Array(3);
+
+      for (let cy = 0; cy < 16; cy++) {
+        const rowOff = cy * 16;
+        for (let cx = 0; cx < 16; cx++) {
+          const bkt = buckets[rowOff + cx];
+          const blen = bkt.length;
+          if (blen < 2) continue;
+          for (let ai = 0; ai < blen; ai++) {
+            const u = bkt[ai];
+            const ux0 = x0Arr[u];
+            const ux1 = x1Arr[u];
+            const uy0 = y0Arr[u];
+            const uy1 = y1Arr[u];
+            const ucx0 = cx0Arr[u];
+            const ucy0 = cy0Arr[u];
+            const triU = rawItems[u].tri;
+            const flatU = isFlatZ[u];
+            const fzU = flatZ[u];
+            for (let bi = ai + 1; bi < blen; bi++) {
+              const v = bkt[bi];
+              if ((cx0Arr[v] > ucx0 ? cx0Arr[v] : ucx0) !== cx) continue;
+              if ((cy0Arr[v] > ucy0 ? cy0Arr[v] : ucy0) !== cy) continue;
+              if (
+                ux1 <= x0Arr[v] + BBOX_OVERLAP_PAD ||
+                x1Arr[v] <= ux0 + BBOX_OVERLAP_PAD ||
+                uy1 <= y0Arr[v] + BBOX_OVERLAP_PAD ||
+                y1Arr[v] <= uy0 + BBOX_OVERLAP_PAD
+              ) {
+                continue;
+              }
+              const triV = rawItems[v].tri;
+              const flatBoth = flatU && isFlatZ[v];
+              if (flatBoth) {
+                if (
+                  Math.abs(fzU - flatZ[v]) <= 1e-6 &&
+                  Math.abs(triU.stackRank - triV.stackRank) <= 1e-6
+                ) {
+                  continue;
+                }
+              }
+
+              let pxA = pxBuf0, pyA = pyBuf0, pxB = pxBuf1, pyB = pyBuf1;
+              pxA[0] = sx0Arr[u];
+              pyA[0] = sy0Arr[u];
+              pxA[1] = sx1Arr[u];
+              pyA[1] = sy1Arr[u];
+              pxA[2] = sx2Arr[u];
+              pyA[2] = sy2Arr[u];
+              let nPts = 3;
+              cbx[0] = sx0Arr[v]; cby[0] = sy0Arr[v];
+              cbx[1] = sx1Arr[v]; cby[1] = sy1Arr[v];
+              cbx[2] = sx2Arr[v]; cby[2] = sy2Arr[v];
+
+              for (let k = 0; k < 3; k++) {
+                const axC = cbx[k], ayC = cby[k];
+                const kn = k === 2 ? 0 : k + 1;
+                const ex = cbx[kn] - axC;
+                const ey = cby[kn] - ayC;
+                let outN = 0;
+                for (let idxP = 0; idxP < nPts; idxP++) {
+                  const nxtP = idxP + 1 === nPts ? 0 : idxP + 1;
+                  const cxP = pxA[idxP], cyP = pyA[idxP];
+                  const nxP = pxA[nxtP], nyP = pyA[nxtP];
+                  const dCur = ex * (cyP - ayC) - ey * (cxP - axC);
+                  const dNxt = ex * (nyP - ayC) - ey * (nxP - axC);
+                  if (dCur >= -1e-9) {
+                    pxB[outN] = cxP;
+                    pyB[outN] = cyP;
+                    outN += 1;
+                    if (dNxt < -1e-9) {
+                      const tv = dCur / (dCur - dNxt);
+                      pxB[outN] = cxP + tv * (nxP - cxP);
+                      pyB[outN] = cyP + tv * (nyP - cyP);
+                      outN += 1;
+                    }
+                  } else if (dNxt >= -1e-9) {
+                    const tv = dCur / (dCur - dNxt);
+                    pxB[outN] = cxP + tv * (nxP - cxP);
+                    pyB[outN] = cyP + tv * (nyP - cyP);
+                    outN += 1;
+                  }
+                }
+                nPts = outN;
+                if (nPts < 3) break;
+                const tpx = pxA; pxA = pxB; pxB = tpx;
+                const tpy = pyA; pyA = pyB; pyB = tpy;
+              }
+              if (nPts < 3) continue;
+
+              let area2 = 0.0, ovCx = 0.0, ovCy = 0.0;
+              for (let idxP = 0; idxP < nPts; idxP++) {
+                const nxtP = idxP + 1 === nPts ? 0 : idxP + 1;
+                const px0 = pxA[idxP], py0 = pyA[idxP];
+                const px1 = pxA[nxtP], py1 = pyA[nxtP];
+                const cr = px0 * py1 - px1 * py0;
+                area2 += cr;
+                ovCx += (px0 + px1) * cr;
+                ovCy += (py0 + py1) * cr;
+              }
+              if (Math.abs(area2) < MIN_OVERLAP_AREA2) continue;
+
+              if (flatBoth) {
+                const fzV = flatZ[v];
+                const offDiff = fzU - fzV;
+                const vsgn = camPz - 0.5 * (fzU + fzV);
+                const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
+                if (Math.abs(dn) > 1e-6) {
+                  if (dn > 0.0) adj[v].push(u);
+                  else adj[u].push(v);
+                } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
+                  if (triU.stackRank < triV.stackRank) adj[u].push(v);
+                  else adj[v].push(u);
+                }
+                continue;
+              }
+
+              const ovX = ovCx / (3.0 * area2);
+              const ovY = ovCy / (3.0 * area2);
+              const rayU = (ovX - camCx) / camFocal;
+              const rayV = (camCy - ovY) / camFocal;
+              const rx = camFx + rayU * camRx + rayV * camUx;
+              const ry = camFy + rayU * camRy + rayV * camUy;
+              const rz = camFz + rayU * camRz + rayV * camUz;
+
+              let du = null;
+              if (planeOk[u]) {
+                const denU = rx * pnxArr[u] + ry * pnyArr[u] + rz * pnzArr[u];
+                if (Math.abs(denU) >= 1e-9) du = pnumArr[u] / denU;
+              }
+              let dv = null;
+              if (planeOk[v]) {
+                const denV = rx * pnxArr[v] + ry * pnyArr[v] + rz * pnzArr[v];
+                if (Math.abs(denV) >= 1e-9) dv = pnumArr[v] / denV;
+              }
+
+              if (du !== null && dv !== null && du > 0.0 && dv > 0.0 && Math.abs(du - dv) > OVERLAP_DEPTH_EPS) {
+                if (du > dv) adj[u].push(v);
+                else adj[v].push(u);
+              } else if (
+                triU.planeNormal !== null &&
+                triV.planeNormal !== null &&
+                Math.abs(
+                  triU.planeNormal[0] * triV.planeNormal[0] +
+                  triU.planeNormal[1] * triV.planeNormal[1] +
+                  triU.planeNormal[2] * triV.planeNormal[2]
+                ) > COPLANAR_NORMAL_DOT
+              ) {
+                const nRef = triU.planeNormal;
+                const ndot =
+                  nRef[0] * triV.planeNormal[0] +
+                  nRef[1] * triV.planeNormal[1] +
+                  nRef[2] * triV.planeNormal[2];
+                const cu = rawItems[u].centroid;
+                const cv = rawItems[v].centroid;
+                const mid0 = 0.5 * (cu[0] + cv[0]);
+                const mid1 = 0.5 * (cu[1] + cv[1]);
+                const mid2 = 0.5 * (cu[2] + cv[2]);
+                const vsgn = nRef[0] * (camPx - mid0) + nRef[1] * (camPy - mid1) + nRef[2] * (camPz - mid2);
+                const offDiff =
+                  Math.abs(ndot) > 1.0 - 1e-6 && triU.planeOffset !== null && triV.planeOffset !== null
+                    ? triU.planeOffset - (ndot >= 0.0 ? triV.planeOffset : -triV.planeOffset)
+                    : ((cu[0] - cv[0]) * nRef[0] + (cu[1] - cv[1]) * nRef[1] + (cu[2] - cv[2]) * nRef[2]);
+                const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
+                if (Math.abs(dn) > 1e-6) {
+                  if (dn > 0.0) adj[v].push(u);
+                  else adj[u].push(v);
+                } else if (triU.drawPass !== triV.drawPass) {
+                  if (triU.drawPass < triV.drawPass) adj[u].push(v);
+                  else adj[v].push(u);
+                } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
+                  if (triU.stackRank < triV.stackRank) adj[u].push(v);
+                  else adj[v].push(u);
+                }
+              } else if (triU.drawPass !== triV.drawPass) {
+                if (triU.drawPass < triV.drawPass) adj[u].push(v);
+                else adj[v].push(u);
+              } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
+                if (triU.stackRank < triV.stackRank) adj[u].push(v);
+                else adj[v].push(u);
+              }
+            }
+          }
         }
       }
     }
@@ -5014,13 +5304,75 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     ctx.restore();
   }
 
+  let _cachedScene3D = null;
+  let _rafSimRenderId = 0;
+
+  function scheduleRenderSimulatorCanvas() {
+    if (typeof requestAnimationFrame !== "function") {
+      renderSimulatorCanvas();
+      return;
+    }
+    if (_rafSimRenderId) return;
+    _rafSimRenderId = requestAnimationFrame(() => {
+      _rafSimRenderId = 0;
+      renderSimulatorCanvas();
+    });
+  }
+
+  function getDownsampledImgJS(img, maxDim) {
+    if (!img || typeof document === "undefined") return img;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    const targetPx = Math.min(Math.max(w, h), Math.max(512, Math.ceil(maxDim * 1.5)));
+    if (w <= 0 || h <= 0 || Math.max(w, h) <= targetPx) return img;
+    let sizeMap = _IMG_DOWNSAMPLE_CACHE.get(img);
+    if (!sizeMap) {
+      sizeMap = new Map();
+      _IMG_DOWNSAMPLE_CACHE.set(img, sizeMap);
+    }
+    if (sizeMap.has(targetPx)) return sizeMap.get(targetPx);
+    const scale = targetPx / Math.max(w, h);
+    const dw = Math.max(1, Math.round(w * scale));
+    const dh = Math.max(1, Math.round(h * scale));
+    const c = document.createElement("canvas");
+    c.width = dw;
+    c.height = dh;
+    const cctx = c.getContext("2d");
+    if (cctx) {
+      cctx.imageSmoothingEnabled = true;
+      cctx.imageSmoothingQuality = "high";
+      cctx.drawImage(img, 0, 0, dw, dh);
+    }
+    sizeMap.set(targetPx, c);
+    return c;
+  }
+
   function renderSimulatorCanvas3D(ctx, W, H, d, img) {
     const n = d.grid_size;
     const subgrid = Math.max(1, d.subgrid || 1);
     const simN = n * subgrid;
-    const imgUnit2x = img.width / (2 * simN);
+    const srcImg = getDownsampledImgJS(img, Math.max(W, H));
+    const imgUnit2x = srcImg.width / (2 * simN);
 
-    const scene = buildStep3DSceneJS(d, state.simStep, state.progress3d, state.flipBack);
+    let scene;
+    if (
+      _cachedScene3D &&
+      _cachedScene3D.d === d &&
+      _cachedScene3D.simStep === state.simStep &&
+      _cachedScene3D.progress3d === state.progress3d &&
+      _cachedScene3D.flipBack === state.flipBack
+    ) {
+      scene = _cachedScene3D.scene;
+    } else {
+      scene = buildStep3DSceneJS(d, state.simStep, state.progress3d, state.flipBack);
+      _cachedScene3D = {
+        d,
+        simStep: state.simStep,
+        progress3d: state.progress3d,
+        flipBack: state.flipBack,
+        scene,
+      };
+    }
     state.lastAutoAz = scene.azimuthDeg;
     state.lastAutoEl = scene.elevationDeg;
     const azDeg = state.userOrbited3d ? state.camAz : scene.azimuthDeg;
@@ -5060,14 +5412,44 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       ctx.fill();
     }
 
-    // Multi-pass + plane-offset + painter depth sorting
+    // Single-pass painter depth sorting + inline tuck arc insertion
     const lightDir = vNorm3([-0.42, -0.48, 0.77]);
     const sorted = sortSceneTrisJS(scene, cam);
     const lw = Math.max(2.2, W / 180);
     const tuckUnderLifted = Boolean(scene.liftArrow3d && scene.motionArc3d);
-    const passes = tuckUnderLifted
-      ? [sorted.filter((it) => !it.tri.isLiftedPocket), sorted.filter((it) => it.tri.isLiftedPocket)]
-      : [sorted];
+    let arc2dTuck = null;
+    let arcInsertIdx = -1;
+    if (tuckUnderLifted) {
+      arc2dTuck = scene.motionArc3d.map((p) => proj(p));
+      const padA = lw + 2.0;
+      let ax0 = Infinity, ax1 = -Infinity, ay0 = Infinity, ay1 = -Infinity;
+      for (let k = 0; k < arc2dTuck.length; k++) {
+        const ax = arc2dTuck[k][0], ay = arc2dTuck[k][1];
+        if (ax < ax0) ax0 = ax;
+        if (ax > ax1) ax1 = ax;
+        if (ay < ay0) ay0 = ay;
+        if (ay > ay1) ay1 = ay;
+      }
+      ax0 -= padA; ax1 += padA; ay0 -= padA; ay1 += padA;
+      let firstLifted = -1;
+      for (let idxP = 0; idxP < sorted.length; idxP++) {
+        const it = sorted[idxP];
+        if (!it.tri.isLiftedPocket) continue;
+        if (firstLifted < 0) firstLifted = idxP;
+        const [s0, s1, s2] = it.screenPts;
+        const sx0 = Math.min(s0[0], s1[0], s2[0]);
+        const sx1 = Math.max(s0[0], s1[0], s2[0]);
+        const sy0 = Math.min(s0[1], s1[1], s2[1]);
+        const sy1 = Math.max(s0[1], s1[1], s2[1]);
+        if (sx1 >= ax0 && sx0 <= ax1 && sy1 >= ay0 && sy0 <= ay1) {
+          arcInsertIdx = idxP;
+          break;
+        }
+      }
+      if (arcInsertIdx < 0) {
+        arcInsertIdx = firstLifted >= 0 ? firstLifted : sorted.length;
+      }
+    }
 
     // Subtle vertical fold-spine strips at t > 0.5 for hinged folds
     if (
@@ -5075,7 +5457,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       scene.step &&
       ["weave_tuck", "pocket_tuck", "inside_reverse", "simple", "flap"].includes(scene.step.fold_type)
     ) {
-      const topoR = buildTopoAdjJS(getGuideStates(d)[0]);
+      const topoR = getTopoAdjCachedJS(getGuideStates(d)[0]);
       const triMap = new Map(scene.tris.map((tr) => [tr.tri_id, tr]));
       ctx.save();
       ctx.fillStyle = "rgba(216, 223, 232, 0.92)";
@@ -5112,108 +5494,108 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       ctx.restore();
     }
 
-    for (let passIdx = 0; passIdx < passes.length; passIdx++) {
-      if (passIdx === 1 && scene.motionArc3d) {
-        const arc2d = scene.motionArc3d.map((p) => proj(p));
-        drawCurved3DArrowJS(ctx, arc2d, scene.stepVis ? scene.stepVis.stroke : "#059669", lw + 1.2);
+    for (let idxP = 0; idxP < sorted.length; idxP++) {
+      if (arc2dTuck && idxP === arcInsertIdx) {
+        drawCurved3DArrowJS(ctx, arc2dTuck, scene.stepVis ? scene.stepVis.stroke : "#059669", lw + 1.2);
+      }
+      const { tri, s0, s1, s2, centroid } = sorted[idxP];
+      const [p0, p1, p2] = tri.verts3d;
+      const area2 = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
+      if (Math.abs(area2) < 0.35) continue;
+
+      const normal = vNorm3(vCross3(vSub3(p1, p0), vSub3(p2, p0)));
+      const viewV = vNorm3(vSub3(cam.pos, centroid));
+      const ndotv = vDot3(normal, viewV);
+      const sideAAlongN = tri.preWindingZ * tri.preNz > 0;
+      const sideAVis = sideAAlongN ? ndotv > 0 : ndotv < 0;
+      const orientN = ndotv >= 0 ? normal : [-normal[0], -normal[1], -normal[2]];
+      const diff = Math.max(0, vDot3(orientN, lightDir));
+      const shade = 0.72 + 0.30 * diff;
+
+      const dstTri = [[s0[0], s0[1]], [s1[0], s1[1]], [s2[0], s2[1]]];
+      ctx.save();
+      if (sideAVis) {
+        let clipTri = dstTri;
+        if (Math.abs(area2) > 2.0) {
+          const cx2 = (s0[0] + s1[0] + s2[0]) / 3.0;
+          const cy2 = (s0[1] + s1[1] + s2[1]) / 3.0;
+          clipTri = dstTri.map(([sx, sy]) => {
+            const dx = sx - cx2, dy = sy - cy2;
+            const m = Math.hypot(dx, dy) || 1.0;
+            return [sx + (dx / m) * 0.35, sy + (dy / m) * 0.35];
+          });
+        }
+        ctx.beginPath();
+        ctx.moveTo(clipTri[0][0], clipTri[0][1]);
+        ctx.lineTo(clipTri[1][0], clipTri[1][1]);
+        ctx.lineTo(clipTri[2][0], clipTri[2][1]);
+        ctx.closePath();
+        ctx.clip();
+
+        const srcTri = tri.uv2x.map(([ux, uy]) => [ux * imgUnit2x, uy * imgUnit2x]);
+        const [ta, tb, tc, td, te, tf] = solveAffine(srcTri, dstTri);
+        ctx.setTransform(ta, tb, tc, td, te, tf);
+        ctx.drawImage(srcImg, 0, 0);
+        if (shade < 0.98) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = `rgba(15, 23, 42, ${((1 - shade) * 0.75).toFixed(3)})`;
+          ctx.fill();
+        }
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(dstTri[0][0], dstTri[0][1]);
+        ctx.lineTo(dstTri[1][0], dstTri[1][1]);
+        ctx.lineTo(dstTri[2][0], dstTri[2][1]);
+        ctx.closePath();
+        const r = Math.min(255, Math.round(242 * shade));
+        const g = Math.min(255, Math.round(246 * shade));
+        const b = Math.min(255, Math.round(251 * shade));
+        const backCol = `rgb(${r},${g},${b})`;
+        ctx.fillStyle = backCol;
+        ctx.fill();
+        ctx.lineWidth = 0.7;
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = backCol;
+        ctx.stroke();
+        ctx.clip();
       }
 
-      const passTris = passes[passIdx];
-      for (let i = 0; i < passTris.length; i++) {
-        const { tri, s0, s1, s2, centroid } = passTris[i];
-        const [p0, p1, p2] = tri.verts3d;
-        const area2 = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
-        if (Math.abs(area2) < 0.35) continue;
+      if (tri.isMoving && scene.stepVis && !state.flipBack) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = scene.stepVis.tint;
+        ctx.fill();
+      } else if (
+        tri.isLiftedPocket &&
+        scene.step &&
+        (scene.step.fold_type === "weave_tuck" || scene.step.fold_type === "pocket_tuck") &&
+        !state.flipBack
+      ) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = "rgba(255, 255, 255, 0.086)";
+        ctx.fill();
+      }
+      ctx.restore();
 
-        const normal = vNorm3(vCross3(vSub3(p1, p0), vSub3(p2, p0)));
-        const viewV = vNorm3(vSub3(cam.pos, centroid));
-        const ndotv = vDot3(normal, viewV);
-        const sideAAlongN = tri.preWindingZ * tri.preNz > 0;
-        const sideAVis = sideAAlongN ? ndotv > 0 : ndotv < 0;
-        const orientN = ndotv >= 0 ? normal : [-normal[0], -normal[1], -normal[2]];
-        const diff = Math.max(0, vDot3(orientN, lightDir));
-        const shade = 0.72 + 0.30 * diff;
-
-        const dstTri = [[s0[0], s0[1]], [s1[0], s1[1]], [s2[0], s2[1]]];
-        ctx.save();
-        if (sideAVis) {
-          let clipTri = dstTri;
-          if (Math.abs(area2) > 2.0) {
-            const cx2 = (s0[0] + s1[0] + s2[0]) / 3.0;
-            const cy2 = (s0[1] + s1[1] + s2[1]) / 3.0;
-            clipTri = dstTri.map(([sx, sy]) => {
-              const dx = sx - cx2, dy = sy - cy2;
-              const m = Math.hypot(dx, dy) || 1.0;
-              return [sx + (dx / m) * 0.35, sy + (dy / m) * 0.35];
-            });
-          }
-          ctx.beginPath();
-          ctx.moveTo(clipTri[0][0], clipTri[0][1]);
-          ctx.lineTo(clipTri[1][0], clipTri[1][1]);
-          ctx.lineTo(clipTri[2][0], clipTri[2][1]);
-          ctx.closePath();
-          ctx.clip();
-
-          const srcTri = tri.uv2x.map(([ux, uy]) => [ux * imgUnit2x, uy * imgUnit2x]);
-          const [ta, tb, tc, td, te, tf] = solveAffine(srcTri, dstTri);
-          ctx.setTransform(ta, tb, tc, td, te, tf);
-          ctx.drawImage(img, 0, 0);
-          if (shade < 0.98) {
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.fillStyle = `rgba(15, 23, 42, ${((1 - shade) * 0.75).toFixed(3)})`;
-            ctx.fill();
-          }
-        } else {
-          ctx.beginPath();
-          ctx.moveTo(dstTri[0][0], dstTri[0][1]);
-          ctx.lineTo(dstTri[1][0], dstTri[1][1]);
-          ctx.lineTo(dstTri[2][0], dstTri[2][1]);
-          ctx.closePath();
-          const r = Math.min(255, Math.round(242 * shade));
-          const g = Math.min(255, Math.round(246 * shade));
-          const b = Math.min(255, Math.round(251 * shade));
-          const backCol = `rgb(${r},${g},${b})`;
-          ctx.fillStyle = backCol;
-          ctx.fill();
-          ctx.lineWidth = 0.7;
-          ctx.lineJoin = "round";
-          ctx.strokeStyle = backCol;
-          ctx.stroke();
-          ctx.clip();
-        }
-
-        if (tri.isMoving && scene.stepVis && !state.flipBack) {
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-          ctx.fillStyle = scene.stepVis.tint;
-          ctx.fill();
-        } else if (
-          tri.isLiftedPocket &&
-          scene.step &&
-          (scene.step.fold_type === "weave_tuck" || scene.step.fold_type === "pocket_tuck") &&
-          !state.flipBack
-        ) {
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-          ctx.fillStyle = "rgba(255, 255, 255, 0.086)";
-          ctx.fill();
-        }
-        ctx.restore();
-
-        // Draw only structural outer/crease/grid borders (suppress internal diagonal facet cracks)
-        const spts = [dstTri[0], dstTri[1], dstTri[2]];
-        const borderCol = (tri.isMoving || tri.isLiftedPocket) ? "rgba(51, 65, 85, 0.65)" : "rgba(71, 85, 105, 0.45)";
-        ctx.strokeStyle = borderCol;
+      // Draw only structural outer/crease/grid borders (suppress internal diagonal facet cracks)
+      const spts = [dstTri[0], dstTri[1], dstTri[2]];
+      const be = tri.borderEdges;
+      if (be[0] || be[1] || be[2]) {
+        ctx.strokeStyle = (tri.isMoving || tri.isLiftedPocket) ? "rgba(51, 65, 85, 0.65)" : "rgba(71, 85, 105, 0.45)";
         ctx.lineWidth = 1;
+        ctx.beginPath();
         for (let k = 0; k < 3; k++) {
-          if (tri.borderEdges[k]) {
+          if (be[k]) {
             const aPt = spts[k];
             const bPt = spts[(k + 1) % 3];
-            ctx.beginPath();
             ctx.moveTo(aPt[0], aPt[1]);
             ctx.lineTo(bPt[0], bPt[1]);
-            ctx.stroke();
           }
         }
+        ctx.stroke();
       }
+    }
+    if (arc2dTuck && arcInsertIdx >= sorted.length) {
+      drawCurved3DArrowJS(ctx, arc2dTuck, scene.stepVis ? scene.stepVis.stroke : "#059669", lw + 1.2);
     }
 
     // 3D creases mapped onto folded surface
@@ -5682,10 +6064,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         return;
       }
       state.simStep += 1;
-      syncStepSelection();
       if (state.simStep >= total) {
         stopPlayback();
       }
+      syncStepSelection();
     }, 950);
   }
 
@@ -5835,7 +6217,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       const pct = Number(range3dProgress.value);
       state.progress3d = pct / 100;
       if (lbl3dProgress) lbl3dProgress.textContent = `${pct}%`;
-      renderSimulatorCanvas();
+      scheduleRenderSimulatorCanvas();
     });
   }
   if (btnReset3dCam) {
@@ -5869,7 +6251,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     state.userOrbited3d = true;
     state.camAz = Math.max(-175, Math.min(175, state.camAz - dx * 0.45));
     state.camEl = Math.max(12, Math.min(82, state.camEl + dy * 0.35));
-    renderSimulatorCanvas();
+    scheduleRenderSimulatorCanvas();
   });
   const endDrag3d = () => {
     state.dragging3d = false;

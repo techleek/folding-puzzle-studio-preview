@@ -28,6 +28,7 @@ from .engine import (
     PuzzleDesign,
     SheetTopology,
     TriangleState,
+    _in_bounds,
     apply_fold_to_subset,
     check_mesh_isometry,
     check_non_crossing,
@@ -74,15 +75,6 @@ def _states_match_by_stack(a: Sequence[TriangleState], b: Sequence[TriangleState
         if [tid for _, tid in sa] != [tid for _, tid in sb]:
             return False
     return True
-
-
-def _in_bounds(state: Sequence[TriangleState], sim_grid: int) -> bool:
-    g2 = 2 * sim_grid
-    return all(
-        0 <= vx <= g2 and 0 <= vy <= g2
-        for ts in state
-        for vx, vy in ts.verts_2x
-    )
 
 
 def _rot90_2x(x: int, y: int, k: int) -> Tuple[int, int]:
@@ -231,7 +223,7 @@ def _inherit_intermediate_state(
     for tids in face_tris:
         settled = [aligned_state[t].z for t in tids if verts[t] == aligned_state[t].verts_2x]
         if settled:
-            face_z_raw.append(settled[0])
+            face_z_raw.append(settled[0] * 10)
         else:
             avg_z = sum(aligned_state[t].z for t in tids) / len(tids)
             face_z_raw.append(int(round(avg_z * 10)))
@@ -1043,13 +1035,13 @@ def _decompose_blintz_cross(
                     # Never silently re-layer non-moving triangles
                     if not _non_moving_order_matches(s_now, mov_set):
                         continue
-                    if _states_equal(nxt, aligned_state):
+                    if _states_match_by_stack(nxt, aligned_state):
                         fold_t = "simple"
                         action = "Valley-fold" if chosen_val else "Mountain-fold"
                         dir_word = "forward" if chosen_val else "behind"
                         desc = f"{action} {_side_word(k, sgn)} tip {dir_word} across {_line_label(k, par, sub)}."
                         segs: Tuple[Tuple[Tuple[float, float], Tuple[float, float], str], ...] = ()
-                        out_state = nxt
+                        out_state = list(aligned_state)
                     else:
                         fe_now = extract_folded_edges(topo, s_now)
                         mv_now = extract_mv_assignment(topo, s_now, fe_now)
@@ -1181,14 +1173,40 @@ def _decompose_hybrid_corner_miter(
         if check_kawasaki(topo, frozenset(es)) and len({mv_aligned[e] for e in es}) == 1:
             full_diags.append(lk)
         else:
-            line_verts: Set[Tuple[int, int]] = set()
+            # Group non-full diagonal segments by endpoint connectivity so opposite
+            # miter corners sharing the same infinite D1/D2 line stay distinct.
+            comp_adj: Dict[int, List[int]] = defaultdict(list)
+            vert_to_edges: Dict[Tuple[int, int], List[int]] = defaultdict(list)
             for e in es:
                 t1, t2 = topo.edges[e]
-                line_verts.update(set(topo.init_verts_2x[t1]) & set(topo.init_verts_2x[t2]))
-            matched = [(bx, by) for (bx, by) in box_corners if (2 * bx, 2 * by) in line_verts]
-            if len(matched) != 1:
-                return None
-            corner_diags[matched[0]].update(es)
+                for v2x in set(topo.init_verts_2x[t1]) & set(topo.init_verts_2x[t2]):
+                    vert_to_edges[v2x].append(e)
+            for elst in vert_to_edges.values():
+                for i in range(1, len(elst)):
+                    comp_adj[elst[0]].append(elst[i])
+                    comp_adj[elst[i]].append(elst[0])
+            seen_e: Set[int] = set()
+            for e0 in es:
+                if e0 in seen_e:
+                    continue
+                comp_es: Set[int] = {e0}
+                q_e = [e0]
+                seen_e.add(e0)
+                while q_e:
+                    ce = q_e.pop()
+                    for nb_e in comp_adj[ce]:
+                        if nb_e not in seen_e:
+                            seen_e.add(nb_e)
+                            comp_es.add(nb_e)
+                            q_e.append(nb_e)
+                comp_verts: Set[Tuple[int, int]] = set()
+                for e in comp_es:
+                    t1, t2 = topo.edges[e]
+                    comp_verts.update(set(topo.init_verts_2x[t1]) & set(topo.init_verts_2x[t2]))
+                matched = [(bx, by) for (bx, by) in box_corners if (2 * bx, 2 * by) in comp_verts]
+                if len(matched) != 1:
+                    return None
+                corner_diags[matched[0]].update(comp_es)
 
     if not full_diags or not corner_diags:
         return None
@@ -1216,11 +1234,11 @@ def _decompose_hybrid_corner_miter(
         nxt_state = _inherit_intermediate_state(topo, nxt_fe, anchor_tri, aligned_state)
         if nxt_state is None:
             return None
-        mv_nxt = extract_mv_assignment(topo, nxt_state, nxt_fe)
-        pols = {mv_nxt[e] for e in by_line[lk]}
-        if len(pols) != 1:
+        target_pols = {mv_aligned[e] for e in by_line[lk]}
+        if len(target_pols) != 1:
             return None
-        val = next(iter(pols)) == "V"
+        target_pol = next(iter(target_pols))
+        val = target_pol == "V"
         anc_side = 1 if eval_side_4x(k, par, anc_pos4[0], anc_pos4[1]) > 0 else -1
         sgn = -anc_side
         moved = tuple(
@@ -1235,8 +1253,10 @@ def _decompose_hybrid_corner_miter(
             check_mesh_isometry(topo, expected)
             and check_non_crossing(topo, expected)
             and _in_bounds(expected, topo.grid_size)
-            and _states_match_by_stack(expected, nxt_state)
         ):
+            return None
+        mv_exp = extract_mv_assignment(topo, expected, nxt_fe)
+        if any(mv_exp.get(e) != target_pol for e in by_line[lk]):
             return None
         action = "Valley-fold" if val else "Mountain-fold"
         dir_word = "forward" if val else "behind"
@@ -1253,9 +1273,9 @@ def _decompose_hybrid_corner_miter(
                 fold_type="simple",
             )
         )
-        states.append(nxt_state)
+        states.append(expected)
         cur_fe = set(nxt_fe)
-        cur_state = nxt_state
+        cur_state = expected
 
     first_diag_pol = "V" if steps[0].valley else "M"
     raw_box_lines: List[Tuple[str, int, int]] = [("H", y0, -1), ("H", y1, +1), ("V", x0, -1), ("V", x1, +1)]
@@ -1391,7 +1411,7 @@ def _decompose_hybrid_corner_miter(
                             continue
                         if not _non_moving_order_matches(s_now, aligned_state, mov_set):
                             continue
-                        if _states_equal(cand, aligned_state):
+                        if _states_match_by_stack(cand, aligned_state):
                             action = "Valley-fold" if val else "Mountain-fold"
                             dir_word = "forward" if val else "behind"
                             step_last = FoldStep(
@@ -1405,7 +1425,7 @@ def _decompose_hybrid_corner_miter(
                                 description=f"{action} {side_name} strip {dir_word} across {line_s}.",
                                 fold_type="simple",
                             )
-                            return [step_last], [cand]
+                            return [step_last], [list(aligned_state)]
                         mv_now = extract_mv_assignment(topo, s_now, fe_now)
                         active_mv = {
                             e: mv_aligned[e]
