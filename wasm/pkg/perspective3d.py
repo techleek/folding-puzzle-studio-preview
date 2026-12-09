@@ -2266,26 +2266,19 @@ def build_step_3d_scene(
                             for px, py in v_pre_g
                         )
                         if touches_hinge:
-                            cr = _v_cross(
-                                _v_sub(verts_3d_list[1], verts_3d_list[0]),
-                                _v_sub(verts_3d_list[2], verts_3d_list[0]),
-                            )
-                            c_len = math.sqrt(_v_dot(cr, cr))
-                            if c_len > 1e-9:
-                                tn = (cr[0] / c_len, cr[1] / c_len, cr[2] / c_len)
-                                if _v_dot(tn, mov_plane_normal) < 0.0:
-                                    tn = (-tn[0], -tn[1], -tn[2])
-                                plane_normal = tn
-                            else:
-                                plane_normal = mov_plane_normal
+                            # Hinge-touching stacked layers form a non-parallel wedge fan meeting
+                            # at z_mid along the hinge; leave plane_normal/plane_offset unset so
+                            # layer_key never compares offsets across incompatible tilted normals.
+                            plane_normal = None
+                            plane_offset = None
                         else:
                             plane_normal = mov_plane_normal
-                        cent_m = (
-                            (verts_3d_list[0][0] + verts_3d_list[1][0] + verts_3d_list[2][0]) / 3.0,
-                            (verts_3d_list[0][1] + verts_3d_list[1][1] + verts_3d_list[2][1]) / 3.0,
-                            (verts_3d_list[0][2] + verts_3d_list[1][2] + verts_3d_list[2][2]) / 3.0,
-                        )
-                        plane_offset = _v_dot(cent_m, plane_normal)
+                            cent_m = (
+                                (verts_3d_list[0][0] + verts_3d_list[1][0] + verts_3d_list[2][0]) / 3.0,
+                                (verts_3d_list[0][1] + verts_3d_list[1][1] + verts_3d_list[2][1]) / 3.0,
+                                (verts_3d_list[0][2] + verts_3d_list[1][2] + verts_3d_list[2][2]) / 3.0,
+                            )
+                            plane_offset = _v_dot(cent_m, plane_normal)
                 else:
                     for px, py in v_pre_g:
                         verts_3d_list.append(_eval_moving_pt_single(px, py, zp, zq))

@@ -83,7 +83,7 @@ ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
         "score_band": 14.0,
-        "cp_target": 3,
+        "cp_target": 2,
     },
 }
 

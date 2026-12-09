@@ -1636,7 +1636,7 @@ def generate_cp_candidates(
         comp_existing = [
             d
             for d in existing_designs
-            if d.subgrid == subgrid and d.metrics.compound_folds > 0
+            if d.subgrid == subgrid and d.metrics.compound_folds > 0 and d.metrics.subset_folds == 0
         ]
         if comp_existing:
             src_design = comp_existing[seed % len(comp_existing)]

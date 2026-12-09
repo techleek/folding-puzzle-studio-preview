@@ -1814,7 +1814,11 @@ def score_puzzle_candidate(
         elif cp_collapses > 0:
             tier_bonus += 50.0 + (7.0 if is_cyc else 0.0)
         elif compound_folds > 0:
-            tier_bonus += 48.0 + 6.0 * min(compound_folds - 1, 1) + 4.0 * int(inside_reverses > 0 or pocket_tucks > 0)
+            tier_bonus += (
+                48.0
+                + 6.0 * min(compound_folds - 1, 1)
+                + 4.0 * int(inside_reverses > 0 or pocket_tucks > 0 or subset_folds > 0)
+            )
         elif adv_moves == 1:
             tier_bonus += 12.0
         else:
@@ -1828,7 +1832,11 @@ def score_puzzle_candidate(
         if cp_collapses > 0:
             tier_bonus += 38.0 + (6.0 if is_cyc else 0.0)
         elif compound_folds > 0:
-            tier_bonus += 30.0 + 6.0 * min(compound_folds - 1, 1)
+            tier_bonus += (
+                30.0
+                + 6.0 * min(compound_folds - 1, 1)
+                + 4.0 * int(subset_folds > 0 or inside_reverses > 0 or pocket_tucks > 0)
+            )
         elif adv_moves >= 2:
             tier_bonus += 28.0 + 3.0 * min(adv_moves - 2, 1)
         elif adv_moves == 1:
@@ -2118,6 +2126,7 @@ def _curated_compound_sequences(
     allow_tuck: bool,
     allow_reverse: bool,
     allow_compound: bool,
+    allow_subset: bool = True,
 ) -> List[List[_CompoundStepSpec]]:
     """Curated compound multi-crease collapse sequences and half-grid (subgrid=2) motifs."""
     seqs: List[List[_CompoundStepSpec]] = []
@@ -2181,6 +2190,24 @@ def _curated_compound_sequences(
                 ("D1", 3, +1, True, "sink", 3, None),
                 ("H", 4, -1, True, "simple", None, None),
             ])
+            if allow_subset:
+                # C11. Waterbomb Strip Collapse + Interior H-Pleat + Wrap (Expert)
+                seqs.append([
+                    ("MULTI", 0, 1, False, "waterbomb", None, {"vx1": 2, "vx2": 6, "vy1": 1, "invert_z": True}),
+                    ("H", 4, +1, True, "simple", None, None),
+                    ("H", 3, -1, True, "flap", None, {"pleat_prev": True}),
+                    ("H", 5, +1, True, "simple", None, None),
+                    ("H", 1, -1, True, "simple", None, None),
+                ])
+                # C12. Swivel Collapse + Interior H-Pleat + Diagonal + Wrap (Expert)
+                seqs.append([
+                    ("MULTI", 0, 1, False, "swivel", None, {"vx": 2, "vy": 2, "invert_z": True}),
+                    ("H", 5, +1, True, "simple", None, None),
+                    ("H", 4, -1, True, "flap", None, {"pleat_prev": True}),
+                    ("D1", 4, +1, False, "simple", None, None),
+                    ("V", 6, +1, False, "simple", None, None),
+                    ("H", 2, -1, True, "simple", None, None),
+                ])
         elif sim_grid == 10 and sim_target == 4:
             # C8. 90-degree Square Twist [4, 5] + 4 Edge Wraps (10x10 -> 4x4)
             seqs.append([
@@ -2281,6 +2308,43 @@ def _curated_compound_sequences(
                     ("D1", 6, +1, True, "sink", 3, None),
                     ("H", 8, -1, True, "simple", None, None),
                 ])
+                if allow_subset:
+                    # HG-8: Half-grid Waterbomb + Mountain Interior H-Pleat (Grandmaster, F/B=7/4)
+                    seqs.append([
+                        ("MULTI", 0, 1, False, "waterbomb", None, {"vx1": 3, "vx2": 11, "vy1": 4, "invert_z": True}),
+                        ("H", 10, +1, False, "simple", None, None),
+                        ("H", 9, -1, False, "flap", None, {"pleat_prev": True}),
+                        ("H", 13, +1, True, "simple", None, None),
+                        ("H", 5, -1, True, "simple", None, None),
+                    ])
+                    # HG-9: Half-grid Waterbomb + Valley Interior H-Pleat (Grandmaster, F/B=7/4)
+                    seqs.append([
+                        ("MULTI", 0, 1, False, "waterbomb", None, {"vx1": 3, "vx2": 11, "vy1": 4, "invert_z": True}),
+                        ("H", 11, +1, True, "simple", None, None),
+                        ("H", 10, -1, True, "flap", None, {"pleat_prev": True}),
+                        ("H", 13, +1, True, "simple", None, None),
+                        ("H", 5, -1, True, "simple", None, None),
+                    ])
+                    # HG-10: Half-grid Swivel + Wide Interior H-Pleat (Grandmaster, F/B=5/4)
+                    seqs.append([
+                        ("MULTI", 0, 1, False, "swivel", None, {"vx": 5, "vy": 3, "invert_z": True}),
+                        ("H", 9, +1, True, "simple", None, None),
+                        ("H", 7, -1, True, "flap", None, {"pleat_prev": True}),
+                        ("V", 13, +1, False, "simple", None, None),
+                        ("H", 11, +1, True, "simple", None, None),
+                        ("H", 3, -1, True, "simple", None, None),
+                    ])
+                    # HG-11: Half-grid Pocket Squash + Wide Interior H-Pleat + Diagonal (Grandmaster, F/B=5/5)
+                    seqs.append([
+                        ("V", 5, -1, False, "simple", None, None),
+                        ("MULTI", 0, 1, False, "squash", None, {"vx": 5, "vy": 3, "invert_z": True}),
+                        ("H", 9, +1, True, "simple", None, None),
+                        ("H", 7, -1, True, "flap", None, {"pleat_prev": True}),
+                        ("D1", 10, +1, False, "simple", None, None),
+                        ("V", 13, +1, False, "simple", None, None),
+                        ("H", 11, +1, True, "simple", None, None),
+                        ("H", 3, -1, True, "simple", None, None),
+                    ])
 
     return seqs
 
@@ -2724,9 +2788,11 @@ def _run_curated_sequence(
     flip_y: bool,
 ) -> Optional[PuzzleDesign]:
     sim_grid = vis_grid * max(1, subgrid)
+    g2 = 2 * sim_grid
     cur_state = init_state
     states: List[List[TriangleState]] = [cur_state]
     built_steps: List[FoldStep] = []
+    prev_mov: Optional[Tuple[int, ...]] = None
 
     for idx, (kind, param, ms, val, ftype, tz, cspec) in enumerate(base_seq):
         if ftype in ("squash", "swivel", "waterbomb", "twist"):
@@ -2743,19 +2809,36 @@ def _run_curated_sequence(
             )
             if not mov_ids or not check_mesh_isometry(topo, nxt_state) or not check_non_crossing(topo, nxt_state):
                 return None
+            if any(vx < 0 or vx > g2 or vy < 0 or vy > g2 for ts in nxt_state for vx, vy in ts.verts_2x):
+                return None
             desc = describe_fold("MULTI", 0, 1, val, False, vis_grid, fold_type=ftype, subgrid=subgrid, compound_params=cp)
             built_steps.append(
                 FoldStep(idx + 1, "MULTI", 0, 1, val, False, mov_ids, desc, ftype, None, cp, segs)
             )
             cur_state = nxt_state
             states.append(cur_state)
+            prev_mov = mov_ids
             continue
 
         k2, p2, ms2 = _transform_line_d4(kind, param, ms, sim_grid, transpose, flip_x, flip_y)
         is_sub = False
         mov_ids_single: Tuple[int, ...]
 
-        if ftype == "flap":
+        if ftype == "flap" and cspec and cspec.get("pleat_prev"):
+            if prev_mov is None:
+                return None
+            mov_ids_single = tuple(
+                tid
+                for tid in prev_mov
+                if eval_side_4x(k2, p2, cur_state[tid].pos_4x[0], cur_state[tid].pos_4x[1]) * ms2 > 0
+            )
+            if not mov_ids_single or len(mov_ids_single) == len(cur_state):
+                return None
+            is_sub = True
+            nxt_state = apply_fold_to_subset(cur_state, mov_ids_single, k2, p2, val, fold_type="flap")
+            if not _verify_step(topo, cur_state, nxt_state, set(mov_ids_single), "flap", None, val, is_subset=True):
+                return None
+        elif ftype == "flap":
             flap_opts = compute_subset_flap_candidates(
                 topo, cur_state, k2, p2, ms2, val, include_subset=True
             )
@@ -2790,12 +2873,16 @@ def _run_curated_sequence(
             if not _verify_step(topo, cur_state, nxt_state, set(mov_ids_single), ftype, tz, val, is_subset=is_sub):
                 return None
 
+        if any(vx < 0 or vx > g2 or vy < 0 or vy > g2 for ts in nxt_state for vx, vy in ts.verts_2x):
+            return None
+
         desc = describe_fold(k2, p2, ms2, val, is_sub, vis_grid, fold_type=ftype, subgrid=subgrid)
         built_steps.append(
             FoldStep(idx + 1, k2, p2, ms2, val, is_sub, mov_ids_single, desc, ftype, tz)
         )
         cur_state = nxt_state
         states.append(cur_state)
+        prev_mov = mov_ids_single
 
     return _build_design_from_steps(
         topo, vis_grid, vis_target, difficulty, seed, built_steps, states, subgrid=subgrid
@@ -2893,7 +2980,9 @@ def generate_puzzle(
             for sseq in _curated_seed_sequences(grid_size, target_size, use_diag, use_subset, use_tuck, use_rev):
                 raw_seqs.append([(k, p, ms, v, ft, tz, None) for k, p, ms, v, ft, tz in sseq])
         raw_seqs.extend(
-            _curated_compound_sequences(sim_grid, sim_target, sub, use_diag, use_tuck, use_rev, use_comp)
+            _curated_compound_sequences(
+                sim_grid, sim_target, sub, use_diag, use_tuck, use_rev, use_comp, allow_subset=use_subset
+            )
         )
 
         for base_seq in raw_seqs:
@@ -3009,7 +3098,7 @@ def _candidate_technique_tag(cand: PuzzleDesign) -> str:
             return "cp_cyclic" if is_cyc else "cp_acyclic"
     for st in cand.steps:
         if st.fold_type in ("squash", "swivel", "waterbomb", "sink", "twist"):
-            return st.fold_type
+            return f"{st.fold_type}_pleat" if cand.metrics.subset_folds > 0 else st.fold_type
     if cand.metrics.inside_reverses > 0:
         return "inside_reverse"
     if cand.metrics.pocket_tucks > 0:

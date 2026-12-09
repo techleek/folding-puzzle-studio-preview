@@ -2405,24 +2405,20 @@
                 ([px, py]) => Math.abs(projectPtToLine2D(px, py, ha, hb)[2]) < 1e-6
               );
               if (touchesHinge) {
-                const cr = vCross3(vSub3(verts3d[1], verts3d[0]), vSub3(verts3d[2], verts3d[0]));
-                const cLen = Math.hypot(cr[0], cr[1], cr[2]);
-                if (cLen > 1e-9) {
-                  let tn = [cr[0] / cLen, cr[1] / cLen, cr[2] / cLen];
-                  if (vDot3(tn, movPlaneNormal) < 0.0) tn = [-tn[0], -tn[1], -tn[2]];
-                  planeNormal = tn;
-                } else {
-                  planeNormal = movPlaneNormal;
-                }
+                // Hinge-touching stacked layers form a non-parallel wedge fan meeting
+                // at zMid along the hinge; leave planeNormal/planeOffset null so
+                // layerKey never compares offsets across incompatible tilted normals.
+                planeNormal = null;
+                planeOffset = null;
               } else {
                 planeNormal = movPlaneNormal;
+                const centM = [
+                  (verts3d[0][0] + verts3d[1][0] + verts3d[2][0]) / 3.0,
+                  (verts3d[0][1] + verts3d[1][1] + verts3d[2][1]) / 3.0,
+                  (verts3d[0][2] + verts3d[1][2] + verts3d[2][2]) / 3.0,
+                ];
+                planeOffset = vDot3(centM, planeNormal);
               }
-              const centM = [
-                (verts3d[0][0] + verts3d[1][0] + verts3d[2][0]) / 3.0,
-                (verts3d[0][1] + verts3d[1][1] + verts3d[2][1]) / 3.0,
-                (verts3d[0][2] + verts3d[1][2] + verts3d[2][2]) / 3.0,
-              ];
-              planeOffset = vDot3(centM, planeNormal);
             }
           } else {
             verts3d = vPreG.map(([px, py]) => evalMovingPtSingle(px, py, zp, zq));
