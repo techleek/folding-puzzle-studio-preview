@@ -468,6 +468,12 @@ def _build_solver_context(design: PuzzleDesign) -> _GreedySolverContext:
             cand_line_set.add(("D1", p))
         for p in range(step_inc, 2 * sim_n, step_inc):
             cand_line_set.add(("D2", p))
+    if design.subgrid > 1:
+        # Half-grid border/diagonal clues (e.g. .5 lines) can expose pure simple-fold shortcuts.
+        for p in range(1, sim_n):
+            cand_line_set.add(("V", p))
+            cand_line_set.add(("H", p))
+        cand_line_set.update(clue_line_weight.keys())
 
     return _GreedySolverContext(
         num_tris=T,
@@ -662,6 +668,106 @@ def _apply_whole_packet_fold(
     return (tuple(npx), tuple(npy), tuple(nd4), tuple(zmap[zv] for zv in nzs))
 
 
+def _apply_whole_packet_fold_pair(
+    ctx: _GreedySolverContext,
+    px: Tuple[int, ...],
+    py: Tuple[int, ...],
+    d4: Tuple[int, ...],
+    zs: Tuple[int, ...],
+    kind: str,
+    param: int,
+) -> Optional[
+    Tuple[
+        Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
+        Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
+    ]
+]:
+    """Evaluate both valley and mountain whole-packet folds sharing one geometric split."""
+    p4 = 4 * param
+    intact = ctx.intact_front_edges
+    if kind == "V":
+        for t1, t2 in intact:
+            if (px[t1] > p4) != (px[t2] > p4):
+                return None
+    elif kind == "H":
+        for t1, t2 in intact:
+            if (py[t1] > p4) != (py[t2] > p4):
+                return None
+    elif kind == "D1":
+        for t1, t2 in intact:
+            if ((px[t1] - py[t1]) > p4) != ((px[t2] - py[t2]) > p4):
+                return None
+    else:
+        for t1, t2 in intact:
+            if ((px[t1] + py[t1]) > p4) != ((px[t2] + py[t2]) > p4):
+                return None
+
+    T = ctx.num_tris
+    if kind == "V":
+        pos_side = [i for i in range(T) if px[i] > p4]
+    elif kind == "H":
+        pos_side = [i for i in range(T) if py[i] > p4]
+    elif kind == "D1":
+        pos_side = [i for i in range(T) if (px[i] - py[i]) > p4]
+    else:
+        pos_side = [i for i in range(T) if (px[i] + py[i]) > p4]
+
+    n_pos = len(pos_side)
+    if n_pos == 0 or n_pos == T:
+        return None
+    if n_pos <= T - n_pos:
+        moving = pos_side
+    else:
+        pos_set = set(pos_side)
+        moving = [i for i in range(T) if i not in pos_set]
+
+    npx = list(px)
+    npy = list(py)
+    nd4 = list(d4)
+    rtab = _KIND_REF_TABLE[kind]
+    p8 = 8 * param
+
+    if kind == "V":
+        for i in moving:
+            npx[i] = p8 - px[i]
+            nd4[i] = rtab[d4[i]]
+    elif kind == "H":
+        for i in moving:
+            npy[i] = p8 - py[i]
+            nd4[i] = rtab[d4[i]]
+    elif kind == "D1":
+        for i in moving:
+            npx[i] = py[i] + p4
+            npy[i] = px[i] - p4
+            nd4[i] = rtab[d4[i]]
+    else:
+        for i in moving:
+            npx[i] = p4 - py[i]
+            npy[i] = p4 - px[i]
+            nd4[i] = rtab[d4[i]]
+
+    t_npx = tuple(npx)
+    t_npy = tuple(npy)
+    t_nd4 = tuple(nd4)
+    max_z = max(zs)
+    min_z = min(zs)
+
+    nzs_val = list(zs)
+    base_val = 2 * max_z + 1
+    for i in moving:
+        nzs_val[i] = base_val - zs[i]
+    zmap_val = {zv: idx for idx, zv in enumerate(sorted(set(nzs_val)))}
+    res_val = (t_npx, t_npy, t_nd4, tuple(zmap_val[zv] for zv in nzs_val))
+
+    nzs_mtn = list(zs)
+    base_mtn = 2 * min_z - 1
+    for i in moving:
+        nzs_mtn[i] = base_mtn - zs[i]
+    zmap_mtn = {zv: idx for idx, zv in enumerate(sorted(set(nzs_mtn)))}
+    res_mtn = (t_npx, t_npy, t_nd4, tuple(zmap_mtn[zv] for zv in nzs_mtn))
+    return res_val, res_mtn
+
+
 def simulate_greedy_human_solver(
     design: PuzzleDesign,
     beam_width: int = DEFAULT_SOLVER_BEAM_WIDTH,
@@ -751,10 +857,10 @@ def simulate_greedy_human_solver(
                     or (kind == "H" and p4 in (ty0, ty1))
                 )
 
-                for valley in (True, False):
-                    res = _apply_whole_packet_fold(ctx, px, py, d4, zs, kind, param, valley)
-                    if res is None:
-                        continue
+                fold_pair = _apply_whole_packet_fold_pair(ctx, px, py, d4, zs, kind, param)
+                if fold_pair is None:
+                    continue
+                for res in fold_pair:
                     ev = _evaluate_solver_state(ctx, *res)
                     if ev is None:
                         dead_ends += 1
