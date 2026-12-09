@@ -981,7 +981,8 @@ def evaluate_deductive_difficulty(
     frag_pts = min(7.0, max(0, m.front_islands - 1) * 1.1)
     rot_pts = min(5.0, max(0, len(m.rotations_used) - 1) * 1.7)
     anchor_ratio = m.max_fragment_tris / max(1, len(design.front_tri_to_target))
-    anchor_pts = min(4.0, max(0.0, (0.60 - anchor_ratio) * 10.0))
+    anchor_pts = 0.0 if m.back_islands <= 1 else min(4.0, max(0.0, (0.60 - anchor_ratio) * 10.0))
+    intact_back_pen = 3.0 if m.back_islands <= 1 else 0.0
 
     # 4. Origami technique depth (0-28 pts)
     diag_pts = min(4.0, m.diagonal_folds * 1.5)
@@ -995,7 +996,17 @@ def evaluate_deductive_difficulty(
     hg_pts = (10.0 + min(4.0, m.half_grid_folds * 0.8)) if m.half_grid_folds > 0 else 0.0
     tech_pts = min(28.0, diag_pts + adv_seq_pts + max(compound_pts, cp_pts) + hg_pts)
 
-    total = solver_pts + reveal_pts + stealth_pts + decoy_pts + frag_pts + rot_pts + anchor_pts + tech_pts
+    total = (
+        solver_pts
+        + reveal_pts
+        + stealth_pts
+        + decoy_pts
+        + frag_pts
+        + rot_pts
+        + anchor_pts
+        + tech_pts
+        - intact_back_pen
+    )
     deductive_score = round(max(0.0, min(100.0, total)), 2)
     difficulty_grade = grade_deductive_score(deductive_score)
 

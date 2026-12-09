@@ -1692,11 +1692,13 @@ def _clue_bonus(
             min(clue_edges, 16) * 0.30
             + min(vc.decoy_seams / max(1, subgrid), 16.0) * 0.25
         )
-    return (
+    base = (
         max(0.0, (0.58 - vc.clue_reveal_ratio) * 18.0)
         + min(vc.stealth_crease_ratio, 0.55) * 8.0
         + min(vc.decoy_seams / max(1, subgrid), 24.0) * 0.25
     )
+    forced_ratio = vc.forced_clue_edges / max(1, vc.true_creases)
+    return base - max(0.0, (forced_ratio - 0.30) * 10.0)
 
 
 def score_puzzle_candidate(
@@ -1711,7 +1713,7 @@ def score_puzzle_candidate(
     preset = DIFFICULTY_PRESETS[difficulty]
     front_ids = set(front_map.keys())
     front_islands, max_frag = _count_connected_islands(topo, front_ids)
-    back_islands, _ = _count_connected_islands(topo, back_ids)
+    back_islands, max_back_frag = _count_connected_islands(topo, back_ids)
 
     rots = sorted(
         {
@@ -1776,6 +1778,15 @@ def score_puzzle_candidate(
         island_fit -= 25.0
     elif max_frag > max_ratio * total_front:
         island_fit -= (max_frag - max_ratio * total_front) * (0.35 if difficulty in ("expert", "master") else 1.1)
+
+    if difficulty == "master":
+        if back_islands <= 1:
+            island_fit -= 26.0
+        elif max_back_frag > 0.80 * max(1, len(back_ids)):
+            island_fit -= 6.0
+    elif difficulty in ("expert", "hard"):
+        if back_islands <= 1:
+            island_fit -= 12.0
 
     rot_bonus = (
         min(len(rots), 3) * 3.0 if difficulty in ("expert", "master") else len(rots) * (4.5 if difficulty != "easy" else 2.0)
@@ -3081,7 +3092,9 @@ def _rerank_candidates_adversarially(
     for cand in eval_pool:
         rep = evaluate_deductive_difficulty(cand, beam_width=bw, max_depth=md, max_nodes=mn)
         adj = adversarial_rerank_adjustment(
-            rep, difficulty, is_interlocked=cand.metrics.is_interlocked
+            rep,
+            difficulty,
+            is_interlocked=(cand.metrics.is_interlocked and cand.metrics.back_islands > 1),
         )
         cand.metrics = replace(
             cand.metrics,
@@ -3116,9 +3129,10 @@ def _balance_cp_top_tier(top_tier: List[PuzzleDesign]) -> List[PuzzleDesign]:
     if not cp_cands or not non_cp:
         return top_tier
     capped_cp = cp_cands[: len(non_cp)]
+    cp_first = top_tier[0].metrics.cp_collapses > 0
     merged: List[PuzzleDesign] = []
     for a, b in zip(capped_cp, non_cp):
-        merged.extend((a, b))
+        merged.extend((a, b) if cp_first else (b, a))
     if len(non_cp) > len(capped_cp):
         merged.extend(non_cp[len(capped_cp) :])
     return merged
