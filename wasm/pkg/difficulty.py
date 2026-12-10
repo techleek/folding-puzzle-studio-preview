@@ -1301,7 +1301,7 @@ def evaluate_deductive_difficulty(
     # 3. Fragmentation, floating islands & orientation entropy (up to 18.5 pts before penalties)
     frag_pts = min(7.0, max(0, m.front_islands - 1) * 1.1)
     rot_pts = min(5.0, max(0, len(m.rotations_used) - 1) * 1.7)
-    from .engine import has_intact_back
+    from .engine import front_orientation_slab_stats, get_topology, has_intact_back
 
     intact_back = has_intact_back(m.back_islands)
     anchor_ratio = m.max_fragment_tris / max(1, len(design.front_tri_to_target))
@@ -1311,6 +1311,14 @@ def evaluate_deductive_difficulty(
     chunk_pen = (
         min(4.0, (anchor_ratio - 0.50) * 16.0)
         if (anchor_ratio > 0.50 and m.front_islands > 1)
+        else 0.0
+    )
+    orient_axes, top2_same_rot_ratio = front_orientation_slab_stats(
+        get_topology(design.sim_grid), design.front_tri_to_target
+    )
+    single_axis_slab_pen = (
+        min(8.0, (top2_same_rot_ratio - 0.58) * 45.0)
+        if (orient_axes == 1 and top2_same_rot_ratio > 0.58 and m.front_islands > 1)
         else 0.0
     )
 
@@ -1342,6 +1350,7 @@ def evaluate_deductive_difficulty(
         + tech_pts
         - intact_back_pen
         - chunk_pen
+        - single_axis_slab_pen
     )
     deductive_score = round(max(0.0, min(100.0, total)), 2)
     difficulty_grade = grade_deductive_score(deductive_score)

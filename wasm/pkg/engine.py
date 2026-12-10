@@ -1684,6 +1684,45 @@ def _count_connected_islands(topo: SheetTopology, subset_ids: Set[int]) -> Tuple
     return islands, max_sz
 
 
+def front_orientation_slab_stats(
+    topo: SheetTopology,
+    front_map: Dict[int, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
+) -> Tuple[int, float]:
+    """Return D4-invariant ``(orient_axes, top2_same_rot_ratio)`` for front triangles.
+
+    ``orient_axes`` is the number of orthogonal orientation axes (0/180 vs 90/270)
+    present in ``front_map``. ``top2_same_rot_ratio`` is the fraction of all front
+    triangles covered by the two largest same-rotation connected components.
+    """
+    total_front = len(front_map)
+    if total_front == 0:
+        return 0, 0.0
+    rots: Dict[int, int] = {
+        tid: triangle_rotation_deg(topo.init_verts_2x[tid], target_verts)
+        for tid, target_verts in front_map.items()
+    }
+    orient_axes = len({r % 180 for r in rots.values()})
+    sizes: List[int] = []
+    visited: Set[int] = set()
+    for tid in front_map:
+        if tid in visited:
+            continue
+        r0 = rots[tid]
+        q = deque([tid])
+        visited.add(tid)
+        sz = 0
+        while q:
+            cur = q.popleft()
+            sz += 1
+            for nxt, _ in topo.adj[cur]:
+                if nxt in front_map and nxt not in visited and rots[nxt] == r0:
+                    visited.add(nxt)
+                    q.append(nxt)
+        sizes.append(sz)
+    sizes.sort(reverse=True)
+    return orient_axes, sum(sizes[:2]) / total_front
+
+
 def _clue_bonus(
     difficulty: str,
     clue_edges: int,
@@ -1853,6 +1892,20 @@ def score_puzzle_candidate(
     elif difficulty in ("expert", "hard"):
         if intact_back:
             island_fit -= _INTACT_BACK_PENALTY_HARD_EXPERT
+
+    if difficulty in ("expert", "master"):
+        orient_axes, top2_same_rot_ratio = front_orientation_slab_stats(topo, front_map)
+        slab_pen = 0.0
+        if orient_axes == 1 and top2_same_rot_ratio > 0.58:
+            slab_pen += min(22.0, (top2_same_rot_ratio - 0.58) * 140.0)
+        if (
+            difficulty == "master"
+            and cp_collapses == 0
+            and top2_same_rot_ratio > 0.62
+            and max_frag > 0.40 * max(1, total_front)
+        ):
+            slab_pen += min(10.0, (top2_same_rot_ratio - 0.62) * 150.0)
+        island_fit -= slab_pen
 
     vc = None
     if final_state is not None:
