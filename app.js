@@ -765,6 +765,15 @@
         if (!crObj) return null;
         pol = crObj.pol;
         ph = creasePhase.get(ek);
+      } else {
+        const wa = Math.min(w1, w2);
+        const wb = Math.max(w1, w2);
+        const ck = `${wa},${wb}`;
+        if (!cEdges.has(ck)) {
+          const pw1 = vList[w1];
+          const pw2 = vList[w2];
+          cEdges.set(ck, { aI: wa, bI: wb, l0: Math.hypot(pw2[0] - pw1[0], pw2[1] - pw1[1]) });
+        }
       }
       hinges.push([u1, v1, w1, w2, pol, isCr, ph]);
     }
@@ -815,7 +824,7 @@
             let t0, t1;
             if (ph < -0.5) { t0 = 0.0; t1 = 0.45; }
             else if (ph <= 0.1) { t0 = 0.05; t1 = 0.60; }
-            else if (ph >= 0.9) { t0 = 0.40; t1 = 0.94; }
+            else if (ph >= 0.9) { t0 = 0.40; t1 = 0.88; }
             else { t0 = 0.05; t1 = 0.88; }
             const uu = Math.max(0.0, Math.min(1.0, (tv - t0) / (t1 - t0)));
             tgt = pol * (0.996 * Math.PI) * uu * uu * (3.0 - 2.0 * uu);
@@ -871,22 +880,82 @@
       keyframes.push(pos.map((p) => [p[0], p[1], p[2]]));
     }
 
-    let maxEndXy = 0.0;
     const endKf = keyframes[keyframes.length - 1];
-    for (let fi = 0; fi < polysIdx.length; fi++) {
-      const { a: aM, b: bM, c: cM, dd: dM, tx, ty } = fMot[fi];
-      const poly = polysIdx[fi];
-      for (let j = 0; j < poly.length; j++) {
-        const vi = poly[j];
-        const [x0, y0] = vList[vi];
-        const ex = aM * x0 + bM * y0 + tx;
-        const ey = cM * x0 + dM * y0 + ty;
-        const pEnd = endKf[vi];
-        const errXy = Math.hypot(pEnd[0] - ex, pEnd[1] - ey);
-        if (errXy > maxEndXy) maxEndXy = errXy;
+    for (const kfConv of [keyframes[65], endKf]) {
+      let maxEndXy = 0.0;
+      for (let fi = 0; fi < polysIdx.length; fi++) {
+        const { a: aM, b: bM, c: cM, dd: dM, tx, ty } = fMot[fi];
+        const poly = polysIdx[fi];
+        for (let j = 0; j < poly.length; j++) {
+          const vi = poly[j];
+          const [x0, y0] = vList[vi];
+          const ex = aM * x0 + bM * y0 + tx;
+          const ey = cM * x0 + dM * y0 + ty;
+          const pEnd = kfConv[vi];
+          const errXy = Math.hypot(pEnd[0] - ex, pEnd[1] - ey);
+          if (errXy > maxEndXy) maxEndXy = errXy;
+        }
+      }
+      if (maxEndXy > 0.25) return null;
+    }
+    for (let ki = 1; ki < keyframes.length; ki++) {
+      const kf = keyframes[ki];
+      for (let ei = 0; ei < edgeItems.length; ei++) {
+        const { aI, bI, l0 } = edgeItems[ei];
+        if (l0 <= 1e-6) continue;
+        const pa = kf[aI];
+        const pb = kf[bI];
+        const dl = Math.hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]);
+        if (dl < 0.87 * l0 || dl > 1.13 * l0) return null;
       }
     }
-    if (maxEndXy > 0.25) return null;
+    const kfMid = keyframes[Math.floor(nSteps / 2)];
+    let baseZMid = 0.0;
+    for (let j = 0; j < polysIdx[baseF].length; j++) baseZMid += kfMid[polysIdx[baseF][j]][2];
+    baseZMid /= polysIdx[baseF].length;
+    for (const { f1, f2 } of creases.values()) {
+      if (f1 === baseF || f2 === baseF) {
+        const otherF = f1 === baseF ? f2 : f1;
+        const polyO = polysIdx[otherF];
+        let czMid = 0.0;
+        for (let j = 0; j < polyO.length; j++) czMid += kfMid[polyO[j]][2];
+        czMid /= polyO.length;
+        if (fZPost[otherF] < zBasePost && czMid >= baseZMid - 0.002) return null;
+        if (fZPost[otherF] > zBasePost && czMid <= baseZMid + 0.002) return null;
+      }
+    }
+    const basePoly = polysIdx[baseF];
+    for (const kiS of [65, nSteps]) {
+      const kfS = keyframes[kiS];
+      let bzS = 0.0;
+      let bx0 = Infinity, bx1 = -Infinity, by0 = Infinity, by1 = -Infinity;
+      for (let j = 0; j < basePoly.length; j++) {
+        const p = kfS[basePoly[j]];
+        bzS += p[2];
+        if (p[0] < bx0) bx0 = p[0];
+        if (p[0] > bx1) bx1 = p[0];
+        if (p[1] < by0) by0 = p[1];
+        if (p[1] > by1) by1 = p[1];
+      }
+      bzS /= basePoly.length;
+      for (let fiS = 0; fiS < polysIdx.length; fiS++) {
+        if (fiS === baseF || fZPost[fiS] === zBasePost) continue;
+        const polyS = polysIdx[fiS];
+        let fx0 = Infinity, fx1 = -Infinity, fy0 = Infinity, fy1 = -Infinity, czS = 0.0;
+        for (let j = 0; j < polyS.length; j++) {
+          const p = kfS[polyS[j]];
+          czS += p[2];
+          if (p[0] < fx0) fx0 = p[0];
+          if (p[0] > fx1) fx1 = p[0];
+          if (p[1] < fy0) fy0 = p[1];
+          if (p[1] > fy1) fy1 = p[1];
+        }
+        czS /= polyS.length;
+        if (fx1 <= bx0 + 1e-4 || fx0 >= bx1 - 1e-4 || fy1 <= by0 + 1e-4 || fy0 >= by1 - 1e-4) continue;
+        if (fZPost[fiS] < zBasePost && czS > bzS + 0.045) return null;
+        if (fZPost[fiS] > zBasePost && czS < bzS - 0.045) return null;
+      }
+    }
 
     const fineBary = new Array(numTris);
     for (let tid = 0; tid < numTris; tid++) {
@@ -917,6 +986,84 @@
         bTri[k] = best;
       }
       fineBary[tid] = bTri;
+    }
+
+    const sampleKfs = [];
+    for (let ki = 6; ki < nSteps; ki += 6) sampleKfs.push(ki);
+    sampleKfs.push(68, 70, nSteps);
+    for (let sIdx = 0; sIdx < sampleKfs.length; sIdx++) {
+      const kf = keyframes[sampleKfs[sIdx]];
+      for (let tid = 0; tid < numTris; tid++) {
+        const bt = fineBary[tid];
+        const fpts = new Array(3);
+        for (let k = 0; k < 3; k++) {
+          const [aI, bI, cI, wa, wb, wc] = bt[k];
+          const pa = kf[aI], pb = kf[bI], pc = kf[cI];
+          fpts[k] = [
+            wa * pa[0] + wb * pb[0] + wc * pc[0],
+            wa * pa[1] + wb * pb[1] + wc * pc[1],
+            wa * pa[2] + wb * pb[2] + wc * pc[2],
+          ];
+        }
+        const vpTri = vPre[tid];
+        for (let k = 0; k < 3; k++) {
+          const kn = (k + 1) % 3;
+          const l0 = Math.hypot(vpTri[kn][0] - vpTri[k][0], vpTri[kn][1] - vpTri[k][1]);
+          if (l0 <= 1e-6) continue;
+          const dx = fpts[kn][0] - fpts[k][0];
+          const dy = fpts[kn][1] - fpts[k][1];
+          const dz = fpts[kn][2] - fpts[k][2];
+          const dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (dl < 0.855 * l0 || dl > 1.149 * l0) return null;
+        }
+      }
+    }
+    for (const tSample of [0.92, 0.94, 0.96, 0.98]) {
+      const ft = tSample * nSteps;
+      const k0 = Math.min(nSteps, Math.max(0, Math.floor(ft)));
+      const k1 = Math.min(nSteps, k0 + 1);
+      const al = ft - k0;
+      const kf0 = keyframes[k0], kf1 = keyframes[k1];
+      const pBlend = new Array(kf0.length);
+      for (let i = 0; i < kf0.length; i++) {
+        pBlend[i] = [
+          kf0[i][0] * (1.0 - al) + kf1[i][0] * al,
+          kf0[i][1] * (1.0 - al) + kf1[i][1] * al,
+          kf0[i][2] * (1.0 - al) + kf1[i][2] * al,
+        ];
+      }
+      const uEndS = (tSample - 0.90) / 0.10;
+      const sEndS = uEndS * uEndS * (3.0 - 2.0 * uEndS);
+      for (let tid = 0; tid < numTris; tid++) {
+        const fiT = fid[tid];
+        const zTgt = (fZPost[fiT] - zBasePost) * 0.012;
+        const bt = fineBary[tid];
+        const vpTri = vPre[tid];
+        const vqTri = vPost[tid];
+        const fpts = new Array(3);
+        for (let k = 0; k < 3; k++) {
+          const [aI, bI, cI, wa, wb, wc] = bt[k];
+          const pa = pBlend[aI], pb = pBlend[bI], pc = pBlend[cI];
+          const bx = wa * pa[0] + wb * pb[0] + wc * pc[0];
+          const by = wa * pa[1] + wb * pb[1] + wc * pc[1];
+          const bz = wa * pa[2] + wb * pb[2] + wc * pc[2];
+          fpts[k] = [
+            bx * (1.0 - sEndS) + vqTri[k][0] * sEndS,
+            by * (1.0 - sEndS) + vqTri[k][1] * sEndS,
+            bz * (1.0 - sEndS) + zTgt * sEndS,
+          ];
+        }
+        for (let k = 0; k < 3; k++) {
+          const kn = (k + 1) % 3;
+          const l0 = Math.hypot(vpTri[kn][0] - vpTri[k][0], vpTri[kn][1] - vpTri[k][1]);
+          if (l0 <= 1e-6) continue;
+          const dx = fpts[kn][0] - fpts[k][0];
+          const dy = fpts[kn][1] - fpts[k][1];
+          const dz = fpts[kn][2] - fpts[k][2];
+          const dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (dl < 0.855 * l0 || dl > 1.149 * l0) return null;
+        }
+      }
     }
 
     const coarseCreases = Array.from(creases.values())
@@ -1392,8 +1539,9 @@
     const fpList = Array.from(fpMap.values()).sort((p1, p2) => (p1.a - p2.a) || (p1.b - p2.b));
 
     const maxZPost = postState.reduce((mx, ts) => (ts.z > mx ? ts.z : mx), 1);
-    const zPostFn = (ts) => (undersideView ? maxZPost - ts.z : ts.z);
-    const coarseCp = (step && step.fold_type === "cp_collapse")
+    const isCpCollapse = Boolean(step && step.fold_type === "cp_collapse");
+    const zPostFn = isCpCollapse ? ((ts) => (undersideView ? maxZPost - ts.z : ts.z)) : null;
+    const coarseCp = isCpCollapse
       ? buildCoarseCpSolutionJS(preState, postState, topo, gxFn, gyFn, zPostFn)
       : null;
 
@@ -1408,6 +1556,7 @@
       edgeList,
       fpList,
       coarseCp,
+      zPostFn,
     };
     viewCache.set(cacheKey, cache);
     return cache;
@@ -1458,7 +1607,7 @@
     }
 
     const cache = getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, undersideView);
-    const { vPreAll, mot, nodeIdOf, mcStackGroups, nodePinned, nodesList, edgeList, fpList } = cache;
+    const { vPreAll, mot, nodeIdOf, mcStackGroups, nodePinned, nodesList, edgeList, fpList, zPostFn } = cache;
 
     const mcMeta = new Array(numTris).fill(null);
     for (let gIdx = 0; gIdx < mcStackGroups.length; gIdx++) {
@@ -1475,7 +1624,7 @@
     const cosTh = Math.cos(th);
     const sinTh = Math.sin(th);
 
-    const evalFacePt = (tid, px0, py0, zRest) => {
+    const evalFacePt = (tid, px0, py0, zRest, archSign = 1.0) => {
       const { a, b, c, dd, tx, ty } = mot[tid];
       const det = a * dd - b * c;
       const px1 = a * px0 + b * py0 + tx;
@@ -1483,7 +1632,7 @@
       if (det === 1) {
         if (a === 1 && b === 0 && c === 0 && dd === 1) {
           const disp = Math.hypot(tx, ty);
-          return [px0 + s * tx, py0 + s * ty, zRest + MC_TRANSLATE_LIFT * disp * sinT];
+          return [px0 + s * tx, py0 + s * ty, zRest + archSign * MC_TRANSLATE_LIFT * disp * sinT];
         }
         const dInv = (1 - a) * (1 - dd) - b * c;
         const cx = ((1 - dd) * tx + b * ty) / dInv;
@@ -1499,10 +1648,10 @@
           return [
             cx + rxR + dt * layerStep * sinTh * urx,
             cy + ryR + dt * layerStep * sinTh * ury,
-            zMid + MC_ROT_Z_SCALE * rDist * sinT + dt * layerStep * cosTh,
+            zMid + archSign * MC_ROT_Z_SCALE * rDist * sinT + dt * layerStep * cosTh,
           ];
         }
-        return [cx + rxR, cy + ryR, zRest + MC_ROT_Z_SCALE * rDist * sinT];
+        return [cx + rxR, cy + ryR, zRest + archSign * MC_ROT_Z_SCALE * rDist * sinT];
       }
 
       let ux, uy;
@@ -1525,22 +1674,85 @@
         const [zMid, dt] = mcMeta[tid];
         const signD = sd >= 0.0 ? 1.0 : -1.0;
         const nLen = Math.hypot(cosTh, MC_ARCH_SCALE * sinTh);
-        const nHoriz = (-signD * MC_ARCH_SCALE * sinTh) / nLen;
+        const nHoriz = (-archSign * signD * MC_ARCH_SCALE * sinTh) / nLen;
         const nVert = cosTh / nLen;
         const x3 = fx + glide * s * ux + (sd * cosTh + dt * layerStep * nHoriz) * nx;
         const y3 = fy + glide * s * uy + (sd * cosTh + dt * layerStep * nHoriz) * ny;
-        const z3 = zMid + Math.abs(sd) * sinTh * MC_ARCH_SCALE + dt * layerStep * nVert;
+        const z3 = zMid + archSign * Math.abs(sd) * sinTh * MC_ARCH_SCALE + dt * layerStep * nVert;
         return [x3, y3, z3];
       }
       return [
         fx + glide * s * ux + sd * cosTh * nx,
         fy + glide * s * uy + sd * cosTh * ny,
-        zRest + Math.abs(sd) * sinTh * MC_ARCH_SCALE,
+        zRest + archSign * Math.abs(sd) * sinTh * MC_ARCH_SCALE,
       ];
     };
 
+    let baseZPost = null;
+    const isBelowBase = new Uint8Array(numTris);
+    const isAboveBase = new Uint8Array(numTris);
+    let hasBelowBase = false;
+    let zBaseEff = null;
+    if (zPostFn !== null) {
+      const statZCounts = new Map();
+      for (let tid = 0; tid < numTris; tid++) {
+        if (!movingSet.has(tid)) {
+          const zv = zPostFn(postState[tid]);
+          statZCounts.set(zv, (statZCounts.get(zv) || 0) + 1);
+        }
+      }
+      let bestCnt = -1;
+      statZCounts.forEach((cnt, zv) => {
+        if (cnt > bestCnt || (cnt === bestCnt && zv < baseZPost)) {
+          bestCnt = cnt;
+          baseZPost = zv;
+        }
+      });
+      if (baseZPost !== null) {
+        for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+          const tid = movingIds[mIdx];
+          const zv = zPostFn(postState[tid]);
+          if (zv < baseZPost) {
+            isBelowBase[tid] = 1;
+            hasBelowBase = true;
+          } else if (zv > baseZPost) {
+            isAboveBase[tid] = 1;
+          }
+        }
+        if (hasBelowBase) {
+          let baseHSum = 0.0;
+          let baseHCnt = 0;
+          for (let tid = 0; tid < numTris; tid++) {
+            if (!movingSet.has(tid) && zPostFn(postState[tid]) === baseZPost) {
+              baseHSum += (1.0 - s) * hPre[tid] + s * hPost[tid];
+              baseHCnt += 1;
+            }
+          }
+          if (baseHCnt > 0) zBaseEff = baseHover + (baseHSum / baseHCnt) * layerStep;
+        }
+      }
+    }
+    const preIsFlat = preState.every((ts) => ts.z === 0);
+
+    const archSignByTid = new Float64Array(numTris).fill(1.0);
+    if (hasBelowBase) {
+      for (let tid = 0; tid < numTris; tid++) {
+        if (isBelowBase[tid]) archSignByTid[tid] = -1.0;
+      }
+      for (let gIdx = 0; gIdx < mcStackGroups.length; gIdx++) {
+        const { tids } = mcStackGroups[gIdx];
+        if (tids.some((tid) => !isBelowBase[tid])) {
+          for (let j = 0; j < tids.length; j++) archSignByTid[tids[j]] = 1.0;
+        }
+      }
+    }
+
     const numNodes = nodesList.length;
     const pos = new Array(numNodes);
+    const belowOnlyNodes = [];
+    const mixedSeamNodes = [];
+    const aboveOnlyNodes = [];
+    const clampSep = hasBelowBase && preIsFlat && zBaseEff !== null;
     for (let nid = 0; nid < numNodes; nid++) {
       const { isPinned, entries } = nodesList[nid];
       if (isPinned) {
@@ -1550,14 +1762,30 @@
         pos[nid] = [px0, py0, zPin];
       } else {
         let sx = 0, sy = 0, sz = 0, cnt = 0;
+        let hasNeg = false, hasPos = false, allAbove = true;
         for (let j = 0; j < entries.length; j++) {
           const e = entries[j];
           const [px0, py0] = vPreAll[e.tid][e.k];
           const zR = baseHover + ((1.0 - s) * hPre[e.tid] + s * hPost[e.tid]) * layerStep;
-          const p3 = evalFacePt(e.tid, px0, py0, zR);
+          const aSign = archSignByTid[e.tid];
+          if (aSign < 0.0) hasNeg = true;
+          else hasPos = true;
+          if (!isAboveBase[e.tid]) allAbove = false;
+          const p3 = evalFacePt(e.tid, px0, py0, zR, aSign);
           sx += p3[0]; sy += p3[1]; sz += p3[2]; cnt += 1;
         }
-        pos[nid] = [sx / cnt, sy / cnt, sz / cnt];
+        let pzN = sz / cnt;
+        if (clampSep) {
+          if (hasNeg && hasPos) {
+            mixedSeamNodes.push(nid);
+            pzN = zBaseEff;
+          } else if (hasNeg) {
+            belowOnlyNodes.push(nid);
+          } else if (allAbove) {
+            aboveOnlyNodes.push(nid);
+          }
+        }
+        pos[nid] = [sx / cnt, sy / cnt, pzN];
       }
     }
 
@@ -1573,7 +1801,9 @@
       fpDMax[fi] = best;
     }
 
-    for (let iter = 0; iter < MC_PBD_ITERATIONS; iter++) {
+    const pbdIters = hasBelowBase ? 60 : MC_PBD_ITERATIONS;
+    const zSepMargin = 0.5 * layerStep;
+    for (let iter = 0; iter < pbdIters; iter++) {
       for (let ei = 0; ei < edgeList.length; ei++) {
         const { a, b, l0 } = edgeList[ei];
         const pa = pos[a], pb = pos[b];
@@ -1601,11 +1831,37 @@
         if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
         if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
       }
-      for (let ni = 0; ni < numNodes; ni++) {
-        if (!nodePinned[ni] && pos[ni][2] < baseHover) {
-          pos[ni][2] = baseHover;
+      if (!hasBelowBase) {
+        for (let ni = 0; ni < numNodes; ni++) {
+          if (!nodePinned[ni] && pos[ni][2] < baseHover) {
+            pos[ni][2] = baseHover;
+          }
+        }
+      } else if (clampSep) {
+        const zCap = zBaseEff - zSepMargin;
+        for (let bi = 0; bi < belowOnlyNodes.length; bi++) {
+          const nid = belowOnlyNodes[bi];
+          if (pos[nid][2] > zCap) pos[nid][2] = zCap;
+        }
+        for (let mi = 0; mi < mixedSeamNodes.length; mi++) {
+          const nid = mixedSeamNodes[mi];
+          if (pos[nid][2] > zBaseEff) pos[nid][2] = zBaseEff;
+        }
+        const zMin = zBaseEff + zSepMargin;
+        for (let ai = 0; ai < aboveOnlyNodes.length; ai++) {
+          const nid = aboveOnlyNodes[ai];
+          if (pos[nid][2] < zMin) pos[nid][2] = zMin;
         }
       }
+    }
+
+    let zLift = 0.0;
+    if (hasBelowBase) {
+      let minZ = baseHover;
+      for (let ni = 0; ni < numNodes; ni++) {
+        if (pos[ni][2] < minZ) minZ = pos[ni][2];
+      }
+      if (minZ < baseHover) zLift = baseHover - minZ;
     }
 
     const outVerts = new Array(numTris);
@@ -1617,7 +1873,7 @@
     for (let tid = 0; tid < numTris; tid++) {
       const zEff = (1.0 - s) * hPre[tid] + s * hPost[tid];
       if (!movingSet.has(tid)) {
-        const zStat = baseHover + zEff * layerStep;
+        const zStat = baseHover + zEff * layerStep + zLift;
         outVerts[tid] = vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat]);
         outPasses[tid] = 1;
         outRanks[tid] = zEff;
@@ -1628,12 +1884,12 @@
         const p1v = pos[nodeIdOf[tid * 3 + 1]];
         const p2v = pos[nodeIdOf[tid * 3 + 2]];
         const pts = [
-          [p0v[0], p0v[1], p0v[2]],
-          [p1v[0], p1v[1], p1v[2]],
-          [p2v[0], p2v[1], p2v[2]],
+          [p0v[0], p0v[1], p0v[2] + zLift],
+          [p1v[0], p1v[1], p1v[2] + zLift],
+          [p2v[0], p2v[1], p2v[2] + zLift],
         ];
         outVerts[tid] = pts;
-        outPasses[tid] = 2;
+        outPasses[tid] = (hasBelowBase && archSignByTid[tid] < 0.0) ? 0 : 2;
         outRanks[tid] = zEff;
         outNormals[tid] = null;
         outPlaneOffsets[tid] = null;
@@ -3945,6 +4201,7 @@
   const chkAdvanced = document.getElementById("chk-advanced");
   const chkHalfGrid = document.getElementById("chk-half-grid");
   const chkAdversarial = document.getElementById("chk-adversarial");
+  const chkImageOrient = document.getElementById("chk-image-orient");
   const inputTitle = document.getElementById("input-title");
   const selectPaper = document.getElementById("select-paper");
   const rangeInches = document.getElementById("range-inches");
@@ -3952,6 +4209,7 @@
   const inputBackColor = document.getElementById("input-back-color");
   const chkDuplex = document.getElementById("chk-duplex");
   const chkSolution = document.getElementById("chk-solution");
+  const chkTileMarks = document.getElementById("chk-tile-marks");
   const btnGenerate = document.getElementById("btn-generate");
   const btnCancelGen = document.getElementById("btn-cancel-gen");
   const btnPrint = document.getElementById("btn-print-browser");
@@ -4995,6 +5253,11 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         const imgBytes = await getActiveImageBytes();
         if (token !== state.activeGenToken) return;
 
+        const halfGridVal = !chkHalfGrid.disabled && chkHalfGrid.checked
+          ? (state.difficulty === "master" ? "auto" : "true")
+          : "false";
+        const optOrientVal = chkImageOrient && !chkImageOrient.checked ? "false" : "true";
+        const tileMarksBool = chkTileMarks ? Boolean(chkTileMarks.checked) : true;
         const params = {
           title: inputTitle.value || "FoldingPuzzle",
           difficulty: state.difficulty,
@@ -5003,13 +5266,15 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
           seed: inputSeed.value.trim(),
           allow_diagonal: chkDiagonal.checked ? "true" : "false",
           allow_advanced: chkAdvanced.checked ? "true" : "false",
-          allow_half_grid: !chkHalfGrid.disabled && chkHalfGrid.checked ? "true" : "false",
+          allow_half_grid: halfGridVal,
           enable_adversarial: chkAdversarial && !chkAdversarial.checked ? "false" : "true",
+          optimize_orientation: optOrientVal,
           paper_size: selectPaper.value,
           puzzle_inches: Number(rangeInches.value),
           back_color: state.backColor,
           include_duplex_back: Boolean(chkDuplex.checked),
           include_solution: Boolean(chkSolution.checked),
+          foldology_tile_marks: tileMarksBool,
         };
         const msg = await callWasm(
           "generate",
@@ -5031,6 +5296,11 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         } else if (state.selectedSample) {
           fd.append("sample_id", state.selectedSample);
         }
+        const halfGridVal = !chkHalfGrid.disabled && chkHalfGrid.checked
+          ? (state.difficulty === "master" ? "auto" : "true")
+          : "false";
+        const optOrientVal = chkImageOrient && !chkImageOrient.checked ? "false" : "true";
+        const tileMarksBool = chkTileMarks ? Boolean(chkTileMarks.checked) : true;
         fd.append("title", inputTitle.value || "FoldingPuzzle");
         fd.append("difficulty", state.difficulty);
         fd.append("grid_size", String(gridN));
@@ -5038,13 +5308,15 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         fd.append("seed", inputSeed.value.trim());
         fd.append("allow_diagonal", chkDiagonal.checked ? "true" : "false");
         fd.append("allow_advanced", chkAdvanced.checked ? "true" : "false");
-        fd.append("allow_half_grid", !chkHalfGrid.disabled && chkHalfGrid.checked ? "true" : "false");
+        fd.append("allow_half_grid", halfGridVal);
         fd.append("enable_adversarial", chkAdversarial && !chkAdversarial.checked ? "false" : "true");
+        fd.append("optimize_orientation", optOrientVal);
         fd.append("paper_size", selectPaper.value);
         fd.append("puzzle_inches", rangeInches.value);
         fd.append("back_color", state.backColor);
         fd.append("include_duplex_back", String(chkDuplex.checked));
         fd.append("include_solution", String(chkSolution.checked));
+        fd.append("foldology_tile_marks", String(tileMarksBool));
 
         const res = await fetch(resolvePageUrl("api/generate"), { method: "POST", body: fd });
         const rawText = await res.text();
@@ -6145,6 +6417,12 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
   }
   chkDuplex.addEventListener("change", () => generatePuzzle());
   chkSolution.addEventListener("change", () => generatePuzzle());
+  if (chkImageOrient) {
+    chkImageOrient.addEventListener("change", () => generatePuzzle());
+  }
+  if (chkTileMarks) {
+    chkTileMarks.addEventListener("change", () => generatePuzzle());
+  }
 
   btnShuffle.addEventListener("click", () => {
     inputSeed.value = String(Math.floor(1000 + Math.random() * 99000));

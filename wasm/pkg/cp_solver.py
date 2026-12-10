@@ -26,6 +26,9 @@ import random
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from .engine import (
+    MAX_COMPLEX_CP_ANCHOR_RATIO,
+    MIN_COMPLEX_CP_BACK_ISLANDS,
+    MIN_COMPLEX_CP_STEALTH_AT_8X8,
     FoldStep,
     PuzzleDesign,
     SheetTopology,
@@ -55,6 +58,12 @@ _VEC_ANGLE_DEG: Dict[Tuple[int, int], int] = {
     (0, -1): 270,
     (1, -1): 315,
 }
+
+
+_D4_FE_CACHE: Dict[
+    Tuple[int, Tuple[Tuple[Tuple[float, float], Tuple[float, float]], ...], bool, bool, bool],
+    FrozenSet[int],
+] = {}
 
 
 @dataclass(frozen=True)
@@ -1287,6 +1296,194 @@ def _cp_miter_windmill_segs(
     return segs
 
 
+def _mirror_x_cp_segs(
+    half_segs: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
+    sim_grid: int,
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    if sim_grid < 8 or sim_grid % 8 != 0:
+        return None
+    scale = sim_grid / 8.0
+    g = float(sim_grid)
+    out: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
+    for (x1, y1), (x2, y2) in half_segs:
+        sx1, sy1 = float(x1) * scale, float(y1) * scale
+        sx2, sy2 = float(x2) * scale, float(y2) * scale
+        for a, b in (
+            ((sx1, sy1), (sx2, sy2)),
+            ((g - sx1, sy1), (g - sx2, sy2)),
+        ):
+            if a == b:
+                continue
+            out.add((a, b) if a < b else (b, a))
+    return sorted(out)
+
+
+_BILATERAL_HALF_MOLECULES: Dict[
+    str,
+    Tuple[Tuple[Tuple[Tuple[float, float], Tuple[float, float]], ...], Tuple[float, ...]],
+] = {
+    "double": (
+        (
+            ((0.0, 0.0), (2.0, 2.0)),
+            ((2.0, 0.0), (2.0, 8.0)),
+            ((2.0, 0.0), (3.0, 1.0)),
+            ((3.0, 1.0), (4.0, 1.0)),
+            ((3.0, 1.0), (2.0, 2.0)),
+            ((3.0, 1.0), (3.0, 5.0)),
+            ((0.0, 2.0), (4.0, 2.0)),
+            ((0.0, 2.0), (3.0, 5.0)),
+            ((0.0, 4.0), (4.0, 4.0)),
+            ((0.0, 4.0), (2.0, 6.0)),
+            ((2.0, 6.0), (3.0, 5.0)),
+            ((3.0, 5.0), (4.0, 5.0)),
+        ),
+        (1.0, 2.0, 4.0, 5.0),
+    ),
+    "swivel": (
+        (
+            ((2.0, 0.0), (2.0, 8.0)),
+            ((0.0, 4.0), (4.0, 4.0)),
+            ((0.0, 2.0), (3.0, 5.0)),
+            ((0.0, 5.0), (4.0, 5.0)),
+            ((3.0, 5.0), (2.0, 6.0)),
+            ((0.0, 6.0), (4.0, 6.0)),
+            ((2.0, 6.0), (4.0, 8.0)),
+        ),
+        (4.0, 5.0, 6.0),
+    ),
+    "band": (
+        (
+            ((0.0, 4.0), (4.0, 8.0)),
+            ((0.0, 1.0), (4.0, 1.0)),
+            ((1.0, 5.0), (4.0, 5.0)),
+            ((0.0, 6.0), (4.0, 6.0)),
+            ((3.0, 7.0), (4.0, 7.0)),
+            ((1.0, 5.0), (1.0, 8.0)),
+            ((2.0, 0.0), (2.0, 8.0)),
+            ((3.0, 7.0), (3.0, 8.0)),
+        ),
+        (1.0, 5.0, 6.0, 7.0),
+    ),
+}
+
+
+def _cp_bilateral_double_pleat_segs(
+    sim_grid: int,
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    """Bilateral nested double-pleat with +/-90 deg ear wings and isolated center island."""
+    return _mirror_x_cp_segs(_BILATERAL_HALF_MOLECULES["double"][0], sim_grid)
+
+
+def _cp_bilateral_swivel_pleat_segs(
+    sim_grid: int,
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    """Bilateral decoupled side-wrap with horizontal pleat and diagonal swivel ladder."""
+    return _mirror_x_cp_segs(_BILATERAL_HALF_MOLECULES["swivel"][0], sim_grid)
+
+
+def _cp_bilateral_band_pleat_segs(
+    sim_grid: int,
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    """Bilateral asymmetric diagonal-band pleat with staggered pocket folds."""
+    return _mirror_x_cp_segs(_BILATERAL_HALF_MOLECULES["band"][0], sim_grid)
+
+
+_ASYMMETRIC_CORRIDOR_PARAMS: Tuple[
+    Tuple[Tuple[int, int], Tuple[int, int], Tuple[str, int], Tuple[str, int]], ...
+] = (
+    ((1, 5), (1, 5), ("D1", -4), ("D2", 10)),
+    ((3, 7), (1, 5), ("D1", -2), ("D2", 12)),
+    ((2, 6), (2, 6), ("D1", -4), ("D1", 4)),
+    ((3, 7), (1, 5), ("D1", -2), ("D1", 6)),
+)
+
+
+def _clip_diag_full_cp(
+    kind: str, param: int, sim_grid: int
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    pts: List[Tuple[float, float]] = []
+    for x in range(sim_grid + 1):
+        y = x - param if kind == "D1" else param - x
+        if 0 <= y <= sim_grid:
+            pts.append((float(x), float(y)))
+    if len(pts) < 2:
+        return None
+    return (pts[0], pts[-1])
+
+
+def _cp_asymmetric_corridor_segs(
+    sim_grid: int,
+    vx: Tuple[int, int] = (1, 5),
+    hy: Tuple[int, int] = (1, 5),
+    d1: Tuple[str, int] = ("D1", -4),
+    d2: Tuple[str, int] = ("D2", 10),
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    """Asymmetric Foldology-style 8x8 -> 4x4 diagonal corridor + offset box pleats."""
+    if sim_grid < 8 or sim_grid % 8 != 0:
+        return None
+    scale = sim_grid / 8.0
+    g = float(sim_grid)
+    out: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
+    for x in vx:
+        sx = float(x) * scale
+        a, b = (sx, 0.0), (sx, g)
+        out.add((a, b) if a < b else (b, a))
+    for y in hy:
+        sy = float(y) * scale
+        a, b = (0.0, sy), (g, sy)
+        out.add((a, b) if a < b else (b, a))
+    for k_d, p_d in (d1, d2):
+        seg = _clip_diag_full_cp(k_d, int(round(p_d * scale)), sim_grid)
+        if seg is None:
+            return None
+        a, b = seg
+        if a != b:
+            out.add((a, b) if a < b else (b, a))
+    return sorted(out)
+
+
+def _cp_asymmetric_chimera_segs(
+    sim_grid: int,
+    variant: str = "double",
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    """Combine a complex bilateral half-molecule (x<=4) with a clean orthogonal right wrap."""
+    if sim_grid < 8 or sim_grid % 8 != 0:
+        return None
+    entry = _BILATERAL_HALF_MOLECULES.get(variant)
+    if entry is None:
+        return None
+    left_half, seam_ys = entry
+
+    scale = sim_grid / 8.0
+    out: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
+    all_raw: List[Tuple[Tuple[float, float], Tuple[float, float]]] = list(left_half)
+    all_raw.extend(((4.0, y), (8.0, y)) for y in seam_ys)
+    all_raw.append(((6.0, 0.0), (6.0, 8.0)))
+    for (x1, y1), (x2, y2) in all_raw:
+        a = (float(x1) * scale, float(y1) * scale)
+        b = (float(x2) * scale, float(y2) * scale)
+        if a != b:
+            out.add((a, b) if a < b else (b, a))
+    return sorted(out)
+
+
+def _synthesize_asymmetric_cp_variants(
+    sim_grid: int,
+    rng: random.Random,
+) -> List[Tuple[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]]]:
+    """Synthesize asymmetric corridor and half-sheet chimera CP candidates for `sim_grid`."""
+    out: List[Tuple[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]]] = []
+    vx, hy, d1, d2 = rng.choice(_ASYMMETRIC_CORRIDOR_PARAMS)
+    c_segs = _cp_asymmetric_corridor_segs(sim_grid, vx=vx, hy=hy, d1=d1, d2=d2)
+    if c_segs:
+        out.append(("Asymmetric Diagonal-Corridor", c_segs))
+    variant = rng.choice(("double", "swivel", "band"))
+    m_segs = _cp_asymmetric_chimera_segs(sim_grid, variant=variant)
+    if m_segs:
+        out.append((f"Asymmetric {variant.title()}-Pleat", m_segs))
+    return out
+
+
 def _fujimoto_diamond_folded_edges(
     topo: SheetTopology, sim_grid: int, sim_target: int, cx: int, cy: int, r: int = 1
 ) -> Optional[FrozenSet[int]]:
@@ -1518,6 +1715,7 @@ def generate_cp_candidates(
         prefer_cyc: bool,
         max_sols: int = 3,
         node_limit: int = 12000,
+        allow_cyc: bool = True,
     ) -> None:
         if not fe or (not allow_diagonal and _has_diagonal_edges(topo, fe)) or not check_kawasaki(topo, fe):
             return
@@ -1530,7 +1728,7 @@ def generate_cp_candidates(
                 flip_orientation=flp,
                 require_top_nz=1,
                 require_bottom_nz=-1,
-                allow_cyclic=True,
+                allow_cyclic=allow_cyc,
                 prefer_cyclic=prefer_cyc,
                 max_solutions=max_sols,
                 node_limit=node_limit,
@@ -1567,15 +1765,32 @@ def generate_cp_candidates(
                 if sig not in seen_signatures:
                     seen_signatures.add(sig)
                     results.append(design)
-            if results and len([r for r in results if r.steps[0].compound_params and r.steps[0].compound_params.get("cp_name") == cp_name]) >= max_sols:
+            min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * max(1.0, sim_grid / 8.0)))
+            qualifying = [
+                r
+                for r in results
+                if r.steps[0].compound_params
+                and r.steps[0].compound_params.get("cp_name") == cp_name
+                and r.metrics.back_islands >= MIN_COMPLEX_CP_BACK_ISLANDS
+                and r.metrics.max_fragment_tris <= MAX_COMPLEX_CP_ANCHOR_RATIO * max(1, len(r.front_tri_to_target))
+                and (prefer_cyc or r.metrics.stealth_creases >= min_stealth)
+            ]
+            if len(qualifying) >= max_sols:
                 break
 
-    # Random D4 transform helper per catalog entry
+    # Random D4 transform helper per catalog entry (caches canonical 8x8 folded_edges by D4 key)
     def _d4_fe(segs: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]]) -> FrozenSet[int]:
         tr = rng.choice((False, True))
         fx = rng.choice((False, True))
         fy = rng.choice((False, True))
-        return edges_from_segments(topo, _xform_cp_segs(segs, sim_grid, tr, fx, fy))
+        seg_key = tuple(((a[0], a[1]), (b[0], b[1])) for a, b in segs)
+        ck = (sim_grid, seg_key, tr, fx, fy)
+        cached_fe = _D4_FE_CACHE.get(ck)
+        if cached_fe is not None:
+            return cached_fe
+        fe_out = edges_from_segments(topo, _xform_cp_segs(segs, sim_grid, tr, fx, fy))
+        _D4_FE_CACHE[ck] = fe_out
+        return fe_out
 
     # 1. Cyclic 4-Way Pinwheel Interlock (works on integer & half-grid offsets!)
     margin = sim_grid - sim_target
@@ -1631,7 +1846,36 @@ def generate_cp_candidates(
         if fe_tw is not None:
             _try_solve_fe(fe_tw, "Fujimoto Diamond Twist", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
 
-    # 5. CSP Re-Layering of up to 1 existing compound design into alternate non-crossing overlaps
+    # 5. Bilateral & Asymmetric Foldology-style Pleat/Swivel/Corridor Molecules
+    # Intentionally scoped to integer 8x8 -> 4x4 (subgrid=1) grids; half-grid master uses
+    # 2/4-corner miter windmill templates above while keeping segment builders grid-scalable.
+    if allow_diagonal and subgrid == 1 and sim_grid == 8 and sim_target == 4:
+        for label, segs_fn in (
+            ("Bilateral Double-Pleat", _cp_bilateral_double_pleat_segs),
+            ("Bilateral Swivel-Pleat", _cp_bilateral_swivel_pleat_segs),
+            ("Bilateral Band-Pleat", _cp_bilateral_band_pleat_segs),
+        ):
+            b_segs = segs_fn(sim_grid)
+            if b_segs:
+                _try_solve_fe(
+                    _d4_fe(b_segs),
+                    label,
+                    prefer_cyc=False,
+                    allow_cyc=False,
+                    max_sols=1,
+                    node_limit=cat_limit,
+                )
+        for a_label, a_segs in _synthesize_asymmetric_cp_variants(sim_grid, rng):
+            _try_solve_fe(
+                _d4_fe(a_segs),
+                a_label,
+                prefer_cyc=False,
+                allow_cyc=False,
+                max_sols=1,
+                node_limit=cat_limit,
+            )
+
+    # 6. CSP Re-Layering of up to 1 existing compound design into alternate non-crossing overlaps
     if allow_diagonal:
         comp_existing = [
             d

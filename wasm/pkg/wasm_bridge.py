@@ -8,11 +8,13 @@ both inside a Pyodide Web Worker in the browser and behind the FastAPI server.
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import replace
 import io
 import json
 import base64
+import math
 import os
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 import uuid
 
 from PIL import Image
@@ -122,17 +124,37 @@ def parse_bool_override(value: Optional[Union[str, bool]]) -> Optional[bool]:
     return None
 
 
-def parse_crop_box(crop_str: Optional[str]) -> Optional[Tuple[float, float, float]]:
-    """Parse comma-separated 'cx,cy,scale' crop box string."""
-    if not crop_str:
+def parse_crop_box(
+    crop_value: Optional[Union[str, Sequence[Any]]],
+) -> Optional[Tuple[float, float, float]]:
+    """Parse 'cx,cy,scale' crop box string or 3-element numeric sequence."""
+    if crop_value is None:
         return None
-    parts = [p.strip() for p in str(crop_str).split(",")]
+    if isinstance(crop_value, str):
+        text = crop_value.strip()
+        if not text:
+            return None
+        parts: Sequence[Any] = [p.strip() for p in text.split(",")]
+    elif isinstance(crop_value, (list, tuple)):
+        parts = crop_value
+    else:
+        raise ValueError("Invalid crop_box: expected 'cx,cy,scale' string or 3-element sequence.")
+
     if len(parts) != 3:
-        return None
+        raise ValueError("Invalid crop_box: expected 3 values (cx, cy, scale).")
+
     try:
-        return (float(parts[0]), float(parts[1]), float(parts[2]))
-    except ValueError:
-        return None
+        vals = []
+        for item in parts:
+            if isinstance(item, bool):
+                raise ValueError("Boolean value is not allowed in crop_box.")
+            num = float(item)
+            if not math.isfinite(num):
+                raise ValueError("Non-finite value is not allowed in crop_box.")
+            vals.append(num)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid crop_box: {exc}") from exc
+    return (vals[0], vals[1], vals[2])
 
 
 def img_to_data_url(img: Image.Image, max_side: int = 960, fmt: str = "PNG") -> str:
@@ -272,6 +294,8 @@ def generate_design_from_params(
     allow_half_grid: Optional[Union[str, bool]] = None,
     allow_cp_solver: Optional[Union[str, bool]] = None,
     enable_adversarial: Optional[Union[str, bool]] = True,
+    base_image: Optional[Image.Image] = None,
+    crop_box: Optional[Tuple[float, float, float]] = None,
 ) -> PuzzleDesign:
     """Resolve UI parameters, generate a puzzle design, and verify correctness."""
     parsed_seed = _parse_seed(seed)
@@ -308,6 +332,8 @@ def generate_design_from_params(
         allow_half_grid=hg_override,
         allow_cp_solver=cp_override,
         enable_adversarial_scoring=adv_score_flag,
+        base_image=base_image,
+        crop_box=crop_box,
     )
     if not verify_puzzle(design):
         raise RuntimeError("Generated puzzle failed verification.")
@@ -320,18 +346,7 @@ def render_previews_dict(
     opts: PrintOptions,
 ) -> Dict[str, str]:
     """Render fast preview PNG data URLs for the interactive studio."""
-    preview_opts = PrintOptions(
-        title=opts.title,
-        paper_size=opts.paper_size,
-        dpi=150,
-        puzzle_inches=opts.puzzle_inches,
-        cell_px=120,
-        back_color=opts.back_color,
-        gray_color=opts.gray_color,
-        include_duplex_back=opts.include_duplex_back,
-        include_solution=opts.include_solution,
-        crop_box=opts.crop_box,
-    )
+    preview_opts = replace(opts, dpi=150, cell_px=120)
     unfolded_clean = render_puzzle_image(base_img, design, preview_opts, draw_overlays=False)
     unfolded_with_grid = render_puzzle_image(base_img, design, preview_opts, draw_overlays=True)
     sheet_preview = render_printable_puzzle_page(base_img, design, preview_opts)
@@ -354,7 +369,7 @@ def render_export_pdf_bytes(
     opts: PrintOptions,
 ) -> Tuple[bytes, str]:
     """Render the 300-DPI multi-page PDF bundle and return (bytes, filename)."""
-    hi_opts = PrintOptions(**{**opts.__dict__, "dpi": 300, "cell_px": 240})
+    hi_opts = replace(opts, dpi=300, cell_px=240)
     pdf_bytes = render_pdf_bundle(base_img, design, hi_opts)
     fname = f"folding_puzzle_{design.difficulty}_{design.seed}.pdf"
     return pdf_bytes, fname
@@ -367,7 +382,7 @@ def render_export_png_bytes(
     asset_name: str,
 ) -> Tuple[bytes, str]:
     """Render a 300-DPI PNG asset and return (bytes, filename)."""
-    hi_opts = PrintOptions(**{**opts.__dict__, "dpi": 300, "cell_px": 240})
+    hi_opts = replace(opts, dpi=300, cell_px=240)
     if asset_name == "puzzle_sheet":
         img = render_printable_puzzle_page(base_img, design, hi_opts)
     elif asset_name == "puzzle_square":
@@ -405,7 +420,9 @@ def generate_studio_payload(
     gray_color: str = "#CBD5E1",
     include_duplex_back: bool = True,
     include_solution: bool = True,
-    crop_box: Optional[str] = None,
+    crop_box: Optional[Union[str, Sequence[float]]] = None,
+    foldology_tile_marks: Optional[Union[str, bool]] = True,
+    optimize_orientation: Optional[Union[str, bool]] = True,
     cache_job: bool = True,
 ) -> Dict[str, Any]:
     """Generate puzzle, sequential guide, and studio previews from image bytes."""
@@ -414,6 +431,12 @@ def generate_studio_payload(
         base_img = Image.open(io.BytesIO(raw)).convert("RGB")
     except Exception as exc:
         raise ValueError(f"Invalid image file: {exc}") from exc
+
+    parsed_crop = parse_crop_box(crop_box)
+    parsed_opt_orient = parse_bool_override(optimize_orientation)
+    opt_orient_flag = True if parsed_opt_orient is None else parsed_opt_orient
+    parsed_tile_marks = parse_bool_override(foldology_tile_marks)
+    tile_marks_flag = True if parsed_tile_marks is None else parsed_tile_marks
 
     design = generate_design_from_params(
         difficulty=difficulty,
@@ -426,9 +449,10 @@ def generate_studio_payload(
         allow_half_grid=allow_half_grid,
         allow_cp_solver=allow_cp_solver,
         enable_adversarial=enable_adversarial,
+        base_image=base_img if opt_orient_flag else None,
+        crop_box=parsed_crop if opt_orient_flag else None,
     )
 
-    parsed_crop = parse_crop_box(crop_box)
     opts = PrintOptions(
         title=str(title).strip() or "FoldingPuzzle",
         paper_size=str(paper_size),
@@ -440,6 +464,7 @@ def generate_studio_payload(
         include_duplex_back=bool(include_duplex_back),
         include_solution=bool(include_solution),
         crop_box=parsed_crop,
+        foldology_tile_marks=tile_marks_flag,
     )
 
     job_id = _store_wasm_job(CachedWasmJob(base_img, design, opts)) if cache_job else uuid.uuid4().hex[:12]
@@ -486,6 +511,8 @@ def generate_studio_json(
         include_duplex_back=params.get("include_duplex_back", True),
         include_solution=params.get("include_solution", True),
         crop_box=params.get("crop_box"),
+        foldology_tile_marks=params.get("foldology_tile_marks", True),
+        optimize_orientation=params.get("optimize_orientation", True),
     )
     return json.dumps(payload)
 

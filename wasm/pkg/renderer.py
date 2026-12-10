@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
-from .engine import FoldStep, PuzzleDesign, TriangleState, get_topology, reflect_4x
+from .engine import FoldStep, PuzzleDesign, TriangleState, _compute_square_crop_rect, get_topology, reflect_4x
 from .guide import (
     build_sequential_folding_guide,
     extract_hidden_layer_edges,
@@ -105,6 +105,7 @@ class PrintOptions:
     include_solution: bool = True
     show_3d_diagrams: bool = True
     crop_box: Optional[Tuple[float, float, float]] = None  # normalized (x0, y0, size) in [0, 1]
+    foldology_tile_marks: bool = True
 
 
 _MASK_CACHE: Dict[int, Tuple[Image.Image, Image.Image, Image.Image, Image.Image]] = {}
@@ -153,17 +154,7 @@ def prepare_square_base_image(
     """Convert `img` to RGB and center-crop (or custom square-crop) to `target_px x target_px`."""
     rgb = img.convert("RGB")
     w, h = rgb.size
-    if crop_box is not None:
-        nx, ny, nsize = crop_box
-        side = max(1, int(round(min(w, h) * max(0.05, min(1.0, nsize)))))
-        x0 = max(0, min(w - side, int(round(nx * w))))
-        y0 = max(0, min(h - side, int(round(ny * h))))
-        cropped = rgb.crop((x0, y0, x0 + side, y0 + side))
-    else:
-        side = min(w, h)
-        x0 = (w - side) // 2
-        y0 = (h - side) // 2
-        cropped = rgb.crop((x0, y0, x0 + side, y0 + side))
+    cropped = rgb.crop(_compute_square_crop_rect(w, h, crop_box))
     return cropped.resize((target_px, target_px), Image.Resampling.LANCZOS)
 
 
@@ -212,24 +203,57 @@ def render_puzzle_image(
     sq_base = prepare_square_base_image(base_image, base_px, opts.crop_box)
     gray_rgb = ImageColor.getrgb(opts.gray_color)
     back_rgb = ImageColor.getrgb(opts.back_color)
+    g_rgb = ImageColor.getrgb(opts.grid_color)
     back_tile = Image.new("RGB", (s_sim, s_sim), back_rgb)
     masks = _quarter_masks(s_sim)
 
+    mark_tiles = draw_overlays and opts.show_grid and opts.foldology_tile_marks
+    if mark_tiles:
+        # Pre-render cell-sized origami facets (gray) and contrast X marks (back) at sub-cell s_sim
+        g_base = Image.new("RGBA", (s_sim, s_sim), (*gray_rgb, 255))
+        g_ov = Image.new("RGBA", (s_sim, s_sim), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(g_ov)
+        facet_w = max(1, s_sim // 140)
+        cx_c = cy_c = 0.5 * s_sim
+        gdraw.polygon([(0, 0), (s_sim, 0), (cx_c, cy_c)], fill=(255, 255, 255, 26))
+        gdraw.polygon([(s_sim, 0), (s_sim, s_sim), (cx_c, cy_c)], fill=(255, 255, 255, 8))
+        gdraw.polygon([(s_sim, s_sim), (0, s_sim), (cx_c, cy_c)], fill=(15, 23, 42, 20))
+        gdraw.polygon([(0, s_sim), (0, 0), (cx_c, cy_c)], fill=(15, 23, 42, 10))
+        gdraw.line([(0, 0), (s_sim - 1, s_sim - 1)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 70), width=facet_w)
+        gdraw.line([(s_sim - 1, 0), (0, s_sim - 1)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 70), width=facet_w)
+        gray_tile = Image.alpha_composite(g_base, g_ov).convert("RGB")
+
+        lum = 0.299 * back_rgb[0] + 0.587 * back_rgb[1] + 0.114 * back_rgb[2]
+        x_col = (255, 255, 255, 118) if lum < 140.0 else (15, 23, 42, 118)
+        b_base = Image.new("RGBA", (s_sim, s_sim), (*back_rgb, 255))
+        b_ov = Image.new("RGBA", (s_sim, s_sim), (0, 0, 0, 0))
+        bdraw = ImageDraw.Draw(b_ov)
+        inset = max(3, int(round(s_sim * 0.16)))
+        xw = max(2, s_sim // 68)
+        bdraw.line([(inset, inset), (s_sim - 1 - inset, s_sim - 1 - inset)], fill=x_col, width=xw)
+        bdraw.line([(s_sim - 1 - inset, inset), (inset, s_sim - 1 - inset)], fill=x_col, width=xw)
+        back_tile_marked = Image.alpha_composite(b_base, b_ov).convert("RGB")
+    else:
+        gray_tile = None
+        back_tile_marked = back_tile
+
     canvas = Image.new("RGB", (sheet_px, sheet_px), gray_rgb)
+    front_map = design.front_tri_to_target
+    back_ids = design.back_tri_ids
 
     # Render each simulation cell (i, j)
     for j in range(sim_n):
         for i in range(sim_n):
             cell_x, cell_y = i * s_sim, j * s_sim
             base_tid = (j * sim_n + i) * 4
-            cell_patch = Image.new("RGB", (s_sim, s_sim), gray_rgb)
+            cell_patch = gray_tile.copy() if gray_tile is not None else Image.new("RGB", (s_sim, s_sim), gray_rgb)
 
             cached_transforms: Dict[Tuple[int, ...], Image.Image] = {}
             for q in range(4):
                 tid = base_tid + q
-                if tid in design.front_tri_to_target:
+                if tid in front_map:
                     u_verts = design.unfolded_verts_2x(tid)
-                    t_verts = design.front_tri_to_target[tid]
+                    t_verts = front_map[tid]
                     src_local = tuple(
                         ((vx * half_s) - cell_x, (vy * half_s) - cell_y) for vx, vy in u_verts
                     )
@@ -245,25 +269,95 @@ def render_puzzle_image(
                             resample=Image.Resampling.NEAREST,
                         )
                     cell_patch.paste(cached_transforms[key], (0, 0), masks[q])
-                elif tid in design.back_tri_ids:
-                    cell_patch.paste(back_tile, (0, 0), masks[q])
+                elif tid in back_ids:
+                    cell_patch.paste(back_tile_marked, (0, 0), masks[q])
 
             canvas.paste(cell_patch, (cell_x, cell_y))
 
     if draw_overlays and opts.show_grid:
+        line_w = max(2, s_vis // 96)
+        border_w = max(3, s_vis // 60)
         overlay = Image.new("RGBA", (sheet_px, sheet_px), (0, 0, 0, 0))
         odraw = ImageDraw.Draw(overlay)
-        g_rgb = ImageColor.getrgb(opts.grid_color)
-        line_w = max(2, s_vis // 96)
-        # Visual N x N grid across the sheet (half-grid pieces visibly cross grid cells)
-        for k in range(1, n):
-            pos = k * s_vis
-            odraw.line([(pos, 0), (pos, sheet_px)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 125), width=line_w)
-            odraw.line([(0, pos), (sheet_px, pos)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 125), width=line_w)
-            odraw.line([(pos, 0), (pos, sheet_px)], fill=(255, 255, 255, 42), width=1)
-            odraw.line([(0, pos), (sheet_px, pos)], fill=(255, 255, 255, 42), width=1)
 
-        border_w = max(3, s_vis // 60)
+        if opts.foldology_tile_marks:
+            # Picture-masked visual N x N gridlines drawn strictly on non-front half-seams
+            # using Porter-Duff pre-blended center highlight (preserves continuous front art).
+            grid_base_rgba = (g_rgb[0], g_rgb[1], g_rgb[2], 125)
+            ah = 42.0 / 255.0
+            ab = 125.0 / 255.0
+            a_out = ah + ab * (1.0 - ah)
+            grid_hi_rgba = (
+                int(round((255.0 * ah + g_rgb[0] * ab * (1.0 - ah)) / a_out)),
+                int(round((255.0 * ah + g_rgb[1] * ab * (1.0 - ah)) / a_out)),
+                int(round((255.0 * ah + g_rgb[2] * ab * (1.0 - ah)) / a_out)),
+                int(round(a_out * 255.0)),
+            )
+            half_w = max(1, line_w // 2)
+            for k in range(1, n):
+                pos = k * s_vis
+                sim_c = k * subgrid
+                # Vertical boundary segments across all simulation rows j
+                for j in range(sim_n):
+                    y0 = j * s_sim
+                    y1 = (j + 1) * s_sim - 1
+                    tid_l = (j * sim_n + (sim_c - 1)) * 4 + 1
+                    if tid_l not in front_map:
+                        q0_f = (tid_l - 1) in front_map
+                        q2_f = (tid_l + 1) in front_map
+                        for d in range(half_w):
+                            col = grid_hi_rgba if d == 0 else grid_base_rgba
+                            ya = y0 + (d if q0_f else 0)
+                            yb = y1 - ((d + 1) if q2_f else 0)
+                            if ya <= yb:
+                                x = pos - 1 - d
+                                odraw.line([(x, ya), (x, yb)], fill=col, width=1)
+                    tid_r = (j * sim_n + sim_c) * 4 + 3
+                    if tid_r not in front_map:
+                        q0_f = (tid_r - 3) in front_map
+                        q2_f = (tid_r - 1) in front_map
+                        for d in range(half_w):
+                            col = grid_hi_rgba if d == 0 else grid_base_rgba
+                            ya = y0 + ((d + 1) if q0_f else 0)
+                            yb = y1 - (d if q2_f else 0)
+                            if ya <= yb:
+                                x = pos + d
+                                odraw.line([(x, ya), (x, yb)], fill=col, width=1)
+                # Horizontal boundary segments across all simulation cols i
+                for i in range(sim_n):
+                    x0 = i * s_sim
+                    x1 = (i + 1) * s_sim - 1
+                    tid_t = ((sim_c - 1) * sim_n + i) * 4 + 2
+                    if tid_t not in front_map:
+                        q3_f = (tid_t + 1) in front_map
+                        q1_f = (tid_t - 1) in front_map
+                        for d in range(half_w):
+                            col = grid_hi_rgba if d == 0 else grid_base_rgba
+                            xa = x0 + ((d + 1) if q3_f else 0)
+                            xb = x1 - (d if q1_f else 0)
+                            if xa <= xb:
+                                y = pos - 1 - d
+                                odraw.line([(xa, y), (xb, y)], fill=col, width=1)
+                    tid_b = (sim_c * sim_n + i) * 4
+                    if tid_b not in front_map:
+                        q3_f = (tid_b + 3) in front_map
+                        q1_f = (tid_b + 1) in front_map
+                        for d in range(half_w):
+                            col = grid_hi_rgba if d == 0 else grid_base_rgba
+                            xa = x0 + (d if q3_f else 0)
+                            xb = x1 - ((d + 1) if q1_f else 0)
+                            if xa <= xb:
+                                y = pos + d
+                                odraw.line([(xa, y), (xb, y)], fill=col, width=1)
+        else:
+            # Visual N x N grid across the sheet (half-grid pieces visibly cross grid cells)
+            for k in range(1, n):
+                pos = k * s_vis
+                odraw.line([(pos, 0), (pos, sheet_px)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 125), width=line_w)
+                odraw.line([(0, pos), (sheet_px, pos)], fill=(g_rgb[0], g_rgb[1], g_rgb[2], 125), width=line_w)
+                odraw.line([(pos, 0), (pos, sheet_px)], fill=(255, 255, 255, 42), width=1)
+                odraw.line([(0, pos), (sheet_px, pos)], fill=(255, 255, 255, 42), width=1)
+
         odraw.rectangle(
             [(0, 0), (sheet_px - 1, sheet_px - 1)],
             outline=(30, 41, 59, 220),

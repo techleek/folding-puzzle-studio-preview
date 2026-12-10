@@ -580,8 +580,9 @@ def _build_coarse_cp_solution(
 
         # 90-degree orthogonal degree-4 vertex scheduling: same-polarity opposite pair leads
         crease_phase: Dict[Tuple[int, int], float] = {}
-        for vi, elist in v_creases.items():
-            if len(elist) != 4:
+        for vi in range(len(v_list)):
+            elist = v_creases.get(vi)
+            if not elist or len(elist) != 4:
                 continue
             dirs = []
             pv = v_list[vi]
@@ -679,6 +680,11 @@ def _build_coarse_cp_solution(
             else:
                 pol = 0
                 ph = 0.0
+                # Brace internal ear-clipping diagonals so multi-triangle rigid faces cannot bend in half
+                ck = (min(w1, w2), max(w1, w2))
+                if ck not in c_edges:
+                    pw1, pw2 = v_list[w1], v_list[w2]
+                    c_edges[ck] = math.hypot(pw2[0] - pw1[0], pw2[1] - pw1[1])
             hinges.append((u1, v1, w1, w2, pol, is_cr, ph))
 
         base_verts = set(polys_idx[base_f])
@@ -733,7 +739,7 @@ def _build_coarse_cp_solution(
                         elif ph <= 0.1:
                             t0, t1 = 0.05, 0.60
                         elif ph >= 0.9:
-                            t0, t1 = 0.40, 0.94
+                            t0, t1 = 0.40, 0.88
                         else:
                             t0, t1 = 0.05, 0.88
                         uu = max(0.0, min(1.0, (tv - t0) / (t1 - t0)))
@@ -806,20 +812,60 @@ def _build_coarse_cp_solution(
                             pb[2] -= dz * corr
             keyframes.append([p[:] for p in pos])
 
-        # Convergence safety check against exact post_state XY
-        max_end_xy = 0.0
-        for fi, poly in enumerate(polys_idx):
-            (a_m, b_m, c_m, d_m), (tx, ty) = f_mot[fi]
-            for vi in poly:
-                x0, y0 = v_list[vi]
-                ex = a_m * x0 + b_m * y0 + tx
-                ey = c_m * x0 + d_m * y0 + ty
-                p_end = keyframes[-1][vi]
-                err_xy = math.hypot(p_end[0] - ex, p_end[1] - ey)
-                if err_xy > max_end_xy:
-                    max_end_xy = err_xy
-        if max_end_xy > 0.25:
-            return None
+        # Convergence safety check against exact post_state XY (at s_end onset and step end)
+        for kf_conv in (keyframes[65], keyframes[-1]):
+            max_end_xy = 0.0
+            for fi, poly in enumerate(polys_idx):
+                (a_m, b_m, c_m, d_m), (tx, ty) = f_mot[fi]
+                for vi in poly:
+                    x0, y0 = v_list[vi]
+                    ex = a_m * x0 + b_m * y0 + tx
+                    ey = c_m * x0 + d_m * y0 + ty
+                    p_end = kf_conv[vi]
+                    err_xy = math.hypot(p_end[0] - ex, p_end[1] - ey)
+                    if err_xy > max_end_xy:
+                        max_end_xy = err_xy
+            if max_end_xy > 0.25:
+                return None
+        for kf in keyframes[1:]:
+            for (a_i, b_i), l0 in edge_items:
+                if l0 <= 1e-6:
+                    continue
+                pa, pb = kf[a_i], kf[b_i]
+                dl = math.sqrt((pb[0] - pa[0]) ** 2 + (pb[1] - pa[1]) ** 2 + (pb[2] - pa[2]) ** 2)
+                if dl < 0.87 * l0 or dl > 1.13 * l0:
+                    return None
+        kf_mid = keyframes[n_steps // 2]
+        base_z_mid = sum(kf_mid[vi][2] for vi in polys_idx[base_f]) / len(polys_idx[base_f])
+        for (f1, f2, _) in creases.values():
+            if f1 == base_f or f2 == base_f:
+                other_f = f2 if f1 == base_f else f1
+                poly_o = polys_idx[other_f]
+                cz_mid = sum(kf_mid[vi][2] for vi in poly_o) / len(poly_o)
+                if f_z_post[other_f] < z_base_post and cz_mid >= base_z_mid - 0.002:
+                    return None
+                if f_z_post[other_f] > z_base_post and cz_mid <= base_z_mid + 0.002:
+                    return None
+        # Settled post-hinge XY-overlap Z-side check across all non-base faces
+        base_poly = polys_idx[base_f]
+        for ki_s in (65, n_steps):
+            kf_s = keyframes[ki_s]
+            bz_s = sum(kf_s[vi][2] for vi in base_poly) / len(base_poly)
+            bxs = [kf_s[vi][0] for vi in base_poly]
+            bys = [kf_s[vi][1] for vi in base_poly]
+            bx0, bx1, by0, by1 = min(bxs), max(bxs), min(bys), max(bys)
+            for fi_s, poly_s in enumerate(polys_idx):
+                if fi_s == base_f or f_z_post[fi_s] == z_base_post:
+                    continue
+                fxs = [kf_s[vi][0] for vi in poly_s]
+                fys = [kf_s[vi][1] for vi in poly_s]
+                if max(fxs) <= bx0 + 1e-4 or min(fxs) >= bx1 - 1e-4 or max(fys) <= by0 + 1e-4 or min(fys) >= by1 - 1e-4:
+                    continue
+                cz_s = sum(kf_s[vi][2] for vi in poly_s) / len(poly_s)
+                if f_z_post[fi_s] < z_base_post and cz_s > bz_s + 0.045:
+                    return None
+                if f_z_post[fi_s] > z_base_post and cz_s < bz_s - 0.045:
+                    return None
 
         # Precompute exact barycentric coords of every fine vertex inside its face's coarse tris
         fine_bary: List[List[Tuple[int, int, int, float, float, float]]] = []
@@ -850,6 +896,82 @@ def _build_coarse_cp_solution(
                     return None
                 b_tri.append(best)
             fine_bary.append(b_tri)
+
+        # Guard against rigid-face internal-diagonal bending & late s_end snapping distorting fine tris
+        for ki in list(range(6, n_steps, 6)) + [68, 70, n_steps]:
+            kf = keyframes[ki]
+            for tid in range(num_tris):
+                bt = fine_bary[tid]
+                fpts = []
+                for k in range(3):
+                    a_i, b_i, c_i, wa, wb, wc = bt[k]
+                    pa, pb, pc = kf[a_i], kf[b_i], kf[c_i]
+                    fpts.append(
+                        (
+                            wa * pa[0] + wb * pb[0] + wc * pc[0],
+                            wa * pa[1] + wb * pb[1] + wc * pc[1],
+                            wa * pa[2] + wb * pb[2] + wc * pc[2],
+                        )
+                    )
+                vp_tri = v_pre[tid]
+                for k in range(3):
+                    kn = (k + 1) % 3
+                    l0 = math.hypot(vp_tri[kn][0] - vp_tri[k][0], vp_tri[kn][1] - vp_tri[k][1])
+                    if l0 <= 1e-6:
+                        continue
+                    dx = fpts[kn][0] - fpts[k][0]
+                    dy = fpts[kn][1] - fpts[k][1]
+                    dz = fpts[kn][2] - fpts[k][2]
+                    dl = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    if dl < 0.855 * l0 or dl > 1.149 * l0:
+                        return None
+        for t_sample in (0.92, 0.94, 0.96, 0.98):
+            ft = t_sample * n_steps
+            k0 = min(n_steps, max(0, int(math.floor(ft))))
+            k1 = min(n_steps, k0 + 1)
+            al = ft - k0
+            kf0, kf1 = keyframes[k0], keyframes[k1]
+            p_blend = [
+                (
+                    kf0[vi][0] * (1.0 - al) + kf1[vi][0] * al,
+                    kf0[vi][1] * (1.0 - al) + kf1[vi][1] * al,
+                    kf0[vi][2] * (1.0 - al) + kf1[vi][2] * al,
+                )
+                for vi in range(len(v_list))
+            ]
+            u_end_s = (t_sample - 0.90) / 0.10
+            s_end_s = u_end_s * u_end_s * (3.0 - 2.0 * u_end_s)
+            for tid in range(num_tris):
+                fi_t = fid[tid]
+                z_tgt = (f_z_post[fi_t] - z_base_post) * 0.012
+                bt = fine_bary[tid]
+                vp_tri = v_pre[tid]
+                vq_tri = v_post[tid]
+                fpts = []
+                for k in range(3):
+                    a_i, b_i, c_i, wa, wb, wc = bt[k]
+                    pa, pb, pc = p_blend[a_i], p_blend[b_i], p_blend[c_i]
+                    bx = wa * pa[0] + wb * pb[0] + wc * pc[0]
+                    by = wa * pa[1] + wb * pb[1] + wc * pc[1]
+                    bz = wa * pa[2] + wb * pb[2] + wc * pc[2]
+                    fpts.append(
+                        (
+                            bx * (1.0 - s_end_s) + vq_tri[k][0] * s_end_s,
+                            by * (1.0 - s_end_s) + vq_tri[k][1] * s_end_s,
+                            bz * (1.0 - s_end_s) + z_tgt * s_end_s,
+                        )
+                    )
+                for k in range(3):
+                    kn = (k + 1) % 3
+                    l0 = math.hypot(vp_tri[kn][0] - vp_tri[k][0], vp_tri[kn][1] - vp_tri[k][1])
+                    if l0 <= 1e-6:
+                        continue
+                    dx = fpts[kn][0] - fpts[k][0]
+                    dy = fpts[kn][1] - fpts[k][1]
+                    dz = fpts[kn][2] - fpts[k][2]
+                    dl = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    if dl < 0.855 * l0 or dl > 1.149 * l0:
+                        return None
 
         coarse_creases = [
             (va, vb, f1, f2, "V" if pol > 0 else "M")
@@ -1173,6 +1295,7 @@ def _compute_mc_stack_meta(
     ease_s: float,
     layer_step: float,
     base_hover: float,
+    out_groups: Optional[List[List[int]]] = None,
 ) -> Dict[int, Tuple[float, float]]:
     """Compute `(z_mid, dt)` perpendicular stack offsets for co-moving reflected/rotated layers."""
     mc_stacks: Dict[Tuple[Tuple[int, int], _MCMotion], List[int]] = defaultdict(list)
@@ -1186,6 +1309,8 @@ def _compute_mc_stack_meta(
         mzp = sum(h_pre[i] for i in grp) / len(grp)
         mzq = sum(h_post[i] for i in grp) / len(grp)
         if all((h_pre[i] - mzp) * (mzq - h_post[i]) >= -1e-9 for i in grp):
+            if out_groups is not None:
+                out_groups.append(grp)
             z_mid = base_hover + ((1.0 - ease_s) * mzp + ease_s * mzq) * layer_step
             for i in grp:
                 dt = (1.0 - ease_s) * (h_pre[i] - mzp) + ease_s * (mzq - h_post[i])
@@ -1204,8 +1329,9 @@ def _eval_mc_face_point(
     ease_s: float,
     sin_progress: float,
     layer_step: float,
+    arch_sign: float = 1.0,
 ) -> Vec3:
-    """Evaluate exact analytic `+Z` 3D kinematic trajectory for one moving triangle corner."""
+    """Evaluate exact analytic `+Z` or `-Z` 3D kinematic trajectory for one moving triangle corner."""
     (a, b, c, dd), (tx, ty) = motions[tid]
     det = a * dd - b * c
     px1 = a * px0 + b * py0 + tx
@@ -1216,7 +1342,7 @@ def _eval_mc_face_point(
     if det == 1:
         if a == 1 and b == 0 and c == 0 and dd == 1:
             disp = math.hypot(tx, ty)
-            return (px0 + ease_s * tx, py0 + ease_s * ty, z_rest + _MC_TRANSLATE_LIFT * disp * sin_progress)
+            return (px0 + ease_s * tx, py0 + ease_s * ty, z_rest + arch_sign * _MC_TRANSLATE_LIFT * disp * sin_progress)
         d_inv = (1 - a) * (1 - dd) - b * c
         cx = ((1 - dd) * tx + b * ty) / d_inv
         cy = (c * tx + (1 - a) * ty) / d_inv
@@ -1231,9 +1357,9 @@ def _eval_mc_face_point(
             return (
                 cx + rx_r + dt * layer_step * sin_th * urx,
                 cy + ry_r + dt * layer_step * sin_th * ury,
-                z_mid + _MC_ROT_Z_SCALE * r_dist * sin_progress + dt * layer_step * cos_th,
+                z_mid + arch_sign * _MC_ROT_Z_SCALE * r_dist * sin_progress + dt * layer_step * cos_th,
             )
-        return (cx + rx_r, cy + ry_r, z_rest + _MC_ROT_Z_SCALE * r_dist * sin_progress)
+        return (cx + rx_r, cy + ry_r, z_rest + arch_sign * _MC_ROT_Z_SCALE * r_dist * sin_progress)
 
     if a + 1 != 0 or c != 0:
         ux, uy = float(a + 1), float(c)
@@ -1250,15 +1376,15 @@ def _eval_mc_face_point(
         z_mid, dt = mc_stack_meta[tid]
         sign_d = 1.0 if sd >= 0.0 else -1.0
         n_len = math.hypot(cos_th, _MC_ARCH_SCALE * sin_th)
-        n_horiz = (-sign_d * _MC_ARCH_SCALE * sin_th) / n_len
+        n_horiz = (-arch_sign * sign_d * _MC_ARCH_SCALE * sin_th) / n_len
         n_vert = cos_th / n_len
         x3 = fx + glide * ease_s * ux + (sd * cos_th + dt * layer_step * n_horiz) * nx
         y3 = fy + glide * ease_s * uy + (sd * cos_th + dt * layer_step * n_horiz) * ny
-        z3 = z_mid + abs(sd) * sin_th * _MC_ARCH_SCALE + dt * layer_step * n_vert
+        z3 = z_mid + arch_sign * abs(sd) * sin_th * _MC_ARCH_SCALE + dt * layer_step * n_vert
         return (x3, y3, z3)
     x3 = fx + glide * ease_s * ux + sd * cos_th * nx
     y3 = fy + glide * ease_s * uy + sd * cos_th * ny
-    z3 = z_rest + abs(sd) * sin_th * _MC_ARCH_SCALE
+    z3 = z_rest + arch_sign * abs(sd) * sin_th * _MC_ARCH_SCALE
     return (x3, y3, z3)
 
 
@@ -1268,9 +1394,16 @@ def _relax_mc_vertices_pbd(
     edge_list: Sequence[Tuple[Tuple[_MCVKey, _MCVKey], float]],
     fp_list: Sequence[Tuple[Tuple[_MCVKey, _MCVKey], float]],
     base_hover: float,
+    clamp_floor: bool = True,
+    iterations: int = _MC_PBD_ITERATIONS,
+    z_base_eff: Optional[float] = None,
+    z_sep_margin: float = 0.0,
+    below_only_verts: Optional[Set[_MCVKey]] = None,
+    mixed_seam_verts: Optional[Set[_MCVKey]] = None,
+    above_only_verts: Optional[Set[_MCVKey]] = None,
 ) -> None:
-    """Iteratively relax unpinned multi-crease vertices with edge-length, fold-pair, and tabletop-floor constraints."""
-    for _ in range(_MC_PBD_ITERATIONS):
+    """Iteratively relax unpinned multi-crease vertices with edge-length, fold-pair, and Z-side constraints."""
+    for _ in range(iterations):
         for (a_v, b_v), l0 in edge_list:
             pa, pb = pos[a_v], pos[b_v]
             dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
@@ -1307,9 +1440,25 @@ def _relax_mc_vertices_pbd(
                 pb[0] -= dx * corr
                 pb[1] -= dy * corr
                 pb[2] -= dz * corr
-        for vk, p in pos.items():
-            if vk not in pinned and p[2] < base_hover:
-                p[2] = base_hover
+        if clamp_floor:
+            for vk, p in pos.items():
+                if vk not in pinned and p[2] < base_hover:
+                    p[2] = base_hover
+        elif z_base_eff is not None:
+            if below_only_verts:
+                z_cap = z_base_eff - z_sep_margin
+                for vk in below_only_verts:
+                    if pos[vk][2] > z_cap:
+                        pos[vk][2] = z_cap
+            if mixed_seam_verts:
+                for vk in mixed_seam_verts:
+                    if pos[vk][2] > z_base_eff:
+                        pos[vk][2] = z_base_eff
+            if above_only_verts:
+                z_min = z_base_eff + z_sep_margin
+                for vk in above_only_verts:
+                    if pos[vk][2] < z_min:
+                        pos[vk][2] = z_min
 
 
 def _solve_multi_crease_3d(
@@ -1326,13 +1475,15 @@ def _solve_multi_crease_3d(
     sin_progress: float,
     layer_step: float,
     base_hover: float,
+    z_post_fn: Optional[Callable[[TriangleState], int]] = None,
 ) -> MultiCreaseSolveResult:
     """Compute 3D triangle geometry and layering metadata for multi-crease collapses.
 
     Initializes moving faces along exact analytic `+Z` reflection/rotation arcs anchored at
-    rest height `base_hover`, merges same-layer physical seams with a canonical Union-Find,
-    and refines unpinned vertices via deterministic sorted Position-Based Dynamics (PBD)
-    edge-length, fold-pair, and tabletop-floor constraints so stationary sheets remain at rest.
+    rest height `base_hover` (or `-Z` arches for `cp_collapse` flaps that tuck below the
+    stationary base), merges same-layer physical seams with a canonical Union-Find, and refines
+    unpinned vertices via deterministic sorted Position-Based Dynamics (PBD) edge-length,
+    fold-pair, and Z-side separation constraints so stationary sheets remain at rest.
     """
     from .engine import get_topology
 
@@ -1464,11 +1615,55 @@ def _solve_multi_crease_3d(
     def _vkey(tid: int, k: int) -> _MCVKey:
         return vkey_of[tid * 3 + k]
 
+    mc_stack_groups: List[List[int]] = []
     mc_stack_meta = _compute_mc_stack_meta(
-        moving_ids, pre_state, motions, h_pre, h_post, ease_s, layer_step, base_hover
+        moving_ids, pre_state, motions, h_pre, h_post, ease_s, layer_step, base_hover, out_groups=mc_stack_groups
     )
 
+    base_z_post: Optional[int] = None
+    below_base_tids: Set[int] = set()
+    above_base_tids: Set[int] = set()
+    z_base_eff: Optional[float] = None
+    if z_post_fn is not None:
+        stat_z_counts: Dict[int, int] = defaultdict(int)
+        for tid in range(num_tris):
+            if tid not in moving_set:
+                stat_z_counts[z_post_fn(post_state[tid])] += 1
+        if stat_z_counts:
+            base_z_post = min(stat_z_counts.keys(), key=lambda z: (-stat_z_counts[z], z))
+            for tid in moving_ids:
+                zp_t = z_post_fn(post_state[tid])
+                if zp_t < base_z_post:
+                    below_base_tids.add(tid)
+                elif zp_t > base_z_post:
+                    above_base_tids.add(tid)
+            if below_base_tids:
+                base_h_sum = 0.0
+                base_h_cnt = 0
+                for tid in range(num_tris):
+                    if tid not in moving_set and z_post_fn(post_state[tid]) == base_z_post:
+                        base_h_sum += (1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]
+                        base_h_cnt += 1
+                if base_h_cnt > 0:
+                    z_base_eff = base_hover + (base_h_sum / base_h_cnt) * layer_step
+    has_below_base = bool(below_base_tids)
+    pre_is_flat = all(ts.z == 0 for ts in pre_state)
+
+    arch_sign_by_tid: List[float] = [
+        -1.0 if (has_below_base and tid in below_base_tids) else 1.0
+        for tid in range(num_tris)
+    ]
+    if has_below_base:
+        for grp in mc_stack_groups:
+            if any(tid not in below_base_tids for tid in grp):
+                for tid in grp:
+                    arch_sign_by_tid[tid] = 1.0
+
     pos: Dict[_MCVKey, List[float]] = {}
+    below_only_verts: Set[_MCVKey] = set()
+    mixed_seam_verts: Set[_MCVKey] = set()
+    above_only_verts: Set[_MCVKey] = set()
+    clamp_sep = has_below_base and pre_is_flat and z_base_eff is not None
     for vk in sorted_v_keys:
         lst = v_tris[vk]
         if vk[1] >= 0:
@@ -1476,22 +1671,37 @@ def _solve_multi_crease_3d(
             px0, py0 = v_pre_all[t0][k0]
             pos[vk] = [px0, py0, base_hover + ((1.0 - ease_s) * h_pre[t0] + ease_s * h_post[t0]) * layer_step]
         else:
-            mov_pts_v: List[Vec3] = [
-                _eval_mc_face_point(
+            mov_pts_v: List[Vec3] = []
+            for tid, k in lst:
+                z_rest = base_hover + ((1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]) * layer_step
+                p3 = _eval_mc_face_point(
                     tid,
                     v_pre_all[tid][k][0],
                     v_pre_all[tid][k][1],
-                    base_hover + ((1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]) * layer_step,
+                    z_rest,
                     motions,
                     mc_stack_meta,
                     progress_t,
                     ease_s,
                     sin_progress,
                     layer_step,
+                    arch_sign=arch_sign_by_tid[tid],
                 )
-                for tid, k in lst
-            ]
-            pos[vk] = [sum(p[j] for p in mov_pts_v) / len(mov_pts_v) for j in range(3)]
+                mov_pts_v.append(p3)
+            px_v = sum(p[0] for p in mov_pts_v) / len(mov_pts_v)
+            py_v = sum(p[1] for p in mov_pts_v) / len(mov_pts_v)
+            pz_v = sum(p[2] for p in mov_pts_v) / len(mov_pts_v)
+            if clamp_sep and z_base_eff is not None:
+                has_neg = any(arch_sign_by_tid[tid] < 0.0 for tid, _ in lst)
+                has_pos = any(arch_sign_by_tid[tid] > 0.0 for tid, _ in lst)
+                if has_neg and has_pos:
+                    mixed_seam_verts.add(vk)
+                    pz_v = z_base_eff
+                elif has_neg:
+                    below_only_verts.add(vk)
+                elif all(tid in above_base_tids for tid, _ in lst):
+                    above_only_verts.add(vk)
+            pos[vk] = [px_v, py_v, pz_v]
 
     fold_pairs: Dict[Tuple[_MCVKey, _MCVKey], float] = {}
     min_fp_dist = layer_step * 0.8
@@ -1505,14 +1715,37 @@ def _solve_multi_crease_3d(
             fold_pairs[ek] = d_req
 
     fp_list = sorted(fold_pairs.items(), key=lambda kv: kv[0])
-    _relax_mc_vertices_pbd(pos, pinned, edge_list, fp_list, base_hover)
+    _relax_mc_vertices_pbd(
+        pos,
+        pinned,
+        edge_list,
+        fp_list,
+        base_hover,
+        clamp_floor=not has_below_base,
+        iterations=60 if has_below_base else _MC_PBD_ITERATIONS,
+        z_base_eff=z_base_eff if clamp_sep else None,
+        z_sep_margin=0.5 * layer_step,
+        below_only_verts=below_only_verts if clamp_sep else None,
+        mixed_seam_verts=mixed_seam_verts if clamp_sep else None,
+        above_only_verts=above_only_verts if clamp_sep else None,
+    )
+
+    z_lift = 0.0
+    if has_below_base:
+        min_z = base_hover
+        for vk in sorted_v_keys:
+            pz = pos[vk][2]
+            if pz < min_z:
+                min_z = pz
+        if min_z < base_hover:
+            z_lift = base_hover - min_z
 
     out_tris = []
     mov_pts = []
     for tid in range(num_tris):
         z_eff = (1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]
         if tid not in moving_set:
-            z_stat = base_hover + z_eff * layer_step
+            z_stat = base_hover + z_eff * layer_step + z_lift
             pts_s = [(px0, py0, z_stat) for px0, py0 in v_pre_all[tid]]
             out_tris.append(
                 MultiCreaseTriResult(
@@ -1528,14 +1761,14 @@ def _solve_multi_crease_3d(
             p1_v = pos[_vkey(tid, 1)]
             p2_v = pos[_vkey(tid, 2)]
             pts3 = (
-                (p0_v[0], p0_v[1], p0_v[2]),
-                (p1_v[0], p1_v[1], p1_v[2]),
-                (p2_v[0], p2_v[1], p2_v[2]),
+                (p0_v[0], p0_v[1], p0_v[2] + z_lift),
+                (p1_v[0], p1_v[1], p1_v[2] + z_lift),
+                (p2_v[0], p2_v[1], p2_v[2] + z_lift),
             )
             out_tris.append(
                 MultiCreaseTriResult(
                     verts_3d=pts3,
-                    draw_pass=2,
+                    draw_pass=0 if (has_below_base and arch_sign_by_tid[tid] < 0.0) else 2,
                     stack_rank=z_eff,
                     plane_normal=None,
                     plane_offset=None,
@@ -2249,6 +2482,7 @@ def build_step_3d_scene(
                 sin_t,
                 layer_step,
                 base_hover,
+                z_post_fn=_z_post if step.fold_type == "cp_collapse" else None,
             )
         mov_3d_pts_mc = mc_result.moving_pts
         mc_hover_lift = mc_result.hover_lift

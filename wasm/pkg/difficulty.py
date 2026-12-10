@@ -27,10 +27,10 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from .cp_solver import extract_folded_edges
-from .engine import SheetTopology, TriangleState, get_topology
+from .engine import SheetTopology, TriangleState, get_topology, is_dense_acyclic_cp
 
 if TYPE_CHECKING:
     from .engine import PuzzleDesign
@@ -196,6 +196,7 @@ class VisualClueReport:
     decoy_seams: int
     clue_reveal_ratio: float
     stealth_crease_ratio: float
+    floating_front_islands: int = 0
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -206,6 +207,7 @@ class VisualClueReport:
             "decoy_seams": self.decoy_seams,
             "clue_reveal_ratio": round(self.clue_reveal_ratio, 4),
             "stealth_crease_ratio": round(self.stealth_crease_ratio, 4),
+            "floating_front_islands": self.floating_front_islands,
         }
 
 
@@ -225,6 +227,7 @@ class HumanSolverReport:
         has_simple_shortcut: True if either `bypasses_intended_technique` or `shorter_simple_solution`.
         requires_advanced_technique: True iff the simple solver failed AND design uses advanced tech.
         budget_exhausted: True iff search hit depth or node limits before exhausting branches.
+        pleat_or_flap_shortcut: True iff a Z-pleat or single corner-flap probe led to a quick solve.
     """
 
     greedy_solved: bool
@@ -238,6 +241,7 @@ class HumanSolverReport:
     has_simple_shortcut: bool
     requires_advanced_technique: bool
     budget_exhausted: bool
+    pleat_or_flap_shortcut: bool = False
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -252,6 +256,7 @@ class HumanSolverReport:
             "has_simple_shortcut": self.has_simple_shortcut,
             "requires_advanced_technique": self.requires_advanced_technique,
             "budget_exhausted": self.budget_exhausted,
+            "pleat_or_flap_shortcut": self.pleat_or_flap_shortcut,
         }
 
 
@@ -329,6 +334,25 @@ def analyze_visual_clues_raw(
         elif r1 != r2:
             decoy_seams += 1
 
+    seen_f: Set[int] = set()
+    floating_front_islands = 0
+    for tid in front_set:
+        if tid in seen_f:
+            continue
+        seen_f.add(tid)
+        stack = [tid]
+        touches_back = False
+        while stack:
+            u = stack.pop()
+            for nb, _ in topo.adj[u]:
+                if nb in back_set:
+                    touches_back = True
+                elif nb in front_set and nb not in seen_f:
+                    seen_f.add(nb)
+                    stack.append(nb)
+        if not touches_back:
+            floating_front_islands += 1
+
     denom = max(1, len(true_creases))
     reveal_weighted = forced_clue_edges + 0.5 * boundary_clue_edges
     return VisualClueReport(
@@ -339,6 +363,7 @@ def analyze_visual_clues_raw(
         decoy_seams=decoy_seams,
         clue_reveal_ratio=round(reveal_weighted / denom, 4),
         stealth_crease_ratio=round(stealth_creases / denom, 4),
+        floating_front_islands=floating_front_islands,
     )
 
 
@@ -497,14 +522,42 @@ def _build_solver_context(design: PuzzleDesign) -> _GreedySolverContext:
     )
 
 
-def _evaluate_solver_state(
+_SolverState = Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]]
+
+
+class _SolverEval(NamedTuple):
+    solved: bool
+    heuristic: float
+    outside: int
+    box: Tuple[int, int, int, int]
+    sig: int
+
+
+class _BeamSearchResult(NamedTuple):
+    solved: bool
+    steps: Optional[int]
+    nodes_expanded: int
+    dead_ends: int
+    dead_branches: int
+    best_depth_reached: int
+    budget_exhausted: bool
+
+
+_BeamItem = Tuple[
+    float,
+    int,
+    Tuple[int, int, int, int],
+    Optional[Tuple[str, int]],
+    _SolverState,
+]
+
+
+def _evaluate_solver_state_2d(
     ctx: _GreedySolverContext,
     px: Tuple[int, ...],
     py: Tuple[int, ...],
-    d4: Tuple[int, ...],
-    zs: Tuple[int, ...],
-) -> Optional[Tuple[bool, float, int, Tuple[int, int, int, int], int]]:
-    """Verify Side A/B exposure invariants and compute greedy alignment heuristic."""
+) -> Optional[Tuple[Dict[int, int], Dict[int, int]]]:
+    """Check unique 2D footprints for front and back triangles and return position maps."""
     front_pos: Dict[int, int] = {}
     for tid in ctx.front_ids:
         pos = (px[tid] << 16) | (py[tid] & 0xFFFF)
@@ -519,6 +572,19 @@ def _evaluate_solver_state(
             return None
         back_pos[pos] = tid
 
+    return front_pos, back_pos
+
+
+def _evaluate_solver_state_z(
+    ctx: _GreedySolverContext,
+    px: Tuple[int, ...],
+    py: Tuple[int, ...],
+    d4: Tuple[int, ...],
+    zs: Tuple[int, ...],
+    front_pos: Dict[int, int],
+    back_pos: Dict[int, int],
+) -> Optional[_SolverEval]:
+    """Verify Side A/B Z-exposure invariants and compute greedy alignment heuristic."""
     top_z: Dict[int, int] = {}
     top_i: Dict[int, int] = {}
     bot_z: Dict[int, int] = {}
@@ -594,7 +660,22 @@ def _evaluate_solver_state(
         - npos * _HEUR_FOOTPRINT_PENALTY
     )
     sig = hash((px, py, zs))
-    return solved, h, outside, (tx0, tx1, ty0, ty1), sig
+    return _SolverEval(solved, h, outside, (tx0, tx1, ty0, ty1), sig)
+
+
+def _evaluate_solver_state(
+    ctx: _GreedySolverContext,
+    px: Tuple[int, ...],
+    py: Tuple[int, ...],
+    d4: Tuple[int, ...],
+    zs: Tuple[int, ...],
+) -> Optional[_SolverEval]:
+    """Verify Side A/B exposure invariants and compute greedy alignment heuristic."""
+    pos_2d = _evaluate_solver_state_2d(ctx, px, py)
+    if pos_2d is None:
+        return None
+    front_pos, back_pos = pos_2d
+    return _evaluate_solver_state_z(ctx, px, py, d4, zs, front_pos, back_pos)
 
 
 def _evaluate_whole_packet_fold_pair(
@@ -605,15 +686,7 @@ def _evaluate_whole_packet_fold_pair(
     zs: Tuple[int, ...],
     kind: str,
     param: int,
-) -> Tuple[
-    List[
-        Tuple[
-            Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
-            Tuple[bool, float, int, Tuple[int, int, int, int], int],
-        ]
-    ],
-    int,
-]:
+) -> Tuple[List[Tuple[_SolverState, _SolverEval]], int]:
     """Evaluate valley and mountain whole-packet folds while sharing 2D geometry checks."""
     p4 = 4 * param
     intact = ctx.intact_front_edges
@@ -794,20 +867,287 @@ def _evaluate_whole_packet_fold_pair(
         - npos * _HEUR_FOOTPRINT_PENALTY
     )
 
-    out_states = []
+    out_states: List[Tuple[_SolverState, _SolverEval]] = []
     if npos_val is not None:
         zmap_val = {zv: idx for idx, zv in enumerate(sorted(set(nzs_val)))}
         t_nzs_val = tuple(zmap_val[zv] for zv in nzs_val)
         out_states.append(
-            ((t_npx, t_npy, t_nd4, t_nzs_val), (solved, h, outside, box, hash((t_npx, t_npy, t_nzs_val))))
+            ((t_npx, t_npy, t_nd4, t_nzs_val), _SolverEval(solved, h, outside, box, hash((t_npx, t_npy, t_nzs_val))))
         )
     if npos_mtn is not None:
         zmap_mtn = {zv: idx for idx, zv in enumerate(sorted(set(nzs_mtn)))}
         t_nzs_mtn = tuple(zmap_mtn[zv] for zv in nzs_mtn)
         out_states.append(
-            ((t_npx, t_npy, t_nd4, t_nzs_mtn), (solved, h, outside, box, hash((t_npx, t_npy, t_nzs_mtn))))
+            ((t_npx, t_npy, t_nd4, t_nzs_mtn), _SolverEval(solved, h, outside, box, hash((t_npx, t_npy, t_nzs_mtn))))
         )
     return (out_states, pair_dead_ends)
+
+
+def _run_whole_packet_beam_search(
+    ctx: _GreedySolverContext,
+    start_state: _SolverState,
+    start_ev: _SolverEval,
+    *,
+    beam_width: int,
+    max_depth: int,
+    max_nodes: int,
+    skip_unclued_depth1_diag: bool,
+) -> _BeamSearchResult:
+    """Shared deterministic whole-packet beam search used by main solver and shortcut probes."""
+    if start_ev.solved:
+        return _BeamSearchResult(True, 0, 0, 0, 0, 0, False)
+
+    visited: Set[int] = {start_ev.sig}
+    beam: List[_BeamItem] = [(start_ev.heuristic, start_ev.outside, start_ev.box, None, start_state)]
+    nodes_expanded = 0
+    dead_ends = 0
+    dead_branches = 0
+    best_depth_reached = 0
+    budget_exhausted = False
+
+    for depth in range(1, max_depth + 1):
+        if nodes_expanded >= max_nodes:
+            budget_exhausted = True
+            break
+        next_cands: List[Tuple[float, int, Tuple[int, int, int, int], Tuple[str, int], int, _SolverState]] = []
+        for _, _, cur_box, last_line, (px, py, d4, zs) in beam:
+            if nodes_expanded >= max_nodes:
+                budget_exhausted = True
+                break
+            nodes_expanded += 1
+            if depth - 1 > best_depth_reached:
+                best_depth_reached = depth - 1
+            tx0, tx1, ty0, ty1 = cur_box
+            bx0, bx1 = min(px), max(px)
+            by0, by1 = min(py), max(py)
+            had_child = False
+
+            for kind, param in ctx.all_lines:
+                if (kind, param) == last_line:
+                    continue
+                p4 = 4 * param
+                if kind == "V" and not (bx0 < p4 < bx1):
+                    continue
+                if kind == "H" and not (by0 < p4 < by1):
+                    continue
+                if kind == "D1" and not (bx0 - by1 < p4 < bx1 - by0):
+                    continue
+                if kind == "D2" and not (bx0 + by0 < p4 < bx1 + by1):
+                    continue
+
+                cw = ctx.clue_line_weight.get((kind, param), 0)
+                if skip_unclued_depth1_diag and depth == 1 and kind in ("D1", "D2") and cw == 0:
+                    continue
+                on_border = (kind == "V" and p4 in (tx0, tx1)) or (kind == "H" and p4 in (ty0, ty1))
+
+                surviving, pair_dead = _evaluate_whole_packet_fold_pair(ctx, px, py, d4, zs, kind, param)
+                dead_ends += pair_dead
+                for res, ev in surviving:
+                    if ev.solved:
+                        return _BeamSearchResult(
+                            True,
+                            depth,
+                            nodes_expanded,
+                            dead_ends,
+                            dead_branches,
+                            best_depth_reached,
+                            False,
+                        )
+                    if ev.sig in visited:
+                        continue
+                    if ev.outside == 0:
+                        dead_ends += 1
+                        visited.add(ev.sig)
+                        continue
+                    had_child = True
+                    bonus = (_BORDER_LINE_BONUS if on_border else 0.0) + min(cw, _CLUE_LINE_BONUS_CAP) * _CLUE_LINE_BONUS_SCALE
+                    next_cands.append((ev.heuristic + bonus, ev.outside, ev.box, (kind, param), ev.sig, res))
+
+            if not had_child:
+                dead_branches += 1
+
+        if budget_exhausted or not next_cands:
+            break
+        next_cands.sort(key=lambda item: item[0], reverse=True)
+        new_beam: List[_BeamItem] = []
+        for score, _, nbox, lkey, nsig, res in next_cands:
+            if nsig in visited:
+                continue
+            visited.add(nsig)
+            new_beam.append((score, 0, nbox, lkey, res))
+            if len(new_beam) >= beam_width:
+                break
+        if not new_beam:
+            break
+        beam = new_beam
+        if depth == max_depth:
+            budget_exhausted = True
+
+    return _BeamSearchResult(
+        False,
+        None,
+        nodes_expanded,
+        dead_ends,
+        dead_branches,
+        best_depth_reached,
+        budget_exhausted,
+    )
+
+
+def _probe_pleat_and_flap_shortcuts(
+    ctx: _GreedySolverContext,
+    design: PuzzleDesign,
+    max_depth: int,
+) -> Tuple[Optional[str], Optional[int]]:
+    """Probe whether 1 parallel Z-pleat or 1 corner-flap unlocks a quick whole-packet solve.
+
+    Returns `("pleat", total_steps)` when a parallel 2-line Z-pleat succeeds,
+    `("simple", total_steps)` when a single whole-packet diagonal fold + simple suffix
+    succeeds, or `(None, None)` when neither probe solves the sheet.
+    """
+    n = design.sim_grid
+    px0, py0, d40 = ctx.init_px, ctx.init_py, ctx.init_d4
+    sub_depth = min(4, max(1, max_depth - 2))
+    dp_vals = (1, 2) if design.subgrid == 1 else (1, 2, 4)
+
+    # Pre-filter candidate orthogonal coordinates against intact front edges once
+    valid_orth: Dict[str, List[int]] = {}
+    for kind in ("V", "H"):
+        coords = px0 if kind == "V" else py0
+        kept: List[int] = []
+        for p in range(1, n):
+            p4 = 4 * p
+            if not any((coords[t1] > p4) != (coords[t2] > p4) for t1, t2 in ctx.intact_front_edges):
+                kept.append(p)
+        valid_orth[kind] = kept
+
+    # Probe A: parallel 2-line Z-pleats on initial flat sheet (steps by 1 sim unit to cover subgrid=2 0.5x pleats)
+    pleat_cands: List[Tuple[float, _SolverState, _SolverEval]] = []
+    for kind in ("V", "H"):
+        ref_tbl = _KIND_REF_TABLE[kind]
+        coords = px0 if kind == "V" else py0
+        valid_set = set(valid_orth[kind])
+        for p1 in valid_orth[kind]:
+            p1_4 = 4 * p1
+            for dp in dp_vals:
+                p2 = p1 + dp
+                if p2 not in valid_set:
+                    continue
+                if ctx.clue_line_weight.get((kind, p1), 0) == 0 and ctx.clue_line_weight.get((kind, p2), 0) == 0:
+                    continue
+                p2_4 = 4 * p2
+                shift = 2 * (p2_4 - p1_4)
+                for move_hi in (True, False):
+                    npx = list(px0)
+                    npy = list(py0)
+                    nd4 = list(d40)
+                    arr = npx if kind == "V" else npy
+                    for i in range(ctx.num_tris):
+                        c = coords[i]
+                        if move_hi:
+                            if c > p2_4:
+                                arr[i] = c - shift
+                            elif c > p1_4:
+                                arr[i] = 2 * p1_4 - c
+                                nd4[i] = ref_tbl[d40[i]]
+                        else:
+                            if c < p1_4:
+                                arr[i] = c + shift
+                            elif c < p2_4:
+                                arr[i] = 2 * p2_4 - c
+                                nd4[i] = ref_tbl[d40[i]]
+                    t_px, t_py, t_d4 = tuple(npx), tuple(npy), tuple(nd4)
+                    pos_2d = _evaluate_solver_state_2d(ctx, t_px, t_py)
+                    if pos_2d is None:
+                        continue
+                    front_pos, back_pos = pos_2d
+                    for top_outer in (True, False):
+                        nzs = [0] * ctx.num_tris
+                        for i in range(ctx.num_tris):
+                            c = coords[i]
+                            if move_hi:
+                                if c > p2_4:
+                                    nzs[i] = 2 if top_outer else 0
+                                elif c > p1_4:
+                                    nzs[i] = 1
+                                else:
+                                    nzs[i] = 0 if top_outer else 2
+                            else:
+                                if c < p1_4:
+                                    nzs[i] = 2 if top_outer else 0
+                                elif c < p2_4:
+                                    nzs[i] = 1
+                                else:
+                                    nzs[i] = 0 if top_outer else 2
+                        t_zs = tuple(nzs)
+                        ev = _evaluate_solver_state_z(ctx, t_px, t_py, t_d4, t_zs, front_pos, back_pos)
+                        if ev is not None:
+                            if ev.solved:
+                                return ("pleat", 2)
+                            pleat_cands.append((ev.heuristic, (t_px, t_py, t_d4, t_zs), ev))
+
+    probe_a_budget = 36
+    pleat_cands.sort(key=lambda item: item[0], reverse=True)
+    seen_sigs: Set[int] = set()
+    tried = 0
+    for _, st_p, ev_p in pleat_cands:
+        if ev_p.sig in seen_sigs or probe_a_budget <= 0:
+            continue
+        seen_sigs.add(ev_p.sig)
+        res_p = _run_whole_packet_beam_search(
+            ctx,
+            st_p,
+            ev_p,
+            beam_width=6,
+            max_depth=sub_depth,
+            max_nodes=min(15, probe_a_budget),
+            skip_unclued_depth1_diag=False,
+        )
+        probe_a_budget -= res_p.nodes_expanded
+        if res_p.solved and res_p.steps is not None:
+            return ("pleat", 2 + res_p.steps)
+        tried += 1
+        if tried >= 3:
+            break
+
+    # Probe B: isolated single-corner diagonal folds via whole-packet reflection table
+    flap_cands: List[Tuple[float, _SolverState, _SolverEval]] = []
+    for d in dp_vals:
+        if d >= n:
+            continue
+        for kind, param in (("D2", d), ("D2", 2 * n - d), ("D1", n - d), ("D1", -(n - d))):
+            if ctx.clue_line_weight.get((kind, param), 0) <= 0:
+                continue
+            surviving, _ = _evaluate_whole_packet_fold_pair(ctx, px0, py0, d40, ctx.init_z, kind, param)
+            for st_f, ev_f in surviving:
+                if ev_f.solved:
+                    return ("simple", 1)
+                flap_cands.append((ev_f.heuristic, st_f, ev_f))
+
+    probe_b_budget = 24
+    flap_cands.sort(key=lambda item: item[0], reverse=True)
+    tried_f = 0
+    for _, st_f, ev_f in flap_cands:
+        if ev_f.sig in seen_sigs or probe_b_budget <= 0:
+            continue
+        seen_sigs.add(ev_f.sig)
+        res_f = _run_whole_packet_beam_search(
+            ctx,
+            st_f,
+            ev_f,
+            beam_width=6,
+            max_depth=sub_depth,
+            max_nodes=min(20, probe_b_budget),
+            skip_unclued_depth1_diag=False,
+        )
+        probe_b_budget -= res_f.nodes_expanded
+        if res_f.solved and res_f.steps is not None:
+            return ("simple", 1 + res_f.steps)
+        tried_f += 1
+        if tried_f >= 2:
+            break
+
+    return (None, None)
 
 
 def simulate_greedy_human_solver(
@@ -844,128 +1184,70 @@ def simulate_greedy_human_solver(
             budget_exhausted=False,
         )
 
-    visited: Set[int] = {s0[4]}
-    beam: List[
-        Tuple[
-            float,
-            int,
-            Tuple[int, int, int, int],
-            Optional[Tuple[str, int]],
-            Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[int, ...], Tuple[int, ...]],
-        ]
-    ] = [(s0[1], s0[2], s0[3], None, (ctx.init_px, ctx.init_py, ctx.init_d4, ctx.init_z))]
+    start_state: _SolverState = (ctx.init_px, ctx.init_py, ctx.init_d4, ctx.init_z)
+    res = _run_whole_packet_beam_search(
+        ctx,
+        start_state,
+        s0,
+        beam_width=beam_width,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        skip_unclued_depth1_diag=True,
+    )
+    if res.solved and res.steps is not None:
+        backtracks = max(0, res.nodes_expanded - res.steps) + res.dead_branches
+        bypasses = uses_advanced
+        shorter = res.steps < len(design.steps)
+        return HumanSolverReport(
+            greedy_solved=True,
+            greedy_solution_steps=res.steps,
+            nodes_expanded=res.nodes_expanded,
+            backtracks=backtracks,
+            dead_ends=res.dead_ends,
+            uses_advanced_design=uses_advanced,
+            bypasses_intended_technique=bypasses,
+            shorter_simple_solution=shorter,
+            has_simple_shortcut=(bypasses or shorter),
+            requires_advanced_technique=False,
+            budget_exhausted=False,
+        )
 
-    nodes_expanded = 0
-    dead_ends = 0
-    dead_branches = 0
-    best_depth_reached = 0
-    budget_exhausted = False
+    backtracks = max(0, res.nodes_expanded - res.best_depth_reached) + res.dead_branches
+    probe_kind, probe_steps = (
+        _probe_pleat_and_flap_shortcuts(ctx, design, max_depth)
+        if uses_advanced
+        else (None, None)
+    )
+    if probe_kind == "simple" and probe_steps is not None:
+        shorter_p = probe_steps < len(design.steps)
+        return HumanSolverReport(
+            greedy_solved=True,
+            greedy_solution_steps=probe_steps,
+            nodes_expanded=res.nodes_expanded,
+            backtracks=backtracks,
+            dead_ends=res.dead_ends,
+            uses_advanced_design=uses_advanced,
+            bypasses_intended_technique=uses_advanced,
+            shorter_simple_solution=shorter_p,
+            has_simple_shortcut=(uses_advanced or shorter_p),
+            pleat_or_flap_shortcut=False,
+            requires_advanced_technique=False,
+            budget_exhausted=False,
+        )
 
-    for depth in range(1, max_depth + 1):
-        if nodes_expanded >= max_nodes:
-            budget_exhausted = True
-            break
-        next_cands = []
-        for _, _, cur_box, last_line, (px, py, d4, zs) in beam:
-            if nodes_expanded >= max_nodes:
-                budget_exhausted = True
-                break
-            nodes_expanded += 1
-            if depth - 1 > best_depth_reached:
-                best_depth_reached = depth - 1
-            tx0, tx1, ty0, ty1 = cur_box
-            bx0, bx1 = min(px), max(px)
-            by0, by1 = min(py), max(py)
-            had_child = False
-
-            for kind, param in ctx.all_lines:
-                if (kind, param) == last_line:
-                    continue
-                p4 = 4 * param
-                if kind == "V" and not (bx0 < p4 < bx1):
-                    continue
-                if kind == "H" and not (by0 < p4 < by1):
-                    continue
-                if kind == "D1" and not (bx0 - by1 < p4 < bx1 - by0):
-                    continue
-                if kind == "D2" and not (bx0 + by0 < p4 < bx1 + by1):
-                    continue
-
-                cw = ctx.clue_line_weight.get((kind, param), 0)
-                if depth == 1 and kind in ("D1", "D2") and cw == 0:
-                    continue
-                on_border = (
-                    (kind == "V" and p4 in (tx0, tx1))
-                    or (kind == "H" and p4 in (ty0, ty1))
-                )
-
-                surviving, pair_dead = _evaluate_whole_packet_fold_pair(ctx, px, py, d4, zs, kind, param)
-                dead_ends += pair_dead
-                for res, ev in surviving:
-                    solved, h, nout, nbox, nsig = ev
-                    if solved:
-                        backtracks = max(0, nodes_expanded - depth) + dead_branches
-                        bypasses = uses_advanced
-                        shorter = depth < len(design.steps)
-                        return HumanSolverReport(
-                            greedy_solved=True,
-                            greedy_solution_steps=depth,
-                            nodes_expanded=nodes_expanded,
-                            backtracks=backtracks,
-                            dead_ends=dead_ends,
-                            uses_advanced_design=uses_advanced,
-                            bypasses_intended_technique=bypasses,
-                            shorter_simple_solution=shorter,
-                            has_simple_shortcut=(bypasses or shorter),
-                            requires_advanced_technique=False,
-                            budget_exhausted=False,
-                        )
-                    if nsig in visited:
-                        continue
-                    if nout == 0:
-                        dead_ends += 1
-                        visited.add(nsig)
-                        continue
-                    had_child = True
-                    bonus = (
-                        (_BORDER_LINE_BONUS if on_border else 0.0)
-                        + min(cw, _CLUE_LINE_BONUS_CAP) * _CLUE_LINE_BONUS_SCALE
-                    )
-                    next_cands.append((h + bonus, nout, nbox, (kind, param), nsig, res))
-
-            if not had_child:
-                dead_branches += 1
-
-        if budget_exhausted or not next_cands:
-            break
-        next_cands.sort(key=lambda item: item[0], reverse=True)
-        new_beam = []
-        for score, _, nbox, lkey, nsig, res in next_cands:
-            if nsig in visited:
-                continue
-            visited.add(nsig)
-            new_beam.append((score, 0, nbox, lkey, res))
-            if len(new_beam) >= beam_width:
-                break
-        if not new_beam:
-            break
-        beam = new_beam
-        if depth == max_depth:
-            budget_exhausted = True
-
-    backtracks = max(0, nodes_expanded - best_depth_reached) + dead_branches
     return HumanSolverReport(
         greedy_solved=False,
         greedy_solution_steps=None,
-        nodes_expanded=nodes_expanded,
+        nodes_expanded=res.nodes_expanded,
         backtracks=backtracks,
-        dead_ends=dead_ends,
+        dead_ends=res.dead_ends,
         uses_advanced_design=uses_advanced,
         bypasses_intended_technique=False,
         shorter_simple_solution=False,
         has_simple_shortcut=False,
+        pleat_or_flap_shortcut=(probe_kind == "pleat"),
         requires_advanced_technique=uses_advanced,
-        budget_exhausted=budget_exhausted,
+        budget_exhausted=res.budget_exhausted,
     )
 
 
@@ -996,6 +1278,8 @@ def evaluate_deductive_difficulty(
                 solver_pts = 30.0 + min(6.0, 1.5 + 0.03 * sr.backtracks + 0.004 * sr.dead_ends)
         else:
             solver_pts = 22.0 + min(5.0, 0.06 * sr.backtracks + 0.003 * sr.dead_ends)
+        if sr.pleat_or_flap_shortcut:
+            solver_pts = max(0.0, solver_pts - 5.0)
     else:
         raw_pts = (
             min(14.0, (sr.greedy_solution_steps or 1) * 1.9)
@@ -1014,7 +1298,7 @@ def evaluate_deductive_difficulty(
     stealth_pts = min(5.5, vc.stealth_crease_ratio * 13.0)
     decoy_pts = min(5.5, (vc.decoy_seams / max(1, design.subgrid)) * 0.20)
 
-    # 3. Fragmentation & orientation entropy (0-16 pts)
+    # 3. Fragmentation, floating islands & orientation entropy (up to 18.5 pts before penalties)
     frag_pts = min(7.0, max(0, m.front_islands - 1) * 1.1)
     rot_pts = min(5.0, max(0, len(m.rotations_used) - 1) * 1.7)
     from .engine import has_intact_back
@@ -1023,6 +1307,12 @@ def evaluate_deductive_difficulty(
     anchor_ratio = m.max_fragment_tris / max(1, len(design.front_tri_to_target))
     anchor_pts = 0.0 if intact_back else min(4.0, max(0.0, (0.60 - anchor_ratio) * 10.0))
     intact_back_pen = _INTACT_BACK_DEDUCTIVE_PENALTY if intact_back else 0.0
+    float_pts = min(2.5, vc.floating_front_islands * 1.25)
+    chunk_pen = (
+        min(4.0, (anchor_ratio - 0.50) * 16.0)
+        if (anchor_ratio > 0.50 and m.front_islands > 1)
+        else 0.0
+    )
 
     # 4. Origami technique depth (0-28 pts)
     diag_pts = min(4.0, m.diagonal_folds * 1.5)
@@ -1032,7 +1322,11 @@ def evaluate_deductive_difficulty(
         s.fold_type == "cp_collapse" and bool(s.compound_params and s.compound_params.get("is_cyclic"))
         for s in design.steps
     )
-    cp_pts = (16.5 if is_cyc else 12.0) if m.cp_collapses > 0 else 0.0
+    cp_pts = (
+        (16.5 if (is_cyc or is_dense_acyclic_cp(vc.true_creases, vc.stealth_creases, design.sim_grid)) else 12.0)
+        if m.cp_collapses > 0
+        else 0.0
+    )
     hg_pts = (10.0 + min(4.0, m.half_grid_folds * 0.8)) if m.half_grid_folds > 0 else 0.0
     tech_pts = min(28.0, diag_pts + adv_seq_pts + max(compound_pts, cp_pts) + hg_pts)
 
@@ -1044,8 +1338,10 @@ def evaluate_deductive_difficulty(
         + frag_pts
         + rot_pts
         + anchor_pts
+        + float_pts
         + tech_pts
         - intact_back_pen
+        - chunk_pen
     )
     deductive_score = round(max(0.0, min(100.0, total)), 2)
     difficulty_grade = grade_deductive_score(deductive_score)
@@ -1089,7 +1385,7 @@ def adversarial_rerank_adjustment(
     if diff == "hard":
         # Reward non-shortcut candidates; strongly demote unintended simple shortcuts
         if not sr.greedy_solved:
-            sol_adj = 8.0
+            sol_adj = 8.0 - (5.0 if sr.pleat_or_flap_shortcut else 0.0)
         elif sr.has_simple_shortcut:
             sol_adj = -6.0
         else:
@@ -1101,7 +1397,7 @@ def adversarial_rerank_adjustment(
 
     if diff == "expert":
         if not sr.greedy_solved:
-            sol_adj = 10.0 + (9.5 if is_interlocked else 0.0)
+            sol_adj = 10.0 + (9.5 if is_interlocked else 0.0) - (5.0 if sr.pleat_or_flap_shortcut else 0.0)
         elif sr.has_simple_shortcut:
             sol_adj = -18.0
         else:
@@ -1113,7 +1409,7 @@ def adversarial_rerank_adjustment(
 
     # master
     if not sr.greedy_solved:
-        sol_adj = 10.0 + (8.0 if is_interlocked else 0.0)
+        sol_adj = 10.0 + (8.0 if is_interlocked else 0.0) - (5.0 if sr.pleat_or_flap_shortcut else 0.0)
     elif sr.has_simple_shortcut:
         sol_adj = -22.0
     else:

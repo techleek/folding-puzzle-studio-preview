@@ -19,10 +19,18 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 import random
-from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+if TYPE_CHECKING:
+    from PIL import Image as PILImage
 
 MAX_GRID_SIZE = 16
 MAX_HALF_GRID_SIZE = MAX_GRID_SIZE // 2
+MIN_COMPLEX_CP_FRONT_ISLANDS = 4
+MIN_COMPLEX_CP_BACK_ISLANDS = 2
+MAX_COMPLEX_CP_ANCHOR_RATIO = 0.50
+MIN_COMPLEX_CP_STEALTH_AT_8X8 = 16
+MIN_COMPLEX_CP_TRUE_CREASES_AT_8X8 = 48
 
 # Quarter-triangle sample offsets inside a 4x-scaled cell [4i, 4i+4] x [4j, 4j+4]
 # 0 = North, 1 = East, 2 = South, 3 = West
@@ -1713,6 +1721,51 @@ def has_intact_back(back_islands: int) -> bool:
     return back_islands <= INTACT_BACK_MAX_ISLANDS
 
 
+def is_dense_acyclic_cp(true_creases: int, stealth_creases: int, sim_grid: int) -> bool:
+    """Return True when an acyclic CP meets grid-scaled crease density & stealth thresholds."""
+    scale = max(1.0, sim_grid / 8.0)
+    min_true = int(round(MIN_COMPLEX_CP_TRUE_CREASES_AT_8X8 * scale))
+    min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * scale))
+    return true_creases >= min_true and stealth_creases >= min_stealth
+
+
+def qualifies_master_integer_cp_bonus(
+    front_islands: int,
+    back_islands: int,
+    max_frag: int,
+    total_front: int,
+    vc: Optional[Any],
+    sim_grid: int,
+) -> bool:
+    """Shared quality gate for non-half-grid master CP bonuses and solver acceptance."""
+    min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * max(1.0, sim_grid / 8.0)))
+    return (
+        front_islands >= MIN_COMPLEX_CP_FRONT_ISLANDS
+        and back_islands >= MIN_COMPLEX_CP_BACK_ISLANDS
+        and max_frag <= MAX_COMPLEX_CP_ANCHOR_RATIO * max(1, total_front)
+        and vc is not None
+        and vc.stealth_creases >= min_stealth
+    )
+
+
+def _compute_square_crop_rect(
+    w: int,
+    h: int,
+    crop_box: Optional[Tuple[float, float, float]] = None,
+) -> Tuple[int, int, int, int]:
+    """Compute `(x0, y0, x1, y1)` pixel square crop coordinates within an image of size `(w, h)`."""
+    if crop_box is not None:
+        nx, ny, nsize = crop_box
+        side = max(1, int(round(min(w, h) * max(0.05, min(1.0, nsize)))))
+        x0 = max(0, min(w - side, int(round(nx * w))))
+        y0 = max(0, min(h - side, int(round(ny * h))))
+    else:
+        side = min(w, h)
+        x0 = (w - side) // 2
+        y0 = (h - side) // 2
+    return (x0, y0, x0 + side, y0 + side)
+
+
 def score_puzzle_candidate(
     topo: SheetTopology,
     steps: Sequence[FoldStep],
@@ -1801,6 +1854,12 @@ def score_puzzle_candidate(
         if intact_back:
             island_fit -= _INTACT_BACK_PENALTY_HARD_EXPERT
 
+    vc = None
+    if final_state is not None:
+        from .difficulty import analyze_visual_clues_raw
+
+        vc = analyze_visual_clues_raw(topo, front_map, back_ids, final_state)
+
     rot_bonus = (
         min(len(rots), 3) * 3.0 if difficulty in ("expert", "master") else len(rots) * (4.5 if difficulty != "easy" else 2.0)
     )
@@ -1840,6 +1899,10 @@ def score_puzzle_candidate(
         tier_bonus = 4.0 * min(diag_folds, 3) + min(front_islands, 7) * 0.8
         if half_grid_folds > 0:
             tier_bonus += 44.0 + 1.5 * min(half_grid_folds, 3)
+        elif cp_collapses > 0 and subgrid == 1 and qualifies_master_integer_cp_bonus(
+            front_islands, back_islands, max_frag, total_front, vc, topo.grid_size
+        ):
+            tier_bonus += 32.0
         else:
             tier_bonus -= 25.0
         if cp_collapses > 0:
@@ -1854,12 +1917,6 @@ def score_puzzle_candidate(
             tier_bonus += 28.0 + 3.0 * min(adv_moves - 2, 1)
         elif adv_moves == 1:
             tier_bonus += 20.0
-
-    vc = None
-    if final_state is not None:
-        from .difficulty import analyze_visual_clues_raw
-
-        vc = analyze_visual_clues_raw(topo, front_map, back_ids, final_state)
 
     clue_bonus = _clue_bonus(difficulty, clue_edges, subgrid, vc)
 
@@ -2918,6 +2975,459 @@ def _run_curated_sequence(
     )
 
 
+_D4_ORIENTATIONS: Tuple[Tuple[bool, bool, bool], ...] = (
+    (False, False, False),
+    (False, True, False),
+    (False, False, True),
+    (False, True, True),
+    (True, False, False),
+    (True, True, False),
+    (True, False, True),
+    (True, True, True),
+)
+
+
+def _compose_d4(
+    outer: Tuple[bool, bool, bool],
+    inner: Tuple[bool, bool, bool],
+) -> Tuple[bool, bool, bool]:
+    """Return the `(transpose, flip_x, flip_y)` tuple for `outer(inner(x, y))`."""
+    if outer[0]:
+        return (not inner[0], inner[2] ^ outer[1], inner[1] ^ outer[2])
+    return (inner[0], inner[1] ^ outer[1], inner[2] ^ outer[2])
+
+
+def _effective_target_d4(
+    g: Tuple[bool, bool, bool],
+    flip_orientation: bool,
+) -> Tuple[bool, bool, bool]:
+    """Return effective target-space D4 symmetry for a step with unfolded D4 `g`.
+
+    When `fold_crease_pattern_2d(..., flip_orientation=True)` folds a CP onto the
+    sheet's opposite side prior to post-fold alignment, flipping across X conjugates
+    the folded target coordinates: `flip_x ∘ g ∘ flip_x`.
+    """
+    if flip_orientation:
+        return _compose_d4((False, True, False), _compose_d4(g, (False, True, False)))
+    return g
+
+
+def _transform_cp_collapse_step_d4(
+    topo: SheetTopology,
+    step: FoldStep,
+    cur_state: Sequence[TriangleState],
+    orig_after_cp: Sequence[TriangleState],
+    orig_g: Tuple[bool, bool, bool],
+    t_map: Sequence[int],
+    inv_t_map: Sequence[int],
+    sim_grid: int,
+    sub: int,
+) -> Tuple[FoldStep, List[TriangleState], Tuple[bool, bool, bool]]:
+    """Transform a `cp_collapse` step and its post-state under unfolded D4 `orig_g`."""
+    from .cp_solver import (
+        LayerOrderSolution,
+        _condense_rigid_faces,
+        build_cp_collapse_step,
+        count_crease_vertices,
+        fold_crease_pattern_2d,
+    )
+
+    cp: Dict[str, object] = dict(step.compound_params or {})
+    raw_edges = cp["folded_edges"]
+    if not isinstance(raw_edges, (tuple, list, frozenset, set)):
+        raise RuntimeError("D4 transform expected sequence folded_edges.")
+    orig_edges = [int(e) for e in raw_edges]
+    mv_str = str(cp["mv_str"])
+    is_cyclic = bool(cp["is_cyclic"])
+    orig_flip = bool(cp["flip_orientation"])
+    raw_root = cp.get("root_tri", 0)
+    orig_root = int(raw_root) if isinstance(raw_root, int) else 0
+    cp_name = str(cp.get("cp_name", "CP Collapse"))
+
+    edge_lookup = {
+        (min(a, b), max(a, b)): eid
+        for eid, (a, b) in enumerate(topo.edges)
+    }
+    new_mv: Dict[int, str] = {}
+    for eid, pol in zip(orig_edges, mv_str):
+        a, b = topo.edges[eid]
+        na, nb = t_map[a], t_map[b]
+        new_eid = edge_lookup[(min(na, nb), max(na, nb))]
+        new_mv[new_eid] = pol
+    new_folded_edges = frozenset(new_mv.keys())
+    new_root = t_map[orig_root]
+    cur_space_d4 = _effective_target_d4(orig_g, orig_flip)
+
+    centered = fold_crease_pattern_2d(
+        topo,
+        new_folded_edges,
+        root_tri=new_root,
+        flip_orientation=orig_flip,
+        center_in_grid=True,
+        shift_grid=None,
+    )
+    if centered is None:
+        raise RuntimeError("D4 transform failed centered CP folding.")
+    verts_c, pos4_c, nzs_c, (dx_c, dy_c) = centered
+    ox_r, oy_r = orig_after_cp[orig_root].pos_4x
+    exp_p4 = _d4_apply_pt(ox_r, oy_r, 4 * sim_grid, *cur_space_d4)
+    dx4 = exp_p4[0] - pos4_c[new_root][0]
+    dy4 = exp_p4[1] - pos4_c[new_root][1]
+    if dx4 % 4 != 0 or dy4 % 4 != 0:
+        raise RuntimeError("D4 transform produced non-integer CP shift.")
+    new_shift = (dx_c + dx4 // 4, dy_c + dy4 // 4)
+    if dx4 == 0 and dy4 == 0:
+        verts, pos4, nzs = verts_c, pos4_c, nzs_c
+    else:
+        folded_res = fold_crease_pattern_2d(
+            topo,
+            new_folded_edges,
+            root_tri=new_root,
+            flip_orientation=orig_flip,
+            center_in_grid=False,
+            shift_grid=new_shift,
+        )
+        if folded_res is None:
+            raise RuntimeError("D4 transform exceeded sheet bounds for CP.")
+        verts, pos4, nzs, _ = folded_res
+    nxt_state = [
+        TriangleState(t, verts[t], pos4[t], orig_after_cp[inv_t_map[t]].z, nzs[t])
+        for t in range(topo.num_tris)
+    ]
+    _, face_tris, _ = _condense_rigid_faces(topo, new_folded_edges, nzs)
+    comp_v, non_orth_v = count_crease_vertices(topo, new_folded_edges)
+    sol = LayerOrderSolution(
+        state=nxt_state,
+        mv_assignment=new_mv,
+        is_cyclic=is_cyclic,
+        num_faces=len(face_tris),
+        compound_vertices=comp_v,
+        non_orthogonal_vertices=non_orth_v,
+        is_interlocked=bool(is_cyclic or comp_v > 0),
+        shift_grid=new_shift,
+        flip_orientation=orig_flip,
+        root_tri=new_root,
+    )
+    return (
+        build_cp_collapse_step(
+            topo,
+            cur_state,
+            sol,
+            new_folded_edges,
+            cp_name,
+            step_index=step.step_index,
+            subgrid=sub,
+        ),
+        nxt_state,
+        cur_space_d4,
+    )
+
+
+def _apply_d4_metrics(rebuilt: PuzzleDesign, orig: PuzzleDesign, recompute: bool) -> None:
+    """Copy or recompute deductive/rerank metrics on `rebuilt` after a D4 transform."""
+    if recompute and orig.metrics.deductive_score is not None:
+        from .difficulty import adversarial_rerank_adjustment, evaluate_deductive_difficulty
+
+        rep = evaluate_deductive_difficulty(rebuilt)
+        rerank = adversarial_rerank_adjustment(
+            rep,
+            rebuilt.difficulty,
+            is_interlocked=rebuilt.metrics.is_interlocked,
+        )
+        rebuilt.metrics = replace(
+            rebuilt.metrics,
+            rerank_adjustment=rerank,
+            deductive_score=rep.deductive_score,
+            difficulty_grade=rep.difficulty_grade,
+            greedy_solved=rep.solver.greedy_solved,
+            solver_backtracks=rep.solver.backtracks,
+            requires_advanced_technique=rep.solver.requires_advanced_technique,
+            has_simple_shortcut=rep.has_simple_shortcut,
+        )
+        return
+    rebuilt.metrics = replace(
+        rebuilt.metrics,
+        rerank_adjustment=orig.metrics.rerank_adjustment,
+        deductive_score=orig.metrics.deductive_score,
+        difficulty_grade=orig.metrics.difficulty_grade,
+        greedy_solved=orig.metrics.greedy_solved,
+        solver_backtracks=orig.metrics.solver_backtracks,
+        requires_advanced_technique=orig.metrics.requires_advanced_technique,
+        has_simple_shortcut=orig.metrics.has_simple_shortcut,
+    )
+
+
+def transform_design_d4(
+    design: PuzzleDesign,
+    transpose: bool,
+    flip_x: bool,
+    flip_y: bool,
+    recompute_metrics: bool = False,
+) -> PuzzleDesign:
+    """Apply an exact D4 symmetry to an entire `PuzzleDesign` and re-verify it.
+
+    By default (`recompute_metrics=False`), deductive/adversarial metrics are copied
+    pre-transform for speed; pass `recompute_metrics=True` to re-run
+    `evaluate_deductive_difficulty` and `adversarial_rerank_adjustment` under the new
+    tie-breaking orientation.
+    """
+    if not (transpose or flip_x or flip_y):
+        return design
+
+    sub = max(1, design.subgrid)
+    sim_grid = design.sim_grid
+    topo = get_topology(sim_grid)
+    pos4_to_tid = {topo.init_pos_4x[t]: t for t in range(topo.num_tris)}
+    t_map = [
+        pos4_to_tid[_d4_apply_pt(topo.init_pos_4x[t][0], topo.init_pos_4x[t][1], 4 * sim_grid, transpose, flip_x, flip_y)]
+        for t in range(topo.num_tris)
+    ]
+    inv_t_map = [0] * topo.num_tris
+    for orig_t, new_t in enumerate(t_map):
+        inv_t_map[new_t] = orig_t
+
+    orig_g = (transpose, flip_x, flip_y)
+    cur_space_d4 = orig_g
+    cur_state = initial_sheet_state(sim_grid)
+    new_steps: List[FoldStep] = []
+    new_states: List[List[TriangleState]] = [cur_state]
+
+    for s_idx, step in enumerate(design.steps):
+        if step.fold_type in ("squash", "swivel", "waterbomb", "twist"):
+            cp = dict(step.compound_params or {})
+            inner_g = (
+                bool(cp.get("transpose", False)),
+                bool(cp.get("flip_x", False)),
+                bool(cp.get("flip_y", False)),
+            )
+            new_tr, new_fx, new_fy = _compose_d4(orig_g, inner_g)
+            cp["transpose"] = new_tr
+            cp["flip_x"] = new_fx
+            cp["flip_y"] = new_fy
+            nxt_state, mov_ids, segs = apply_compound_step(
+                topo, cur_state, step.fold_type, cp, sim_grid, subgrid=sub
+            )
+            desc = describe_fold(
+                "MULTI",
+                0,
+                1,
+                step.valley,
+                False,
+                design.grid_size,
+                fold_type=step.fold_type,
+                subgrid=sub,
+                compound_params=cp,
+            )
+            new_steps.append(
+                FoldStep(
+                    step.step_index,
+                    "MULTI",
+                    0,
+                    1,
+                    step.valley,
+                    False,
+                    mov_ids,
+                    desc,
+                    step.fold_type,
+                    None,
+                    cp,
+                    segs,
+                )
+            )
+            cur_state = nxt_state
+            new_states.append(cur_state)
+        elif step.fold_type == "cp_collapse":
+            cp_step, nxt_state, cur_space_d4 = _transform_cp_collapse_step_d4(
+                topo,
+                step,
+                cur_state,
+                design.states_by_step[s_idx + 1],
+                orig_g,
+                t_map,
+                inv_t_map,
+                sim_grid,
+                sub,
+            )
+            new_steps.append(cp_step)
+            cur_state = nxt_state
+            new_states.append(cur_state)
+        else:
+            k2, p2, ms2 = _transform_line_d4(step.kind, step.param, step.move_sign, sim_grid, *cur_space_d4)
+            mov2 = tuple(sorted(t_map[tid] for tid in step.moved_tri_ids))
+            nxt_state = apply_fold_to_subset(
+                cur_state,
+                mov2,
+                k2,
+                p2,
+                step.valley,
+                fold_type=step.fold_type,
+                tuck_after_z=step.tuck_after_z,
+            )
+            desc = describe_fold(
+                k2,
+                p2,
+                ms2,
+                step.valley,
+                step.is_subset,
+                design.grid_size,
+                fold_type=step.fold_type,
+                subgrid=sub,
+            )
+            new_steps.append(
+                FoldStep(
+                    step.step_index,
+                    k2,
+                    p2,
+                    ms2,
+                    step.valley,
+                    step.is_subset,
+                    mov2,
+                    desc,
+                    step.fold_type,
+                    step.tuck_after_z,
+                )
+            )
+            cur_state = nxt_state
+            new_states.append(cur_state)
+
+    rebuilt = _build_design_from_steps(
+        topo,
+        design.grid_size,
+        design.target_size,
+        design.difficulty,
+        design.seed,
+        new_steps,
+        new_states,
+        subgrid=sub,
+    )
+    if rebuilt is None:
+        raise RuntimeError("D4 transform failed terminal state reconstruction.")
+    _apply_d4_metrics(rebuilt, design, recompute_metrics)
+    if not verify_puzzle(rebuilt):
+        raise RuntimeError("D4 transformed puzzle failed verification invariant!")
+    return rebuilt
+
+
+def optimize_design_orientation_for_image(
+    design: PuzzleDesign,
+    base_image: PILImage.Image,
+    crop_box: Optional[Tuple[float, float, float]] = None,
+) -> PuzzleDesign:
+    """Pick the D4 orientation of `design` aligning picture cuts/fragments with image detail."""
+    from PIL import Image
+
+    rgb = base_image.convert("RGB")
+    w_img, h_img = rgb.size
+    crop_rect = _compute_square_crop_rect(w_img, h_img, crop_box)
+    sq64 = rgb.crop(crop_rect).resize((64, 64), Image.Resampling.LANCZOS).convert("L")
+    raw = sq64.tobytes()
+    grad = [0.0] * (64 * 64)
+    for y in range(64):
+        row = y * 64
+        row_m = max(0, y - 1) * 64
+        row_p = min(63, y + 1) * 64
+        for x in range(64):
+            xm = max(0, x - 1)
+            xp = min(63, x + 1)
+            grad[row + x] = float(abs(raw[row + xp] - raw[row + xm]) + abs(raw[row_p + x] - raw[row_m + x]))
+
+    topo = get_topology(design.sim_grid)
+    front_map = design.front_tri_to_target
+    sim_target = max(1, design.sim_target)
+    total_front = max(1, len(front_map))
+    adj_set = {tid: {nb for nb, _ in topo.adj[tid] if nb in front_map} for tid in front_map}
+
+    # Build unfolded/target-coherent front islands and normalized centroids
+    island_id: Dict[int, int] = {}
+    island_sizes: Dict[int, int] = {}
+    cur_iid = 0
+    for tid0 in front_map:
+        if tid0 in island_id:
+            continue
+        cur_iid += 1
+        comp: List[int] = [tid0]
+        island_id[tid0] = cur_iid
+        q = deque([tid0])
+        t_vset_cache: Dict[int, Set[Tuple[int, int]]] = {tid0: set(front_map[tid0])}
+        while q:
+            u = q.popleft()
+            u_tset = t_vset_cache[u]
+            for nb in adj_set[u]:
+                if nb not in island_id:
+                    nb_tset = set(front_map[nb])
+                    if len(u_tset & nb_tset) >= 2:
+                        island_id[nb] = cur_iid
+                        t_vset_cache[nb] = nb_tset
+                        comp.append(nb)
+                        q.append(nb)
+        for tid in comp:
+            island_sizes[tid] = len(comp)
+
+    frag_pts: List[Tuple[float, float, float, bool, Tuple[int, int], Tuple[int, int]]] = []
+    edge_tris: Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[int]] = defaultdict(list)
+    for tid, t_verts in front_map.items():
+        u_verts = design.unfolded_verts_2x(tid)
+        is_rot_base = triangle_rotation_deg(u_verts, t_verts) != 0
+        u_vec = (u_verts[1][0] - u_verts[0][0], u_verts[1][1] - u_verts[0][1])
+        t_vec = (t_verts[1][0] - t_verts[0][0], t_verts[1][1] - t_verts[0][1])
+        base_weight = 1.0 - island_sizes[tid] / total_front
+        cx = sum(v[0] for v in t_verts) / (6.0 * sim_target)
+        cy = sum(v[1] for v in t_verts) / (6.0 * sim_target)
+        frag_pts.append((cx, cy, base_weight, is_rot_base, u_vec, t_vec))
+        for k in range(3):
+            a = t_verts[k]
+            b = t_verts[(k + 1) % 3]
+            ek = (a, b) if a < b else (b, a)
+            edge_tris[ek].append(tid)
+
+    cut_seams: List[Tuple[float, float]] = []
+    for (va, vb), tids in edge_tris.items():
+        if len(tids) == 2:
+            t1, t2 = tids
+            if island_id[t1] != island_id[t2] or t2 not in adj_set[t1]:
+                cut_seams.append(((va[0] + vb[0]) / (4.0 * sim_target), (va[1] + vb[1]) / (4.0 * sim_target)))
+
+    has_flip_cp = any(
+        s.fold_type == "cp_collapse" and bool(s.compound_params and s.compound_params.get("flip_orientation"))
+        for s in design.steps
+    )
+
+    def _sample_grad(nx: float, ny: float, ht: Tuple[bool, bool, bool]) -> float:
+        gx_f, gy_f = _d4_apply_pt_f(nx, ny, 1.0, *ht)
+        ix = min(63, max(0, int(round(gx_f * 63.0))))
+        iy = min(63, max(0, int(round(gy_f * 63.0))))
+        return grad[iy * 64 + ix]
+
+    best_g = (False, False, False)
+    best_score = -1.0
+    for g in _D4_ORIENTATIONS:
+        ht = _effective_target_d4(g, has_flip_cp)
+        cut_sal = (
+            sum(_sample_grad(mx, my, ht) for mx, my in cut_seams) / len(cut_seams)
+            if cut_seams
+            else 0.0
+        )
+        if frag_pts:
+            frag_sum = 0.0
+            for cx, cy, base_w, is_rot_base, u_vec, t_vec in frag_pts:
+                if has_flip_cp:
+                    is_rot = _d4_apply_dir(u_vec[0], u_vec[1], *g) != _d4_apply_dir(t_vec[0], t_vec[1], *ht)
+                else:
+                    is_rot = is_rot_base
+                frag_sum += (base_w + (0.35 if is_rot else 0.0)) * _sample_grad(cx, cy, ht)
+            frag_sal = frag_sum / len(frag_pts)
+        else:
+            frag_sal = 0.0
+        sc = cut_sal + 1.5 * frag_sal
+        if best_score < 0.0 or sc > best_score + 1e-6:
+            best_score = sc
+            best_g = g
+
+    if best_g == (False, False, False):
+        return design
+    return transform_design_d4(design, *best_g, recompute_metrics=True)
+
+
 def generate_puzzle(
     grid_size: int = 8,
     target_size: int = 4,
@@ -2931,6 +3441,8 @@ def generate_puzzle(
     allow_half_grid: Optional[bool] = None,
     allow_cp_solver: Optional[bool] = None,
     enable_adversarial_scoring: bool = True,
+    base_image: Optional[PILImage.Image] = None,
+    crop_box: Optional[Tuple[float, float, float]] = None,
 ) -> PuzzleDesign:
     """Procedurally generate and physically verify a high-quality folding puzzle.
 
@@ -2951,12 +3463,19 @@ def generate_puzzle(
         allow_compound: Override the preset flag enabling compound folds when set.
         allow_half_grid: Override the preset flag enabling half-grid creases when set
             (supported only for `grid_size <= MAX_HALF_GRID_SIZE`, i.e., `<= 8`; raises
-            `ValueError` if explicitly requested on larger grids).
+            `ValueError` if explicitly requested on larger grids). On `master` with `<= 8`,
+            `None` evaluates both `subgrid=2` half-grid layouts and qualifying `subgrid=1`
+            integer Foldology CP collapses, whereas `True` filters strictly to half-grid
+            layouts and `False` restricts to `subgrid=1`.
         allow_cp_solver: Override the preset flag enabling CSP crease-pattern collapses when set.
         enable_adversarial_scoring: Run blind whole-packet solver evaluation on top
             candidates to rerank layouts, suppress simple-fold shortcuts on higher
             tiers, and compute 0-100 deductive scores/grades (defaults to `True`, which
             may change default seed selection relative to `enable_adversarial_scoring=False`).
+        base_image: Optional source image used on hard/expert/master tiers to orient cuts
+            and rotated fragments toward visually detailed regions via D4 symmetry (this can
+            vary layout orientation for the same seed unless omitted).
+        crop_box: Optional normalized `(x0, y0, size)` crop box matching `base_image`.
     """
     difficulty = difficulty.lower()
     if difficulty not in DIFFICULTY_PRESETS:
@@ -3062,7 +3581,7 @@ def generate_puzzle(
             )
             candidates.extend(beam_designs)
 
-        if use_cp and (sub == subgrids_to_run[0] or not any(c.metrics.cp_collapses > 0 for c in candidates)):
+        if use_cp:
             from .cp_solver import generate_cp_candidates
 
             cp_designs = generate_cp_candidates(
@@ -3098,6 +3617,8 @@ def generate_puzzle(
         top_tier = _balance_cp_top_tier(top_tier)
 
     chosen = top_tier[seed % len(top_tier)]
+    if base_image is not None and difficulty not in ("easy", "medium"):
+        chosen = optimize_design_orientation_for_image(chosen, base_image, crop_box=crop_box)
     if not verify_puzzle(chosen):
         raise RuntimeError("Generated puzzle failed verification invariant!")
     return chosen
