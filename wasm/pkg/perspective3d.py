@@ -88,6 +88,9 @@ _MC_POCKET_CAP_T_START = 0.55  # Progress where late pocket Z caps/floors begin 
 _MC_POCKET_CAP_T_END = 0.75  # Progress where late pocket Z caps/floors reach full target weight
 _MC_POCKET_LATE_SLACK_SCALE = 0.30  # Grid-scaled Z slack smoothly relaxing late pocket clamps across [0.55, 0.75]
 _MC_PEEL_REFRESH_STRIDE = 10  # Refresh nearest-segment pocket peel offsets periodically + final iter
+_SQUASH_T_OPEN = 0.12  # Early opening phase swinging the overhanging flap clear before main squash
+_SQUASH_OPEN_RAD = math.radians(108.0)  # Peak opening angle holding C/D/E clear of tabletop & folded flap
+_SQUASH_ARC_RAD = math.radians(48.0)  # Mid-fold bell term keeping tan(alpha) > sin(theta) until flat
 _SCC_MAX_PEEL_EDGES = 128  # Max cycle-breaking peel iterations per cyclic painter overlap SCC
 _OVERLAP_DEPTH_EPS = 1e-4
 _COPLANAR_NORMAL_DOT = 0.999
@@ -1704,6 +1707,299 @@ def _relax_mc_vertices_pbd(
                         pos[vk][2] = zf_eff
 
 
+def _solve_squash_3d(
+    design: PuzzleDesign,
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    step: FoldStep,
+    moving_set: Set[int],
+    h_pre: Dict[int, int],
+    h_post: Dict[int, int],
+    gx_fn: Callable[[int], float],
+    gy_fn: Callable[[int], float],
+    z_pre_fn: Callable[[TriangleState], int],
+    z_post_fn: Callable[[TriangleState], int],
+    progress_t: float,
+    ease_s: float,
+    sin_progress: float,
+    layer_step: float,
+    base_hover: float,
+) -> Optional[MultiCreaseSolveResult]:
+    """Compute exact 5-face rigid-origami 3D kinematics for a corner pocket squash fold."""
+    from .engine import _d4_apply_pt
+
+    if step.fold_type != "squash":
+        return None
+    cp = step.compound_params
+    if not cp or "vx" not in cp or "vy" not in cp:
+        return None
+
+    gw = design.grid_w
+    gh = design.grid_h
+    sub = max(1, design.subgrid)
+    num_tris = len(pre_state)
+    if num_tris == 0:
+        return None
+
+    stat_z_counts: Dict[int, int] = defaultdict(int)
+    for tid in range(num_tris):
+        if tid not in moving_set:
+            stat_z_counts[z_pre_fn(pre_state[tid])] += 1
+    if len(stat_z_counts) != 2:
+        return None
+    z_A_pre = min(stat_z_counts.keys(), key=lambda z: (-stat_z_counts[z], z))
+    z_B_pre = next(z for z in stat_z_counts if z != z_A_pre)
+
+    e_tids = [tid for tid in moving_set if z_pre_fn(pre_state[tid]) == z_B_pre]
+    if not e_tids:
+        return None
+    z_E_post = z_post_fn(post_state[e_tids[0]])
+    if any(z_post_fn(post_state[tid]) != z_E_post for tid in e_tids):
+        return None
+
+    a_tids = [tid for tid in range(num_tris) if tid not in moving_set and z_pre_fn(pre_state[tid]) == z_A_pre]
+    b_tids = [tid for tid in range(num_tris) if tid not in moving_set and z_pre_fn(pre_state[tid]) == z_B_pre]
+    d_tids = [
+        tid
+        for tid in moving_set
+        if z_pre_fn(pre_state[tid]) == z_A_pre and z_post_fn(post_state[tid]) == z_E_post
+    ]
+    c_tids = [
+        tid
+        for tid in moving_set
+        if z_pre_fn(pre_state[tid]) == z_A_pre and z_post_fn(post_state[tid]) != z_E_post
+    ]
+    if not (a_tids and b_tids and c_tids and d_tids and e_tids):
+        return None
+    if len(a_tids) + len(b_tids) + len(c_tids) + len(d_tids) + len(e_tids) != num_tris:
+        return None
+
+    z_A_post = z_post_fn(post_state[a_tids[0]])
+    z_B_post = z_post_fn(post_state[b_tids[0]])
+    if z_B_post == z_A_post:
+        return None
+    z_dir = 1.0 if z_B_post > z_A_post else -1.0
+
+    tr = bool(cp.get("transpose", False))
+    fx = bool(cp.get("flip_x", False))
+    fy = bool(cp.get("flip_y", False))
+    vx = int(cp["vx"])  # type: ignore[arg-type]
+    vy = int(cp["vy"])  # type: ignore[arg-type]
+    sim_w = gw * sub
+    sim_h = gh * sub
+    cw, ch = (sim_h, sim_w) if tr else (sim_w, sim_h)
+
+    def _map_canon(cx_s: int, cy_s: int) -> Vec2:
+        x2, y2 = _d4_apply_pt(2 * cx_s, 2 * cy_s, 2 * cw, tr, fx, fy, max_y=2 * ch)
+        return (gx_fn(x2), gy_fn(y2))
+
+    vx_w, vy_w = _map_canon(vx, vy)
+    pu_x, pu_y = _map_canon(vx + 1, vy)
+    pv_x, pv_y = _map_canon(vx, vy + 1)
+    eu_raw_x, eu_raw_y = pu_x - vx_w, pu_y - vy_w
+    ev_raw_x, ev_raw_y = pv_x - vx_w, pv_y - vy_w
+    eu_m = math.hypot(eu_raw_x, eu_raw_y)
+    ev_m = math.hypot(ev_raw_x, ev_raw_y)
+    if eu_m < 1e-6 or ev_m < 1e-6:
+        return None
+    eu_x, eu_y = eu_raw_x / eu_m, eu_raw_y / eu_m
+    ev_x, ev_y = ev_raw_x / ev_m, ev_raw_y / ev_m
+
+    face_of: List[str] = [""] * num_tris
+    for tid in a_tids:
+        face_of[tid] = "A"
+    for tid in b_tids:
+        face_of[tid] = "B"
+    for tid in c_tids:
+        face_of[tid] = "C"
+    for tid in d_tids:
+        face_of[tid] = "D"
+    for tid in e_tids:
+        face_of[tid] = "E"
+
+    du_all: List[Tuple[float, float, float]] = []
+    dv_all: List[Tuple[float, float, float]] = []
+    c_u_max = 0.0
+    e_u_max = 0.0
+    for tid in range(num_tris):
+        dus: List[float] = []
+        dvs: List[float] = []
+        face = face_of[tid]
+        for vx2, vy2 in pre_state[tid].verts_2x:
+            px, py = gx_fn(vx2), gy_fn(vy2)
+            du = (px - vx_w) * eu_x + (py - vy_w) * eu_y
+            dv = (px - vx_w) * ev_x + (py - vy_w) * ev_y
+            if face != "A" and du < -1e-6:
+                return None
+            if face in ("C", "D", "E") and dv > 1e-6:
+                return None
+            if face in ("D", "E") and (du + dv) > 1e-6:
+                return None
+            if face == "C" and du > c_u_max:
+                c_u_max = du
+            if face == "E" and du > e_u_max:
+                e_u_max = du
+            dus.append(du)
+            dvs.append(dv)
+        du_all.append((dus[0], dus[1], dus[2]))
+        dv_all.append((dvs[0], dvs[1], dvs[2]))
+
+    t = max(0.0, min(1.0, progress_t))
+    is_flat = sin_progress < 1e-6
+    use_post = t >= 0.5
+    inv_s2 = 1.0 / math.sqrt(2.0)
+    s2 = math.sqrt(2.0)
+    if is_flat:
+        theta = math.pi if use_post else 0.0
+        alpha = 0.0
+        e_de = (1.0, 0.0, 0.0) if use_post else (0.0, -1.0, 0.0)
+    elif t <= _SQUASH_T_OPEN:
+        u = t / _SQUASH_T_OPEN
+        su = u * u * (3.0 - 2.0 * u)
+        theta = 0.0
+        alpha = _SQUASH_OPEN_RAD * su
+        e_de = (0.0, -1.0, 0.0)
+    else:
+        u = (t - _SQUASH_T_OPEN) / (1.0 - _SQUASH_T_OPEN)
+        su = 0.5 * (1.0 - math.cos(math.pi * u))
+        theta = math.pi * su
+        alpha = _SQUASH_OPEN_RAD * (1.0 - su) + _SQUASH_ARC_RAD * math.sin(math.pi * su)
+        c1 = (inv_s2, -math.cos(theta) * inv_s2, math.sin(theta) * inv_s2)
+        c2 = (math.cos(alpha) * inv_s2, -inv_s2, math.sin(alpha) * inv_s2)
+        dd = c1[0] * c2[0] + c1[1] * c2[1] + c1[2] * c2[2]
+        cx = (
+            c1[1] * c2[2] - c1[2] * c2[1],
+            c1[2] * c2[0] - c1[0] * c2[2],
+            c1[0] * c2[1] - c1[1] * c2[0],
+        )
+        cx2 = cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2]
+        p = inv_s2 / max(1e-9, 1.0 + dd)
+        rem = max(0.0, 1.0 - p * p * (2.0 + 2.0 * dd))
+        q = math.sqrt(rem / cx2) if cx2 > 1e-12 else 0.0
+        e_de = (
+            p * (c1[0] + c2[0]) + q * cx[0],
+            p * (c1[1] + c2[1]) + q * cx[1],
+            p * (c1[2] + c2[2]) + q * cx[2],
+        )
+
+    c_th, s_th = math.cos(theta), math.sin(theta)
+    c_al, s_al = math.cos(alpha), math.sin(alpha)
+    e_cd = (inv_s2, -c_th * inv_s2, s_th * inv_s2)
+    e_be = (c_al * inv_s2, -inv_s2, s_al * inv_s2)
+
+    r_of: List[float] = [0.0] * num_tris
+    raw_verts: List[Tuple[Vec3, Vec3, Vec3]] = []
+    min_z = base_hover
+    for tid in range(num_tris):
+        face = face_of[tid]
+        r = float(h_post[tid] if use_post else h_pre[tid]) if is_flat else (
+            (1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]
+        )
+        r_of[tid] = r
+        z_rest = base_hover + r * layer_step
+        pts: List[Vec3] = []
+        dus, dvs = du_all[tid], dv_all[tid]
+        for k in range(3):
+            du, dv = dus[k], dvs[k]
+            if face == "A":
+                lu, lv, lw = du, dv, 0.0
+            elif face == "B":
+                lu, lv, lw = du * c_al, dv, du * s_al
+            elif face == "C":
+                lu, lv, lw = du, dv * c_th, -dv * s_th
+            elif face == "D":
+                l1, l2 = s2 * du, -(du + dv)
+                lu = l1 * e_cd[0] + l2 * e_de[0]
+                lv = l1 * e_cd[1] + l2 * e_de[1]
+                lw = l1 * e_cd[2] + l2 * e_de[2]
+            else:
+                l1, l2 = s2 * du, -(du + dv)
+                lu = l1 * e_be[0] + l2 * e_de[0]
+                lv = l1 * e_be[1] + l2 * e_de[1]
+                lw = l1 * e_be[2] + l2 * e_de[2]
+            pz = z_rest + lw * z_dir
+            if (not is_flat) and z_dir < 0.0 and pz < min_z:
+                min_z = pz
+            pts.append((vx_w + lu * eu_x + lv * ev_x, vy_w + lu * eu_y + lv * ev_y, pz))
+        raw_verts.append((pts[0], pts[1], pts[2]))
+
+    z_lift = (base_hover - min_z) if ((not is_flat) and z_dir < 0.0 and min_z < base_hover) else 0.0
+    out_tris: List[MultiCreaseTriResult] = []
+    mov_pts: List[Vec3] = []
+    for tid in range(num_tris):
+        face = face_of[tid]
+        r = r_of[tid]
+        p0, p1, p2 = raw_verts[tid]
+        pts3: Tuple[Vec3, Vec3, Vec3] = (
+            (p0[0], p0[1], p0[2] + z_lift),
+            (p1[0], p1[1], p1[2] + z_lift),
+            (p2[0], p2[1], p2[2] + z_lift),
+        )
+        if is_flat:
+            dp = 1
+            ps = 0
+            ilp = False
+            nrm: Vec3 = (0.0, 0.0, 1.0)
+            poff = pts3[0][2]
+        else:
+            if face == "A":
+                dp = 1
+                ps = 0
+                ilp = False
+            elif face == "B":
+                dp = 4 if z_dir > 0.0 else -1
+                ps = 1 if z_dir > 0.0 else -1
+                ilp = z_dir > 0.0
+            else:
+                dp = 2 if z_dir > 0.0 else 0
+                ps = 0
+                ilp = False
+            nrm = _v_norm(_v_cross(_v_sub(pts3[1], pts3[0]), _v_sub(pts3[2], pts3[0])))
+            if nrm[2] < 0.0:
+                nrm = (-nrm[0], -nrm[1], -nrm[2])
+            cent = (
+                (pts3[0][0] + pts3[1][0] + pts3[2][0]) / 3.0,
+                (pts3[0][1] + pts3[1][1] + pts3[2][1]) / 3.0,
+                (pts3[0][2] + pts3[1][2] + pts3[2][2]) / 3.0,
+            )
+            poff = _v_dot(cent, nrm)
+        out_tris.append(
+            MultiCreaseTriResult(
+                verts_3d=pts3,
+                draw_pass=dp,
+                stack_rank=float(r),
+                plane_normal=nrm,
+                plane_offset=poff,
+                is_lifted_pocket=ilp,
+                pocket_side=ps,
+            )
+        )
+        if tid in moving_set:
+            mov_pts.extend(pts3)
+
+    d_len = s2 * e_u_max
+    z_ac = base_hover + max(r_of[tid] for tid in c_tids) * layer_step + z_lift + 0.03
+    z_cd = base_hover + max(r_of[tid] for tid in d_tids) * layer_step + z_lift + 0.03
+    z_be = base_hover + max(r_of[tid] for tid in b_tids) * layer_step + z_lift + 0.03
+    pol_v = "V" if z_dir > 0.0 else "M"
+    pol_m = "M" if z_dir > 0.0 else "V"
+
+    def _to_w(lu: float, lv: float, lw: float, zb: float) -> Vec3:
+        return (vx_w + lu * eu_x + lv * ev_x, vy_w + lu * eu_y + lv * ev_y, zb + lw * z_dir)
+
+    creases: List[Tuple[Vec3, Vec3, str]] = [
+        (_to_w(0.0, 0.0, 0.0, z_ac), _to_w(c_u_max, 0.0, 0.0, z_ac), pol_v),
+        (_to_w(0.0, 0.0, 0.0, z_cd), _to_w(d_len * e_cd[0], d_len * e_cd[1], d_len * e_cd[2], z_cd), pol_v),
+        (_to_w(0.0, 0.0, 0.0, z_be), _to_w(d_len * e_be[0], d_len * e_be[1], d_len * e_be[2], z_be), pol_m),
+    ]
+    return MultiCreaseSolveResult(
+        tris=out_tris,
+        moving_pts=mov_pts,
+        hover_lift=0.0,
+        coarse_creases_3d=creases,
+    )
+
+
 def _solve_multi_crease_3d(
     design: PuzzleDesign,
     pre_state: Sequence[TriangleState],
@@ -3131,24 +3427,49 @@ def build_step_3d_scene(
                 base_hover,
             )
         else:
-            mc_result = _solve_multi_crease_3d(
-                design,
-                pre_state,
-                post_state,
-                moving_ids,
-                h_pre,
-                h_post,
-                _gx,
-                _gy,
-                t,
-                s,
-                sin_t,
-                layer_step,
-                base_hover,
-                z_post_fn=_z_post,
-                z_pre_fn=_z_pre,
-                is_cp_collapse=(step.fold_type == "cp_collapse"),
+            squash_res = (
+                _solve_squash_3d(
+                    design,
+                    pre_state,
+                    post_state,
+                    step,
+                    moving_set,
+                    h_pre,
+                    h_post,
+                    _gx,
+                    _gy,
+                    _z_pre,
+                    _z_post,
+                    t,
+                    s,
+                    sin_t,
+                    layer_step,
+                    base_hover,
+                )
+                if step.fold_type == "squash"
+                else None
             )
+            if squash_res is not None:
+                mc_result = squash_res
+            else:
+                mc_result = _solve_multi_crease_3d(
+                    design,
+                    pre_state,
+                    post_state,
+                    moving_ids,
+                    h_pre,
+                    h_post,
+                    _gx,
+                    _gy,
+                    t,
+                    s,
+                    sin_t,
+                    layer_step,
+                    base_hover,
+                    z_post_fn=_z_post,
+                    z_pre_fn=_z_pre,
+                    is_cp_collapse=(step.fold_type == "cp_collapse"),
+                )
         mov_3d_pts_mc = mc_result.moving_pts
         mc_hover_lift = mc_result.hover_lift
     else:

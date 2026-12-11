@@ -162,6 +162,9 @@
   const MC_POCKET_CAP_T_END = 0.75;
   const MC_POCKET_LATE_SLACK_SCALE = 0.30;
   const MC_PEEL_REFRESH_STRIDE = 10;
+  const SQUASH_T_OPEN_3D = 0.12;
+  const SQUASH_OPEN_RAD_3D = (108.0 * Math.PI) / 180.0;
+  const SQUASH_ARC_RAD_3D = (48.0 * Math.PI) / 180.0;
   const SCC_MAX_PEEL_EDGES = 128;
   const OVERLAP_DEPTH_EPS = 1e-4;
   const COPLANAR_NORMAL_DOT = 0.999;
@@ -1966,12 +1969,323 @@
     return cache;
   }
 
+  function solveSquash3DJS(d, preState, postState, step, movingSet, hPre, hPost, gxFn, gyFn, undersideView, tRaw, easeS, sinProgress, layerStep, baseHover) {
+    if (!step || step.fold_type !== "squash") return null;
+    const cp = step.compound_params;
+    if (!cp || cp.vx === undefined || cp.vy === undefined) return null;
+
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
+    const sub = Math.max(1, d.subgrid || 1);
+    const numTris = preState.length;
+    if (numTris === 0) return null;
+
+    const maxZPre = preState.reduce((mx, ts) => (ts.z > mx ? ts.z : mx), 1);
+    const maxZPost = postState.reduce((mx, ts) => (ts.z > mx ? ts.z : mx), 1);
+    const zPreFn = (ts) => (undersideView ? maxZPre - ts.z : ts.z);
+    const zPostFn = (ts) => (undersideView ? maxZPost - ts.z : ts.z);
+
+    const statZCounts = new Map();
+    for (let tid = 0; tid < numTris; tid++) {
+      if (!movingSet.has(tid)) {
+        const zp = zPreFn(preState[tid]);
+        statZCounts.set(zp, (statZCounts.get(zp) || 0) + 1);
+      }
+    }
+    if (statZCounts.size !== 2) return null;
+    const statKeys = Array.from(statZCounts.keys()).sort((a, b) => {
+      const dc = statZCounts.get(b) - statZCounts.get(a);
+      return dc !== 0 ? dc : a - b;
+    });
+    const zAPre = statKeys[0];
+    const zBPre = statKeys[1];
+
+    const eTids = [];
+    for (let tid = 0; tid < numTris; tid++) {
+      if (movingSet.has(tid) && zPreFn(preState[tid]) === zBPre) eTids.push(tid);
+    }
+    if (eTids.length === 0) return null;
+    const zEPost = zPostFn(postState[eTids[0]]);
+    for (let i = 1; i < eTids.length; i++) {
+      if (zPostFn(postState[eTids[i]]) !== zEPost) return null;
+    }
+
+    const aTids = [];
+    const bTids = [];
+    const dTids = [];
+    const cTids = [];
+    for (let tid = 0; tid < numTris; tid++) {
+      const zp = zPreFn(preState[tid]);
+      if (!movingSet.has(tid)) {
+        if (zp === zAPre) aTids.push(tid);
+        else if (zp === zBPre) bTids.push(tid);
+      } else if (zp === zAPre) {
+        if (zPostFn(postState[tid]) === zEPost) dTids.push(tid);
+        else cTids.push(tid);
+      }
+    }
+    if (aTids.length === 0 || bTids.length === 0 || cTids.length === 0 || dTids.length === 0) return null;
+    if (aTids.length + bTids.length + cTids.length + dTids.length + eTids.length !== numTris) return null;
+
+    const zAPost = zPostFn(postState[aTids[0]]);
+    const zBPost = zPostFn(postState[bTids[0]]);
+    if (zBPost === zAPost) return null;
+    const zDir = zBPost > zAPost ? 1.0 : -1.0;
+
+    const tr = Boolean(cp.transpose);
+    const fx = Boolean(cp.flip_x);
+    const fy = Boolean(cp.flip_y);
+    const vx = Number(cp.vx);
+    const vy = Number(cp.vy);
+    const simW = gw * sub;
+    const simH = gh * sub;
+    const cw = tr ? simH : simW;
+    const ch = tr ? simW : simH;
+
+    const mapCanon = (cxS, cyS) => {
+      let x = 2 * cxS;
+      let y = 2 * cyS;
+      let outMx = 2 * cw;
+      let outMy = 2 * ch;
+      if (tr) {
+        const tmp = x;
+        x = y;
+        y = tmp;
+        outMx = 2 * ch;
+        outMy = 2 * cw;
+      }
+      if (fx) x = outMx - x;
+      if (fy) y = outMy - y;
+      return [gxFn(x), gyFn(y)];
+    };
+
+    const [vxW, vyW] = mapCanon(vx, vy);
+    const [puX, puY] = mapCanon(vx + 1, vy);
+    const [pvX, pvY] = mapCanon(vx, vy + 1);
+    const euRawX = puX - vxW, euRawY = puY - vyW;
+    const evRawX = pvX - vxW, evRawY = pvY - vyW;
+    const euM = Math.hypot(euRawX, euRawY);
+    const evM = Math.hypot(evRawX, evRawY);
+    if (euM < 1e-6 || evM < 1e-6) return null;
+    const euX = euRawX / euM, euY = euRawY / euM;
+    const evX = evRawX / evM, evY = evRawY / evM;
+
+    const faceOf = new Array(numTris);
+    for (let i = 0; i < aTids.length; i++) faceOf[aTids[i]] = "A";
+    for (let i = 0; i < bTids.length; i++) faceOf[bTids[i]] = "B";
+    for (let i = 0; i < cTids.length; i++) faceOf[cTids[i]] = "C";
+    for (let i = 0; i < dTids.length; i++) faceOf[dTids[i]] = "D";
+    for (let i = 0; i < eTids.length; i++) faceOf[eTids[i]] = "E";
+
+    const duAll = new Array(numTris);
+    const dvAll = new Array(numTris);
+    let cUMax = 0.0;
+    let eUMax = 0.0;
+    for (let tid = 0; tid < numTris; tid++) {
+      const dus = [0.0, 0.0, 0.0];
+      const dvs = [0.0, 0.0, 0.0];
+      const face = faceOf[tid];
+      const v2s = preState[tid].verts_2x;
+      for (let k = 0; k < 3; k++) {
+        const px = gxFn(v2s[k][0]);
+        const py = gyFn(v2s[k][1]);
+        const du = (px - vxW) * euX + (py - vyW) * euY;
+        const dv = (px - vxW) * evX + (py - vyW) * evY;
+        if (face !== "A" && du < -1e-6) return null;
+        if ((face === "C" || face === "D" || face === "E") && dv > 1e-6) return null;
+        if ((face === "D" || face === "E") && (du + dv) > 1e-6) return null;
+        if (face === "C" && du > cUMax) cUMax = du;
+        if (face === "E" && du > eUMax) eUMax = du;
+        dus[k] = du;
+        dvs[k] = dv;
+      }
+      duAll[tid] = dus;
+      dvAll[tid] = dvs;
+    }
+
+    const t = Math.max(0.0, Math.min(1.0, tRaw));
+    const isFlat = sinProgress < 1e-6;
+    const usePost = t >= 0.5;
+    const invS2 = 1.0 / Math.sqrt(2.0);
+    const s2 = Math.sqrt(2.0);
+    let theta, alpha, eDe;
+    if (isFlat) {
+      theta = usePost ? Math.PI : 0.0;
+      alpha = 0.0;
+      eDe = usePost ? [1.0, 0.0, 0.0] : [0.0, -1.0, 0.0];
+    } else if (t <= SQUASH_T_OPEN_3D) {
+      const u = t / SQUASH_T_OPEN_3D;
+      const su = u * u * (3.0 - 2.0 * u);
+      theta = 0.0;
+      alpha = SQUASH_OPEN_RAD_3D * su;
+      eDe = [0.0, -1.0, 0.0];
+    } else {
+      const u = (t - SQUASH_T_OPEN_3D) / (1.0 - SQUASH_T_OPEN_3D);
+      const su = 0.5 * (1.0 - Math.cos(Math.PI * u));
+      theta = Math.PI * su;
+      alpha = SQUASH_OPEN_RAD_3D * (1.0 - su) + SQUASH_ARC_RAD_3D * Math.sin(Math.PI * su);
+      const c1 = [invS2, -Math.cos(theta) * invS2, Math.sin(theta) * invS2];
+      const c2 = [Math.cos(alpha) * invS2, -invS2, Math.sin(alpha) * invS2];
+      const dd = c1[0] * c2[0] + c1[1] * c2[1] + c1[2] * c2[2];
+      const cx = [
+        c1[1] * c2[2] - c1[2] * c2[1],
+        c1[2] * c2[0] - c1[0] * c2[2],
+        c1[0] * c2[1] - c1[1] * c2[0],
+      ];
+      const cx2 = cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2];
+      const p = invS2 / Math.max(1e-9, 1.0 + dd);
+      const rem = Math.max(0.0, 1.0 - p * p * (2.0 + 2.0 * dd));
+      const q = cx2 > 1e-12 ? Math.sqrt(rem / cx2) : 0.0;
+      eDe = [
+        p * (c1[0] + c2[0]) + q * cx[0],
+        p * (c1[1] + c2[1]) + q * cx[1],
+        p * (c1[2] + c2[2]) + q * cx[2],
+      ];
+    }
+
+    const cTh = Math.cos(theta), sTh = Math.sin(theta);
+    const cAl = Math.cos(alpha), sAl = Math.sin(alpha);
+    const eCd = [invS2, -cTh * invS2, sTh * invS2];
+    const eBe = [cAl * invS2, -invS2, sAl * invS2];
+
+    const rOf = new Float64Array(numTris);
+    const rawVerts = new Array(numTris);
+    let minZ = baseHover;
+    for (let tid = 0; tid < numTris; tid++) {
+      const face = faceOf[tid];
+      const r = isFlat ? (usePost ? hPost[tid] : hPre[tid]) : ((1.0 - easeS) * hPre[tid] + easeS * hPost[tid]);
+      rOf[tid] = r;
+      const zRest = baseHover + r * layerStep;
+      const pts = new Array(3);
+      const dus = duAll[tid], dvs = dvAll[tid];
+      for (let k = 0; k < 3; k++) {
+        const du = dus[k], dv = dvs[k];
+        let lu, lv, lw;
+        if (face === "A") {
+          lu = du; lv = dv; lw = 0.0;
+        } else if (face === "B") {
+          lu = du * cAl; lv = dv; lw = du * sAl;
+        } else if (face === "C") {
+          lu = du; lv = dv * cTh; lw = -dv * sTh;
+        } else if (face === "D") {
+          const l1 = s2 * du, l2 = -(du + dv);
+          lu = l1 * eCd[0] + l2 * eDe[0];
+          lv = l1 * eCd[1] + l2 * eDe[1];
+          lw = l1 * eCd[2] + l2 * eDe[2];
+        } else {
+          const l1 = s2 * du, l2 = -(du + dv);
+          lu = l1 * eBe[0] + l2 * eDe[0];
+          lv = l1 * eBe[1] + l2 * eDe[1];
+          lw = l1 * eBe[2] + l2 * eDe[2];
+        }
+        const pz = zRest + lw * zDir;
+        if (!isFlat && zDir < 0.0 && pz < minZ) minZ = pz;
+        pts[k] = [vxW + lu * euX + lv * evX, vyW + lu * euY + lv * evY, pz];
+      }
+      rawVerts[tid] = pts;
+    }
+
+    const zLift = (!isFlat && zDir < 0.0 && minZ < baseHover) ? (baseHover - minZ) : 0.0;
+    const outVerts = new Array(numTris);
+    const outPasses = new Int32Array(numTris);
+    const outRanks = new Float64Array(numTris);
+    const outNormals = new Array(numTris);
+    const outPlaneOffsets = new Array(numTris);
+    const outLifted = new Uint8Array(numTris);
+    const outPocketSide = new Int32Array(numTris);
+    const movPts = [];
+    for (let tid = 0; tid < numTris; tid++) {
+      const face = faceOf[tid];
+      const r = rOf[tid];
+      const raw = rawVerts[tid];
+      const pts = [
+        [raw[0][0], raw[0][1], raw[0][2] + zLift],
+        [raw[1][0], raw[1][1], raw[1][2] + zLift],
+        [raw[2][0], raw[2][1], raw[2][2] + zLift],
+      ];
+      let dp, ps, ilp, nrm, poff;
+      if (isFlat) {
+        dp = 1;
+        ps = 0;
+        ilp = 0;
+        nrm = [0.0, 0.0, 1.0];
+        poff = pts[0][2];
+      } else {
+        if (face === "A") {
+          dp = 1; ps = 0; ilp = 0;
+        } else if (face === "B") {
+          dp = zDir > 0.0 ? 4 : -1;
+          ps = zDir > 0.0 ? 1 : -1;
+          ilp = zDir > 0.0 ? 1 : 0;
+        } else {
+          dp = zDir > 0.0 ? 2 : 0;
+          ps = 0; ilp = 0;
+        }
+        nrm = vNorm3(vCross3(vSub3(pts[1], pts[0]), vSub3(pts[2], pts[0])));
+        if (nrm[2] < 0.0) nrm = [-nrm[0], -nrm[1], -nrm[2]];
+        const cent = [
+          (pts[0][0] + pts[1][0] + pts[2][0]) / 3.0,
+          (pts[0][1] + pts[1][1] + pts[2][1]) / 3.0,
+          (pts[0][2] + pts[1][2] + pts[2][2]) / 3.0,
+        ];
+        poff = vDot3(cent, nrm);
+      }
+      outVerts[tid] = pts;
+      outPasses[tid] = dp;
+      outRanks[tid] = r;
+      outNormals[tid] = nrm;
+      outPlaneOffsets[tid] = poff;
+      outLifted[tid] = ilp;
+      outPocketSide[tid] = ps;
+      if (movingSet.has(tid)) {
+        movPts.push(pts[0], pts[1], pts[2]);
+      }
+    }
+
+    const dLen = s2 * eUMax;
+    let maxRC = -Infinity, maxRD = -Infinity, maxRB = -Infinity;
+    for (let i = 0; i < cTids.length; i++) if (rOf[cTids[i]] > maxRC) maxRC = rOf[cTids[i]];
+    for (let i = 0; i < dTids.length; i++) if (rOf[dTids[i]] > maxRD) maxRD = rOf[dTids[i]];
+    for (let i = 0; i < bTids.length; i++) if (rOf[bTids[i]] > maxRB) maxRB = rOf[bTids[i]];
+    const zAc = baseHover + maxRC * layerStep + zLift + 0.03;
+    const zCd = baseHover + maxRD * layerStep + zLift + 0.03;
+    const zBe = baseHover + maxRB * layerStep + zLift + 0.03;
+    const polV = zDir > 0.0 ? "V" : "M";
+    const polM = zDir > 0.0 ? "M" : "V";
+    const toW = (lu, lv, lw, zb) => [vxW + lu * euX + lv * evX, vyW + lu * euY + lv * evY, zb + lw * zDir];
+    const coarseCreases3d = [
+      [toW(0.0, 0.0, 0.0, zAc), toW(cUMax, 0.0, 0.0, zAc), polV],
+      [toW(0.0, 0.0, 0.0, zCd), toW(dLen * eCd[0], dLen * eCd[1], dLen * eCd[2], zCd), polV],
+      [toW(0.0, 0.0, 0.0, zBe), toW(dLen * eBe[0], dLen * eBe[1], dLen * eBe[2], zBe), polM],
+    ];
+    return {
+      outVerts,
+      outPasses,
+      outRanks,
+      outNormals,
+      outPlaneOffsets,
+      outRigidFids: null,
+      coarseFaceTris: null,
+      coarseCreases3d,
+      movPts,
+      hoverLift: 0.0,
+      outLifted,
+      outPocketSide,
+    };
+  }
+
   function solveMultiCrease3DJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, gxFn, gyFn, undersideView, t, s, sinT, layerStep, baseHover) {
     if (step && step.fold_type === "cp_collapse") {
       const cpCache = getMultiCreaseCacheJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, undersideView);
       if (cpCache.coarseCp !== null) {
         return evalCoarseCp3DJS(cpCache.coarseCp, preState, postState, movingSet, hPre, hPost, t, sinT, LAYER_STEP_3D, baseHover);
       }
+    }
+    if (step && step.fold_type === "squash") {
+      const sqRes = solveSquash3DJS(
+        d, preState, postState, step, movingSet, hPre, hPost, gxFn, gyFn, undersideView, t, s, sinT, layerStep, baseHover
+      );
+      if (sqRes !== null) return sqRes;
     }
     const gw = d.grid_w || d.grid_size;
     const gh = d.grid_h || d.grid_size;
