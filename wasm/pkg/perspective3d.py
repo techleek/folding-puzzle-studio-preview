@@ -82,7 +82,10 @@ _MC_POCKET_PEEL_SLOPE = 0.65  # Vertical peel height gradient per unit distance 
 _MC_POCKET_MAX_PEEL = 0.18  # Max pocket lift/drop when a moving crease pins one side of the flap
 _MC_POCKET_FALLBACK_LIFT = 0.35  # Uniform pocket offset when a pocket flap has no stationary boundary
 _MC_POCKET_Z_SEP_FRAC = 0.30  # Fraction of layer_step clearing moving tris from adjacent stationary faces
-_MC_MOV_MOV_Z_SEP_FRAC = 0.25  # Minimum fraction of layer_step separating co-located moving layers
+_MC_MOV_MOV_Z_SEP_FRAC = 0.85  # Minimum fraction of layer_step separating co-located moving layers
+_MC_MOV_MOV_XY_T_START = 0.75  # Progress where late co-located moving-vs-moving XY alignment begins
+_MC_MOV_MOV_XY_STIFFNESS = 0.65  # Peak PBD stiffness aligning matched post-state moving corners in XY
+_MC_MOV_MOV_Z_GS_ITERS = 12  # Post-PBD pure-Z Gauss-Seidel passes locking moving-vs-moving Z separation
 _MC_FP_XY_MAX = 0.08  # Max XY separation permitted across folded non-CP crease vertex pairs
 _MC_POCKET_CAP_T_START = 0.55  # Progress where late pocket Z caps/floors begin smoothly blending in
 _MC_POCKET_CAP_T_END = 0.75  # Progress where late pocket Z caps/floors reach full target weight
@@ -1544,111 +1547,30 @@ def _relax_mc_vertices_pbd(
     v_lowered_cap_base: Optional[Sequence[Tuple[_MCVKey, float]]] = None,
     lift_dz_fn: Optional[Callable[[float, float], float]] = None,
     low_dz_fn: Optional[Callable[[float, float], float]] = None,
-    mov_mov_pairs: Optional[
-        Sequence[
-            Tuple[
-                Tuple[_MCVKey, _MCVKey, _MCVKey],
-                Tuple[_MCVKey, _MCVKey, _MCVKey],
-                Tuple[_MCVKey, ...],
-                Tuple[_MCVKey, ...],
-                float,
-            ]
-        ]
-    ] = None,
+    mm_corner_pairs: Optional[Sequence[Tuple[Tuple[_MCVKey, _MCVKey], float]]] = None,
     late_weight: float = 1.0,
     late_slack: float = 0.0,
+    xy_align_w: float = 0.0,
+    z_gs_iters: int = _MC_MOV_MOV_Z_GS_ITERS,
 ) -> None:
-    """Relax unpinned multi-crease vertices via PBD edge-length, fold-pair, mov-mov Z, and final Z clamps.
+    """Relax unpinned multi-crease vertices via PBD edge-length, fold-pair, per-corner mov-mov Z/XY, and final Z clamps.
 
     Per-iteration order:
       1. Edge-length constraints (`edge_list`)
       2. Fold-pair distance & optional XY separation constraints (`fp_list`)
-      3. Co-located moving-vs-moving centroid Z separation (`mov_mov_pairs`, scaled by `late_weight`)
-      4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds.
+      3. Per-corner co-located moving-vs-moving Z separation & optional late XY alignment (`mm_corner_pairs`)
+      4. Hard & smooth-ramped Z floors and caps LAST via `_apply_z_clamps` so earlier passes never violate Z bounds.
 
-    When `late_weight == 1.0` and `late_slack == 0.0` (the defaults), late caps/floors (`v_late_*`,
-    `v_lifted_cap_base`, `v_lowered_floor_base`) act as strict clamps identical to the always-active
-    clamps. During the `[0.55, 0.75]` transition (`0.0 < late_weight < 1.0`), `late_slack` relaxes
-    those bounds smoothly so arching flaps ease into pockets without mid-fold Z teleports.
-    Nearest-segment pocket peel offsets are refreshed every `_MC_PEEL_REFRESH_STRIDE` iterations
-    and on the final iteration.
+    After the main PBD loop, `z_gs_iters` pure-Z Gauss-Seidel passes re-enforce `mm_corner_pairs`
+    followed by `_apply_z_clamps(refresh_peel=False)` so edge and fold-pair projections cannot undo
+    inter-layer vertical separation or push vertices outside stationary pocket bounds.
     """
     lifted_cap_dz = [0.0] * len(v_lifted_cap_base) if v_lifted_cap_base else []
     lifted_flr_dz = [0.0] * len(v_lifted_floor_base) if v_lifted_floor_base else []
     lowered_flr_dz = [0.0] * len(v_lowered_floor_base) if v_lowered_floor_base else []
     lowered_cap_dz = [0.0] * len(v_lowered_cap_base) if v_lowered_cap_base else []
 
-    for it in range(iterations):
-        for (a_v, b_v), l0 in edge_list:
-            pa, pb = pos[a_v], pos[b_v]
-            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if dist_l < 1e-9:
-                continue
-            err = (dist_l - l0) / dist_l
-            wa = 0.0 if a_v in pinned else 1.0
-            wb = 0.0 if b_v in pinned else 1.0
-            corr = _MC_EDGE_STIFFNESS * err / (wa + wb)
-            if wa:
-                pa[0] += dx * corr
-                pa[1] += dy * corr
-                pa[2] += dz * corr
-            if wb:
-                pb[0] -= dx * corr
-                pb[1] -= dy * corr
-                pb[2] -= dz * corr
-
-        for (a_v, b_v), d_max in fp_list:
-            pa, pb = pos[a_v], pos[b_v]
-            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
-            wa = 0.0 if a_v in pinned else 1.0
-            wb = 0.0 if b_v in pinned else 1.0
-            wsum = wa + wb
-            if dist_l > d_max and dist_l >= 1e-9:
-                err = (dist_l - d_max) / dist_l
-                corr = fp_stiffness * err / wsum
-                if wa:
-                    pa[0] += dx * corr
-                    pa[1] += dy * corr
-                    pa[2] += dz * corr
-                if wb:
-                    pb[0] -= dx * corr
-                    pb[1] -= dy * corr
-                    pb[2] -= dz * corr
-            if enforce_fp_xy:
-                ddx, ddy = pb[0] - pa[0], pb[1] - pa[1]
-                dxy = math.sqrt(ddx * ddx + ddy * ddy)
-                if dxy > _MC_FP_XY_MAX:
-                    cxy = fp_stiffness * ((dxy - _MC_FP_XY_MAX) / dxy) / wsum
-                    if wa:
-                        pa[0] += ddx * cxy
-                        pa[1] += ddy * cxy
-                    if wb:
-                        pb[0] -= ddx * cxy
-                        pb[1] -= ddy * cxy
-
-        if mov_mov_pairs and late_weight > 0.0:
-            for vks1, vks2, lo_free, hi_free, req_sep in mov_mov_pairs:
-                cz1 = (pos[vks1[0]][2] + pos[vks1[1]][2] + pos[vks1[2]][2]) / 3.0
-                cz2 = (pos[vks2[0]][2] + pos[vks2[1]][2] + pos[vks2[2]][2]) / 3.0
-                req_dz = req_sep * late_weight
-                if cz2 - cz1 < req_dz:
-                    deficit = req_dz - (cz2 - cz1)
-                    if lo_free and hi_free:
-                        shift = 0.5 * deficit
-                        for vk in lo_free:
-                            pos[vk][2] -= shift
-                        for vk in hi_free:
-                            pos[vk][2] += shift
-                    elif hi_free:
-                        for vk in hi_free:
-                            pos[vk][2] += deficit
-                    elif lo_free:
-                        for vk in lo_free:
-                            pos[vk][2] -= deficit
-
-        refresh_peel = (it % _MC_PEEL_REFRESH_STRIDE == 0) or (it == iterations - 1)
+    def _apply_z_clamps(refresh_peel: bool) -> None:
         if refresh_peel:
             if lift_dz_fn is not None:
                 if v_lifted_cap_base:
@@ -1705,6 +1627,102 @@ def _relax_mc_vertices_pbd(
                     zf_eff = zb - lowered_flr_dz[idx_c] - late_slack
                     if pos[vk][2] < zf_eff:
                         pos[vk][2] = zf_eff
+
+    for it in range(iterations):
+        for (a_v, b_v), l0 in edge_list:
+            pa, pb = pos[a_v], pos[b_v]
+            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist_l < 1e-9:
+                continue
+            err = (dist_l - l0) / dist_l
+            wa = 0.0 if a_v in pinned else 1.0
+            wb = 0.0 if b_v in pinned else 1.0
+            corr = _MC_EDGE_STIFFNESS * err / (wa + wb)
+            if wa:
+                pa[0] += dx * corr
+                pa[1] += dy * corr
+                pa[2] += dz * corr
+            if wb:
+                pb[0] -= dx * corr
+                pb[1] -= dy * corr
+                pb[2] -= dz * corr
+
+        for (a_v, b_v), d_max in fp_list:
+            pa, pb = pos[a_v], pos[b_v]
+            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
+            wa = 0.0 if a_v in pinned else 1.0
+            wb = 0.0 if b_v in pinned else 1.0
+            wsum = wa + wb
+            if dist_l > d_max and dist_l >= 1e-9:
+                err = (dist_l - d_max) / dist_l
+                corr = fp_stiffness * err / wsum
+                if wa:
+                    pa[0] += dx * corr
+                    pa[1] += dy * corr
+                    pa[2] += dz * corr
+                if wb:
+                    pb[0] -= dx * corr
+                    pb[1] -= dy * corr
+                    pb[2] -= dz * corr
+            if enforce_fp_xy:
+                ddx, ddy = pb[0] - pa[0], pb[1] - pa[1]
+                dxy = math.sqrt(ddx * ddx + ddy * ddy)
+                if dxy > _MC_FP_XY_MAX:
+                    cxy = fp_stiffness * ((dxy - _MC_FP_XY_MAX) / dxy) / wsum
+                    if wa:
+                        pa[0] += ddx * cxy
+                        pa[1] += ddy * cxy
+                    if wb:
+                        pb[0] -= ddx * cxy
+                        pb[1] -= ddy * cxy
+
+        if mm_corner_pairs and late_weight > 0.0:
+            for (vk1, vk2), req_dz in mm_corner_pairs:
+                w1 = 0.0 if vk1 in pinned else 1.0
+                w2 = 0.0 if vk2 in pinned else 1.0
+                wsum = w1 + w2
+                if wsum <= 0.0:
+                    continue
+                p1, p2 = pos[vk1], pos[vk2]
+                diff = p2[2] - p1[2]
+                if diff < req_dz:
+                    deficit = req_dz - diff
+                    if w1:
+                        p1[2] -= deficit * (w1 / wsum)
+                    if w2:
+                        p2[2] += deficit * (w2 / wsum)
+                if xy_align_w > 0.0:
+                    ddx = p2[0] - p1[0]
+                    ddy = p2[1] - p1[1]
+                    c_xy = xy_align_w / wsum
+                    if w1:
+                        p1[0] += ddx * c_xy
+                        p1[1] += ddy * c_xy
+                    if w2:
+                        p2[0] -= ddx * c_xy
+                        p2[1] -= ddy * c_xy
+
+        _apply_z_clamps(refresh_peel=(it % _MC_PEEL_REFRESH_STRIDE == 0) or (it == iterations - 1))
+
+    if mm_corner_pairs and late_weight > 0.0 and z_gs_iters > 0:
+        for _ in range(z_gs_iters):
+            for (vk1, vk2), req_dz in mm_corner_pairs:
+                w1 = 0.0 if vk1 in pinned else 1.0
+                w2 = 0.0 if vk2 in pinned else 1.0
+                wsum = w1 + w2
+                if wsum <= 0.0:
+                    continue
+                p1, p2 = pos[vk1], pos[vk2]
+                diff = p2[2] - p1[2]
+                if diff < req_dz:
+                    deficit = req_dz - diff
+                    if w1:
+                        p1[2] -= deficit * (w1 / wsum)
+                    if w2:
+                        p2[2] += deficit * (w2 / wsum)
+            _apply_z_clamps(refresh_peel=False)
 
 
 def _solve_squash_3d(
@@ -2193,15 +2211,7 @@ def _solve_multi_crease_3d(
         mov_stat_below_lifted: Dict[int, List[int]] = defaultdict(list)
         mov_stat_above_lowered: Dict[int, List[int]] = defaultdict(list)
         mov_stat_below_lowered: Dict[int, List[int]] = defaultdict(list)
-        mov_mov_pairs: List[
-            Tuple[
-                Tuple[_MCVKey, _MCVKey, _MCVKey],
-                Tuple[_MCVKey, _MCVKey, _MCVKey],
-                Tuple[_MCVKey, ...],
-                Tuple[_MCVKey, ...],
-                float,
-            ]
-        ] = []
+        mm_corner_raw: List[Tuple[_MCVKey, _MCVKey, int, int, float]] = []
 
         if z_post_fn is not None:
             over_up_seeds: Set[int] = set()
@@ -2318,9 +2328,6 @@ def _solve_multi_crease_3d(
             seen_mm: Set[Tuple[int, int]] = set()
             for m in moving_ids:
                 zm = z_post_fn(post_state[m])
-                b1 = m * 3
-                vks1 = (vkey_of[b1], vkey_of[b1 + 1], vkey_of[b1 + 2])
-                s1 = set(vks1)
                 for o in post_by_pos[post_state[m].pos_4x]:
                     ot = o.tri_id
                     if ot in stat_set:
@@ -2343,14 +2350,19 @@ def _solve_multi_crease_3d(
                         zm2 = z_post_fn(o)
                         if zm < zm2 and (m, ot) not in seen_mm:
                             seen_mm.add((m, ot))
-                            b2 = ot * 3
-                            vks2 = (vkey_of[b2], vkey_of[b2 + 1], vkey_of[b2 + 2])
-                            s2 = set(vks2)
-                            lo_free = tuple(dict.fromkeys(vk for vk in vks1 if vk not in pinned and vk not in s2))
-                            hi_free = tuple(dict.fromkeys(vk for vk in vks2 if vk not in pinned and vk not in s1))
-                            if lo_free or hi_free:
-                                dh = max(1, h_post[ot] - h_post[m])
-                                mov_mov_pairs.append((vks1, vks2, lo_free, hi_free, float(dh)))
+                            dh = float(max(1, h_post[ot] - h_post[m]))
+                            v1p = post_state[m].verts_2x
+                            v2p = post_state[ot].verts_2x
+                            for k1 in range(3):
+                                p_v = v1p[k1]
+                                k2 = v2p.index(p_v) if p_v in v2p else -1
+                                if k2 < 0:
+                                    continue
+                                vk1 = vkey_of[m * 3 + k1]
+                                vk2 = vkey_of[ot * 3 + k2]
+                                if vk1 == vk2 or (vk1 in pinned and vk2 in pinned):
+                                    continue
+                                mm_corner_raw.append((vk1, vk2, m, ot, dh))
 
         step_cache = {
             "v_pre_all": v_pre_all,
@@ -2380,7 +2392,7 @@ def _solve_multi_crease_3d(
             "mov_stat_below_lifted": mov_stat_below_lifted,
             "mov_stat_above_lowered": mov_stat_above_lowered,
             "mov_stat_below_lowered": mov_stat_below_lowered,
-            "mov_mov_pairs": mov_mov_pairs,
+            "mm_corner_raw": mm_corner_raw,
         }
         _MC_STEP_CACHE[mc_key] = step_cache
         _MC_STEP_CACHE.move_to_end(mc_key)
@@ -2414,7 +2426,7 @@ def _solve_multi_crease_3d(
     mov_stat_below_lifted = step_cache["mov_stat_below_lifted"]
     mov_stat_above_lowered = step_cache["mov_stat_above_lowered"]
     mov_stat_below_lowered = step_cache["mov_stat_below_lowered"]
-    mov_mov_pairs_raw = step_cache["mov_mov_pairs"]
+    mm_corner_raw = step_cache["mm_corner_raw"]
 
     def _vkey(tid: int, k: int) -> _MCVKey:
         return vkey_of[tid * 3 + k]
@@ -2467,6 +2479,26 @@ def _solve_multi_crease_3d(
         raw = (_MC_POCKET_FALLBACK_LIFT * sin_progress) if not low_segs else peel_slope * _dist_pt_to_segs(px, py, low_segs)
         return max_l_dn if raw > max_l_dn else raw
 
+    if progress_t <= _MC_POCKET_CAP_T_START:
+        late_weight = 0.0
+    elif progress_t >= _MC_POCKET_CAP_T_END:
+        late_weight = 1.0
+    else:
+        u_t = (progress_t - _MC_POCKET_CAP_T_START) / (_MC_POCKET_CAP_T_END - _MC_POCKET_CAP_T_START)
+        late_weight = u_t * u_t * (3.0 - 2.0 * u_t)
+    layer_off_w = late_weight
+
+    z_vk_mean: Dict[_MCVKey, float] = {}
+    for vk in sorted_v_keys:
+        lst = v_tris[vk]
+        if vk[1] >= 0:
+            z_vk_mean[vk] = z_stat_base_of[lst[0][0]]
+        else:
+            z_vk_mean[vk] = sum(z_stat_base_of[tid] for tid, _ in lst) / len(lst)
+
+    def _corner_z_off(tid: int, vk: _MCVKey) -> float:
+        return layer_off_w * (z_stat_base_of[tid] - z_vk_mean[vk])
+
     pos: Dict[_MCVKey, List[float]] = {}
     v_always_floor: List[Tuple[_MCVKey, float]] = []
     v_always_cap: List[Tuple[_MCVKey, float]] = []
@@ -2514,12 +2546,36 @@ def _solve_multi_crease_3d(
             if has_z_info:
                 has_neg = any(pass_side[tid] < 0 for tid, _ in lst)
                 has_pos = any(pass_side[tid] > 0 for tid, _ in lst)
-                caps = [z_stat_base_of[o] - z_sep_pocket for tid, _ in lst for o in mov_stat_above_fixed[tid]]
-                floors = [z_stat_base_of[o] + z_sep_pocket for tid, _ in lst for o in mov_stat_below_fixed[tid]]
-                lcaps = [z_stat_base_of[o] - z_sep_pocket for tid, _ in lst for o in mov_stat_above_lifted[tid]]
-                lflrs = [z_stat_base_of[o] + z_sep_pocket for tid, _ in lst for o in mov_stat_below_lifted[tid]]
-                lwflrs = [z_stat_base_of[o] + z_sep_pocket for tid, _ in lst for o in mov_stat_below_lowered[tid]]
-                lwcaps = [z_stat_base_of[o] - z_sep_pocket for tid, _ in lst for o in mov_stat_above_lowered[tid]]
+                caps = [
+                    z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
+                    for tid, _ in lst
+                    for o in mov_stat_above_fixed[tid]
+                ]
+                floors = [
+                    z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
+                    for tid, _ in lst
+                    for o in mov_stat_below_fixed[tid]
+                ]
+                lcaps = [
+                    z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
+                    for tid, _ in lst
+                    for o in mov_stat_above_lifted[tid]
+                ]
+                lflrs = [
+                    z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
+                    for tid, _ in lst
+                    for o in mov_stat_below_lifted[tid]
+                ]
+                lwflrs = [
+                    z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
+                    for tid, _ in lst
+                    for o in mov_stat_below_lowered[tid]
+                ]
+                lwcaps = [
+                    z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
+                    for tid, _ in lst
+                    for o in mov_stat_above_lowered[tid]
+                ]
 
                 if has_neg and has_pos:
                     # Resolve conflicting local seam constraints at midpoint at all t (never defer to late_slack)
@@ -2566,12 +2622,14 @@ def _solve_multi_crease_3d(
                         v_late_floor.append((vk, max(floors)))
                 else:
                     # Above-base flaps hold tabletop/stationary floors at all t; upper caps ease in late
-                    floors.append(base_hover)
+                    min_off_vk = min(_corner_z_off(tid, vk) for tid, _ in lst)
+                    tbl_floor = base_hover - min_off_vk
+                    floors.append(tbl_floor)
                     max_f = max(floors)
                     if caps:
                         min_c = min(caps)
                         if max_f > min_c:
-                            z_mid = max(base_hover, 0.5 * (max_f + min_c))
+                            z_mid = max(tbl_floor, 0.5 * (max_f + min_c))
                             v_always_floor.append((vk, z_mid))
                             v_late_cap.append((vk, z_mid))
                         else:
@@ -2589,7 +2647,8 @@ def _solve_multi_crease_3d(
                 if lwcaps:
                     v_lowered_cap_base.append((vk, min(lwcaps)))
             elif not has_below_base:
-                v_always_floor.append((vk, base_hover))
+                min_off_vk = min(_corner_z_off(tid, vk) for tid, _ in lst)
+                v_always_floor.append((vk, base_hover - min_off_vk))
             pos[vk] = [px_v, py_v, pz_v]
 
     fold_pairs: Dict[Tuple[_MCVKey, _MCVKey], float] = {}
@@ -2612,18 +2671,19 @@ def _solve_multi_crease_3d(
                 fold_pairs[ek] = d_req
 
     fp_list = sorted(fold_pairs.items(), key=lambda kv: kv[0])
-    mov_mov_scaled = [
-        (vks1, vks2, lo_f, hi_f, dh * _MC_MOV_MOV_Z_SEP_FRAC * layer_step)
-        for vks1, vks2, lo_f, hi_f, dh in mov_mov_pairs_raw
-    ]
+    mm_map: Dict[Tuple[_MCVKey, _MCVKey], float] = {}
+    for vk1, vk2, m1, m2, dh in mm_corner_raw:
+        req = dh * _MC_MOV_MOV_Z_SEP_FRAC * layer_step * late_weight - (_corner_z_off(m2, vk2) - _corner_z_off(m1, vk1))
+        pk = (vk1, vk2)
+        if pk not in mm_map or req > mm_map[pk]:
+            mm_map[pk] = req
+    mm_list = sorted(mm_map.items(), key=lambda kv: kv[0])
 
-    if progress_t <= _MC_POCKET_CAP_T_START:
-        late_weight = 0.0
-    elif progress_t >= _MC_POCKET_CAP_T_END:
-        late_weight = 1.0
+    if progress_t <= _MC_MOV_MOV_XY_T_START:
+        xy_align_w = 0.0
     else:
-        u_t = (progress_t - _MC_POCKET_CAP_T_START) / (_MC_POCKET_CAP_T_END - _MC_POCKET_CAP_T_START)
-        late_weight = u_t * u_t * (3.0 - 2.0 * u_t)
+        u_xy = min(1.0, (progress_t - _MC_MOV_MOV_XY_T_START) / (1.0 - _MC_MOV_MOV_XY_T_START))
+        xy_align_w = _MC_MOV_MOV_XY_STIFFNESS * u_xy * u_xy * (3.0 - 2.0 * u_xy)
 
     late_slack = _MC_POCKET_LATE_SLACK_SCALE * max(gw, gh) * sin_progress * (1.0 - late_weight)
     has_any_pocket = has_below_base or bool(mc_lifted_set) or bool(mc_lowered_set)
@@ -2645,18 +2705,29 @@ def _solve_multi_crease_3d(
         v_lowered_cap_base=v_lowered_cap_base,
         lift_dz_fn=_lift_dz,
         low_dz_fn=_low_dz,
-        mov_mov_pairs=mov_mov_scaled,
+        mm_corner_pairs=mm_list,
         late_weight=late_weight,
         late_slack=late_slack,
+        xy_align_w=xy_align_w,
+        z_gs_iters=_MC_MOV_MOV_Z_GS_ITERS,
     )
+
+    raw_mov_verts: Dict[int, List[Vec3]] = {}
+    for tid in moving_ids:
+        pts_m: List[Vec3] = []
+        for k in range(3):
+            vk = _vkey(tid, k)
+            pv = pos[vk]
+            pts_m.append((pv[0], pv[1], pv[2] + _corner_z_off(tid, vk)))
+        raw_mov_verts[tid] = pts_m
 
     z_lift = 0.0
     if has_below_base or (not is_cp_collapse and mc_lowered_set):
         min_z = base_hover
-        for vk in sorted_v_keys:
-            pz = pos[vk][2]
-            if pz < min_z:
-                min_z = pz
+        for pts_m in raw_mov_verts.values():
+            for _, _, pz in pts_m:
+                if pz < min_z:
+                    min_z = pz
         if (not is_cp_collapse) and mc_lowered_set:
             for tid in mc_lowered_set:
                 zb = z_stat_base_of[tid]
@@ -2713,13 +2784,11 @@ def _solve_multi_crease_3d(
                     )
                 )
         else:
-            p0_v = pos[_vkey(tid, 0)]
-            p1_v = pos[_vkey(tid, 1)]
-            p2_v = pos[_vkey(tid, 2)]
+            pts_m = raw_mov_verts[tid]
             pts3 = (
-                (p0_v[0], p0_v[1], p0_v[2] + z_lift),
-                (p1_v[0], p1_v[1], p1_v[2] + z_lift),
-                (p2_v[0], p2_v[1], p2_v[2] + z_lift),
+                (pts_m[0][0], pts_m[0][1], pts_m[0][2] + z_lift),
+                (pts_m[1][0], pts_m[1][1], pts_m[1][2] + z_lift),
+                (pts_m[2][0], pts_m[2][1], pts_m[2][2] + z_lift),
             )
             out_tris.append(
                 MultiCreaseTriResult(

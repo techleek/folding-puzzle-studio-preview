@@ -156,7 +156,10 @@
   const MC_POCKET_MAX_PEEL = 0.18;
   const MC_POCKET_FALLBACK_LIFT = 0.35;
   const MC_POCKET_Z_SEP_FRAC = 0.30;
-  const MC_MOV_MOV_Z_SEP_FRAC = 0.25;
+  const MC_MOV_MOV_Z_SEP_FRAC = 0.85;
+  const MC_MOV_MOV_XY_T_START = 0.75;
+  const MC_MOV_MOV_XY_STIFFNESS = 0.65;
+  const MC_MOV_MOV_Z_GS_ITERS = 12;
   const MC_FP_XY_MAX = 0.08;
   const MC_POCKET_CAP_T_START = 0.55;
   const MC_POCKET_CAP_T_END = 0.75;
@@ -1660,7 +1663,7 @@
     const movStatBelowLifted = Array.from({ length: numTris }, () => []);
     const movStatAboveLowered = Array.from({ length: numTris }, () => []);
     const movStatBelowLowered = Array.from({ length: numTris }, () => []);
-    const movMovPairs = [];
+    const mmCornerRaw = [];
 
     const overUpSeeds = new Set();
     const underDnSeeds = new Set();
@@ -1803,7 +1806,6 @@
     for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
       const m = movingIds[mIdx];
       const zm = zPostFn(postState[m]);
-      const vks1 = [nodeIdOf[m * 3], nodeIdOf[m * 3 + 1], nodeIdOf[m * 3 + 2]];
       const list = postByPos.get(triPosKey(postState[m])) || [];
       for (let oi = 0; oi < list.length; oi++) {
         const o = list[oi];
@@ -1824,20 +1826,23 @@
           const mmKey = m * numTris + ot;
           if (zm < zm2 && !seenMm.has(mmKey)) {
             seenMm.add(mmKey);
-            const vks2 = [nodeIdOf[ot * 3], nodeIdOf[ot * 3 + 1], nodeIdOf[ot * 3 + 2]];
-            const loFree = [];
-            for (let k = 0; k < 3; k++) {
-              const vk = vks1[k];
-              if (!nodePinned[vk] && !vks2.includes(vk) && !loFree.includes(vk)) loFree.push(vk);
-            }
-            const hiFree = [];
-            for (let k = 0; k < 3; k++) {
-              const vk = vks2[k];
-              if (!nodePinned[vk] && !vks1.includes(vk) && !hiFree.includes(vk)) hiFree.push(vk);
-            }
-            if (loFree.length > 0 || hiFree.length > 0) {
-              const dh = Math.max(1, hPost[ot] - hPost[m]);
-              movMovPairs.push([vks1, vks2, loFree, hiFree, dh]);
+            const dh = Math.max(1, hPost[ot] - hPost[m]);
+            const v1p = postState[m].verts_2x;
+            const v2p = postState[ot].verts_2x;
+            for (let k1 = 0; k1 < 3; k1++) {
+              const pv = v1p[k1];
+              let k2 = -1;
+              for (let j = 0; j < 3; j++) {
+                if (v2p[j][0] === pv[0] && v2p[j][1] === pv[1]) {
+                  k2 = j;
+                  break;
+                }
+              }
+              if (k2 < 0) continue;
+              const n1 = nodeIdOf[m * 3 + k1];
+              const n2 = nodeIdOf[ot * 3 + k2];
+              if (n1 === n2 || (nodePinned[n1] && nodePinned[n2])) continue;
+              mmCornerRaw.push([n1, n2, m, ot, dh]);
             }
           }
         }
@@ -1963,7 +1968,7 @@
       movStatBelowLifted,
       movStatAboveLowered,
       movStatBelowLowered,
-      movMovPairs,
+      mmCornerRaw,
     };
     viewCache.set(cacheKey, cache);
     return cache;
@@ -2360,7 +2365,7 @@
       movStatBelowLifted,
       movStatAboveLowered,
       movStatBelowLowered,
-      movMovPairs,
+      mmCornerRaw,
     } = cache;
 
     const mcMeta = new Array(numTris).fill(null);
@@ -2476,7 +2481,29 @@
       return raw > maxLDn ? maxLDn : raw;
     };
 
+    let lateWeight = 1.0;
+    if (t <= MC_POCKET_CAP_T_START) {
+      lateWeight = 0.0;
+    } else if (t < MC_POCKET_CAP_T_END) {
+      const uT = (t - MC_POCKET_CAP_T_START) / (MC_POCKET_CAP_T_END - MC_POCKET_CAP_T_START);
+      lateWeight = uT * uT * (3.0 - 2.0 * uT);
+    }
+    const layerOffW = lateWeight;
+
     const numNodes = nodesList.length;
+    const zNodeMean = new Float64Array(numNodes);
+    for (let nid = 0; nid < numNodes; nid++) {
+      const { isPinned, entries } = nodesList[nid];
+      if (isPinned) {
+        zNodeMean[nid] = zStatBaseOf[entries[0].tid];
+      } else {
+        let szM = 0.0;
+        for (let j = 0; j < entries.length; j++) szM += zStatBaseOf[entries[j].tid];
+        zNodeMean[nid] = szM / entries.length;
+      }
+    }
+    const cornerZOff = (tid, nid) => layerOffW * (zStatBaseOf[tid] - zNodeMean[nid]);
+
     const pos = new Array(numNodes);
     const vAlwaysFloor = [];
     const vAlwaysCap = [];
@@ -2506,12 +2533,15 @@
       } else {
         let sx = 0, sy = 0, sz = 0, cnt = 0;
         let hasPassNeg = false, hasPassPos = false;
+        let minOffN = Infinity;
         for (let j = 0; j < entries.length; j++) {
           const e = entries[j];
           const [px0, py0] = vPreAll[e.tid][e.k];
           const aSign = archSignByTid[e.tid];
           if (passSide[e.tid] < 0) hasPassNeg = true;
           else hasPassPos = true;
+          const offJ = cornerZOff(e.tid, nid);
+          if (offJ < minOffN) minOffN = offJ;
           const p3 = evalFacePt(e.tid, px0, py0, zStatBaseOf[e.tid], aSign);
           sx += p3[0]; sy += p3[1]; sz += p3[2]; cnt += 1;
         }
@@ -2525,34 +2555,35 @@
           let minLwCap = Infinity;
           for (let j = 0; j < entries.length; j++) {
             const tid = entries[j].tid;
+            const offT = cornerZOff(tid, nid);
             const af = movStatAboveFixed[tid];
             for (let ai = 0; ai < af.length; ai++) {
-              const v = zStatBaseOf[af[ai]] - zSepPocket;
+              const v = zStatBaseOf[af[ai]] - zSepPocket - offT;
               if (v < minCap) minCap = v;
             }
             const bf = movStatBelowFixed[tid];
             for (let bi = 0; bi < bf.length; bi++) {
-              const v = zStatBaseOf[bf[bi]] + zSepPocket;
+              const v = zStatBaseOf[bf[bi]] + zSepPocket - offT;
               if (v > maxFloor) maxFloor = v;
             }
             const al = movStatAboveLifted[tid];
             for (let ai = 0; ai < al.length; ai++) {
-              const v = zStatBaseOf[al[ai]] - zSepPocket;
+              const v = zStatBaseOf[al[ai]] - zSepPocket - offT;
               if (v < minLCap) minLCap = v;
             }
             const blf = movStatBelowLifted[tid];
             for (let bi = 0; bi < blf.length; bi++) {
-              const v = zStatBaseOf[blf[bi]] + zSepPocket;
+              const v = zStatBaseOf[blf[bi]] + zSepPocket - offT;
               if (v > maxLFlr) maxLFlr = v;
             }
             const blw = movStatBelowLowered[tid];
             for (let bi = 0; bi < blw.length; bi++) {
-              const v = zStatBaseOf[blw[bi]] + zSepPocket;
+              const v = zStatBaseOf[blw[bi]] + zSepPocket - offT;
               if (v > maxLwFloor) maxLwFloor = v;
             }
             const alw = movStatAboveLowered[tid];
             for (let ai = 0; ai < alw.length; ai++) {
-              const v = zStatBaseOf[alw[ai]] - zSepPocket;
+              const v = zStatBaseOf[alw[ai]] - zSepPocket - offT;
               if (v < minLwCap) minLwCap = v;
             }
           }
@@ -2595,10 +2626,11 @@
             }
           } else {
             // Above-base flaps hold tabletop/stationary floors at all t; upper caps ease in late
-            if (baseHover > maxFloor) maxFloor = baseHover;
+            const tblFloor = baseHover - minOffN;
+            if (tblFloor > maxFloor) maxFloor = tblFloor;
             if (minCap < Infinity) {
               if (maxFloor > minCap) {
-                const zMid = Math.max(baseHover, 0.5 * (maxFloor + minCap));
+                const zMid = Math.max(tblFloor, 0.5 * (maxFloor + minCap));
                 vAlwaysFloor.push([nid, zMid]);
                 vLateCap.push([nid, zMid]);
               } else {
@@ -2614,7 +2646,7 @@
           if (maxLwFloor > -Infinity) vLoweredFloorBase.push([nid, maxLwFloor]);
           if (minLwCap < Infinity) vLoweredCapBase.push([nid, minLwCap]);
         } else if (!hasBelowBase) {
-          vAlwaysFloor.push([nid, baseHover]);
+          vAlwaysFloor.push([nid, baseHover - minOffN]);
         }
         pos[nid] = [sx / cnt, sy / cnt, pzN];
       }
@@ -2640,14 +2672,25 @@
       fpDMax[fi] = best;
     }
 
-    const movMovScaled = movMovPairs.map(([v1, v2, lf, hf, dh]) => [v1, v2, lf, hf, dh * MC_MOV_MOV_Z_SEP_FRAC * layerStep]);
-    let lateWeight = 1.0;
-    if (t <= MC_POCKET_CAP_T_START) {
-      lateWeight = 0.0;
-    } else if (t < MC_POCKET_CAP_T_END) {
-      const uT = (t - MC_POCKET_CAP_T_START) / (MC_POCKET_CAP_T_END - MC_POCKET_CAP_T_START);
-      lateWeight = uT * uT * (3.0 - 2.0 * uT);
+    const mmMap = new Map();
+    const mmStride = Math.max(1, numNodes);
+    for (let mi = 0; mi < mmCornerRaw.length; mi++) {
+      const [n1, n2, m1, m2, dh] = mmCornerRaw[mi];
+      const req = dh * MC_MOV_MOV_Z_SEP_FRAC * layerStep * lateWeight - (cornerZOff(m2, n2) - cornerZOff(m1, n1));
+      const pk = n1 * mmStride + n2;
+      const prev = mmMap.get(pk);
+      if (prev === undefined || req > prev[2]) {
+        mmMap.set(pk, [n1, n2, req]);
+      }
     }
+    const mmList = Array.from(mmMap.values()).sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+
+    let xyAlignW = 0.0;
+    if (t > MC_MOV_MOV_XY_T_START) {
+      const uXy = Math.min(1.0, (t - MC_MOV_MOV_XY_T_START) / (1.0 - MC_MOV_MOV_XY_T_START));
+      xyAlignW = MC_MOV_MOV_XY_STIFFNESS * uXy * uXy * (3.0 - 2.0 * uXy);
+    }
+
     const lateSlack = MC_POCKET_LATE_SLACK_SCALE * Math.max(gw, gh) * sinT * (1.0 - lateWeight);
     const hasAnyPocket = hasBelowBase || mcLiftedSet.size > 0 || mcLoweredSet.size > 0;
     const pbdIters = hasAnyPocket ? MC_POCKET_PBD_ITERATIONS : MC_PBD_ITERATIONS;
@@ -2659,69 +2702,8 @@
     const loweredFlrDz = new Float64Array(vLoweredFloorBase.length);
     const loweredCapDz = new Float64Array(vLoweredCapBase.length);
 
-    for (let iter = 0; iter < pbdIters; iter++) {
-      for (let ei = 0; ei < edgeList.length; ei++) {
-        const { a, b, l0 } = edgeList[ei];
-        const pa = pos[a], pb = pos[b];
-        const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
-        const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (distL < 1e-9) continue;
-        const err = (distL - l0) / distL;
-        const wa = nodePinned[a] ? 0.0 : 1.0;
-        const wb = nodePinned[b] ? 0.0 : 1.0;
-        const corr = (MC_EDGE_STIFFNESS * err) / (wa + wb);
-        if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
-        if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
-      }
-
-      for (let fi = 0; fi < fpList.length; fi++) {
-        const { a, b } = fpList[fi];
-        const dMax = fpDMax[fi];
-        const pa = pos[a], pb = pos[b];
-        const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
-        const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        const wa = nodePinned[a] ? 0.0 : 1.0;
-        const wb = nodePinned[b] ? 0.0 : 1.0;
-        const wsum = wa + wb;
-        if (distL > dMax && distL >= 1e-9) {
-          const err = (distL - dMax) / distL;
-          const corr = (fpStiff * err) / wsum;
-          if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
-          if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
-        }
-        if (enforceFpXy) {
-          const ddx = pb[0] - pa[0], ddy = pb[1] - pa[1];
-          const dxy = Math.sqrt(ddx * ddx + ddy * ddy);
-          if (dxy > MC_FP_XY_MAX) {
-            const cxy = (fpStiff * ((dxy - MC_FP_XY_MAX) / dxy)) / wsum;
-            if (wa) { pa[0] += ddx * cxy; pa[1] += ddy * cxy; }
-            if (wb) { pb[0] -= ddx * cxy; pb[1] -= ddy * cxy; }
-          }
-        }
-      }
-
-      if (movMovScaled.length > 0 && lateWeight > 0.0) {
-        for (let mi = 0; mi < movMovScaled.length; mi++) {
-          const [vks1, vks2, loFree, hiFree, reqSep] = movMovScaled[mi];
-          const cz1 = (pos[vks1[0]][2] + pos[vks1[1]][2] + pos[vks1[2]][2]) / 3.0;
-          const cz2 = (pos[vks2[0]][2] + pos[vks2[1]][2] + pos[vks2[2]][2]) / 3.0;
-          const reqDz = reqSep * lateWeight;
-          if (cz2 - cz1 < reqDz) {
-            const deficit = reqDz - (cz2 - cz1);
-            if (loFree.length > 0 && hiFree.length > 0) {
-              const shift = 0.5 * deficit;
-              for (let k = 0; k < loFree.length; k++) pos[loFree[k]][2] -= shift;
-              for (let k = 0; k < hiFree.length; k++) pos[hiFree[k]][2] += shift;
-            } else if (hiFree.length > 0) {
-              for (let k = 0; k < hiFree.length; k++) pos[hiFree[k]][2] += deficit;
-            } else if (loFree.length > 0) {
-              for (let k = 0; k < loFree.length; k++) pos[loFree[k]][2] -= deficit;
-            }
-          }
-        }
-      }
-
-      if ((iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === pbdIters - 1)) {
+    const applyZClamps = (refreshPeel) => {
+      if (refreshPeel) {
         for (let li = 0; li < vLiftedCapBase.length; li++) {
           const nid = vLiftedCapBase[li][0];
           liftedCapDz[li] = liftDz(pos[nid][0], pos[nid][1]);
@@ -2781,13 +2763,118 @@
           if (pos[nid][2] < zfEff) pos[nid][2] = zfEff;
         }
       }
+    };
+
+    for (let iter = 0; iter < pbdIters; iter++) {
+      for (let ei = 0; ei < edgeList.length; ei++) {
+        const { a, b, l0 } = edgeList[ei];
+        const pa = pos[a], pb = pos[b];
+        const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
+        const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (distL < 1e-9) continue;
+        const err = (distL - l0) / distL;
+        const wa = nodePinned[a] ? 0.0 : 1.0;
+        const wb = nodePinned[b] ? 0.0 : 1.0;
+        const corr = (MC_EDGE_STIFFNESS * err) / (wa + wb);
+        if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
+        if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
+      }
+
+      for (let fi = 0; fi < fpList.length; fi++) {
+        const { a, b } = fpList[fi];
+        const dMax = fpDMax[fi];
+        const pa = pos[a], pb = pos[b];
+        const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
+        const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const wa = nodePinned[a] ? 0.0 : 1.0;
+        const wb = nodePinned[b] ? 0.0 : 1.0;
+        const wsum = wa + wb;
+        if (distL > dMax && distL >= 1e-9) {
+          const err = (distL - dMax) / distL;
+          const corr = (fpStiff * err) / wsum;
+          if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
+          if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
+        }
+        if (enforceFpXy) {
+          const ddx = pb[0] - pa[0], ddy = pb[1] - pa[1];
+          const dxy = Math.sqrt(ddx * ddx + ddy * ddy);
+          if (dxy > MC_FP_XY_MAX) {
+            const cxy = (fpStiff * ((dxy - MC_FP_XY_MAX) / dxy)) / wsum;
+            if (wa) { pa[0] += ddx * cxy; pa[1] += ddy * cxy; }
+            if (wb) { pb[0] -= ddx * cxy; pb[1] -= ddy * cxy; }
+          }
+        }
+      }
+
+      if (mmList.length > 0 && lateWeight > 0.0) {
+        for (let mi = 0; mi < mmList.length; mi++) {
+          const [n1, n2, reqDz] = mmList[mi];
+          const w1 = nodePinned[n1] ? 0.0 : 1.0;
+          const w2 = nodePinned[n2] ? 0.0 : 1.0;
+          const wsum = w1 + w2;
+          if (wsum <= 0.0) continue;
+          const p1 = pos[n1], p2 = pos[n2];
+          const diff = p2[2] - p1[2];
+          if (diff < reqDz) {
+            const deficit = reqDz - diff;
+            if (w1) p1[2] -= deficit * (w1 / wsum);
+            if (w2) p2[2] += deficit * (w2 / wsum);
+          }
+          if (xyAlignW > 0.0) {
+            const ddx = p2[0] - p1[0];
+            const ddy = p2[1] - p1[1];
+            const cXy = xyAlignW / wsum;
+            if (w1) { p1[0] += ddx * cXy; p1[1] += ddy * cXy; }
+            if (w2) { p2[0] -= ddx * cXy; p2[1] -= ddy * cXy; }
+          }
+        }
+      }
+
+      applyZClamps((iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === pbdIters - 1));
+    }
+
+    if (mmList.length > 0 && lateWeight > 0.0 && MC_MOV_MOV_Z_GS_ITERS > 0) {
+      for (let gs = 0; gs < MC_MOV_MOV_Z_GS_ITERS; gs++) {
+        for (let mi = 0; mi < mmList.length; mi++) {
+          const [n1, n2, reqDz] = mmList[mi];
+          const w1 = nodePinned[n1] ? 0.0 : 1.0;
+          const w2 = nodePinned[n2] ? 0.0 : 1.0;
+          const wsum = w1 + w2;
+          if (wsum <= 0.0) continue;
+          const p1 = pos[n1], p2 = pos[n2];
+          const diff = p2[2] - p1[2];
+          if (diff < reqDz) {
+            const deficit = reqDz - diff;
+            if (w1) p1[2] -= deficit * (w1 / wsum);
+            if (w2) p2[2] += deficit * (w2 / wsum);
+          }
+        }
+        applyZClamps(false);
+      }
+    }
+
+    const rawMovVerts = new Array(numTris);
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const tid = movingIds[mIdx];
+      const n0 = nodeIdOf[tid * 3];
+      const n1 = nodeIdOf[tid * 3 + 1];
+      const n2 = nodeIdOf[tid * 3 + 2];
+      const p0v = pos[n0], p1v = pos[n1], p2v = pos[n2];
+      rawMovVerts[tid] = [
+        [p0v[0], p0v[1], p0v[2] + cornerZOff(tid, n0)],
+        [p1v[0], p1v[1], p1v[2] + cornerZOff(tid, n1)],
+        [p2v[0], p2v[1], p2v[2] + cornerZOff(tid, n2)],
+      ];
     }
 
     let zLift = 0.0;
     if (hasBelowBase || (!isCpCollapse && mcLoweredIds.length > 0)) {
       let minZ = baseHover;
-      for (let ni = 0; ni < numNodes; ni++) {
-        if (pos[ni][2] < minZ) minZ = pos[ni][2];
+      for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+        const ptsM = rawMovVerts[movingIds[mIdx]];
+        for (let k = 0; k < 3; k++) {
+          if (ptsM[k][2] < minZ) minZ = ptsM[k][2];
+        }
       }
       if (!isCpCollapse && mcLoweredIds.length > 0) {
         for (let idx = 0; idx < mcLoweredIds.length; idx++) {
@@ -2841,13 +2928,11 @@
           outPocketSide[tid] = 0;
         }
       } else {
-        const p0v = pos[nodeIdOf[tid * 3]];
-        const p1v = pos[nodeIdOf[tid * 3 + 1]];
-        const p2v = pos[nodeIdOf[tid * 3 + 2]];
+        const ptsM = rawMovVerts[tid];
         const pts = [
-          [p0v[0], p0v[1], p0v[2] + zLift],
-          [p1v[0], p1v[1], p1v[2] + zLift],
-          [p2v[0], p2v[1], p2v[2] + zLift],
+          [ptsM[0][0], ptsM[0][1], ptsM[0][2] + zLift],
+          [ptsM[1][0], ptsM[1][1], ptsM[1][2] + zLift],
+          [ptsM[2][0], ptsM[2][1], ptsM[2][2] + zLift],
         ];
         outVerts[tid] = pts;
         outPasses[tid] = (hasBelowBase && archSignByTid[tid] < 0.0) ? 0 : 2;
