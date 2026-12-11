@@ -27,6 +27,7 @@ from .guide import (
 )
 from .renderer import (
     PrintOptions,
+    prepare_base_image,
     prepare_square_base_image,
     render_back_grid_image,
     render_pdf_bundle,
@@ -173,7 +174,7 @@ def img_to_data_url(img: Image.Image, max_side: int = 960, fmt: str = "PNG") -> 
 def serialize_design_with_guide(design: PuzzleDesign) -> Dict[str, Any]:
     """Serialize ``PuzzleDesign`` alongside expanded sequential guide steps & states."""
     guide = build_sequential_folding_guide(design)
-    topo = get_topology(design.sim_grid)
+    topo = get_topology(design.sim_grid_w, design.sim_grid_h)
     design_payload = design.to_dict()
     design_payload["guide_expanded"] = guide.is_expanded
     design_payload["guide_steps"] = [
@@ -189,7 +190,10 @@ def serialize_design_with_guide(design: PuzzleDesign) -> Dict[str, Any]:
             "compound_params": st.compound_params,
             "moved_tri_ids": list(st.moved_tri_ids),
             "description": st.description,
-            "crease_line": [list(p) for p in st.crease_endpoints_grid(design.grid_size, design.subgrid)],
+            "crease_line": [
+                list(p)
+                for p in st.crease_endpoints_grid(design.grid_w, design.subgrid, grid_h=design.grid_h)
+            ],
             "crease_segments": [[list(a), list(b), pol] for a, b, pol in st.crease_segments],
             "hidden_edges": (
                 [
@@ -287,6 +291,8 @@ def generate_design_from_params(
     difficulty: str = "medium",
     grid_size: int = 8,
     target_size: int = 4,
+    grid_h: Optional[int] = None,
+    target_h: Optional[int] = None,
     seed: Optional[Union[int, str]] = None,
     allow_diagonal: Optional[Union[str, bool]] = None,
     allow_advanced: Optional[Union[str, bool]] = None,
@@ -322,6 +328,8 @@ def generate_design_from_params(
     design = generate_puzzle(
         grid_size=int(grid_size),
         target_size=int(target_size),
+        grid_h=int(grid_h) if grid_h is not None else None,
+        target_h=int(target_h) if target_h is not None else None,
         difficulty=str(difficulty),
         seed=parsed_seed,
         allow_diagonal=diag_override,
@@ -352,7 +360,10 @@ def render_previews_dict(
     sheet_preview = render_printable_puzzle_page(base_img, design, preview_opts)
     back_preview = render_back_grid_image(design, preview_opts)
     sol_preview = render_solution_image(base_img, design, preview_opts)
-    sq_base_preview = prepare_square_base_image(base_img, 480, opts.crop_box)
+    scale_base = 480.0 / max(1, max(design.target_w, design.target_h))
+    bw = max(1, int(round(design.target_w * scale_base)))
+    bh = max(1, int(round(design.target_h * scale_base)))
+    sq_base_preview = prepare_base_image(base_img, bw, bh, opts.crop_box)
     return {
         "base_square": img_to_data_url(sq_base_preview, max_side=480),
         "unfolded_clean": img_to_data_url(unfolded_clean, max_side=960),
@@ -363,6 +374,10 @@ def render_previews_dict(
     }
 
 
+def _design_dim_tag(design: PuzzleDesign) -> str:
+    return f"{design.grid_w}x{design.grid_h}_to_{design.target_w}x{design.target_h}"
+
+
 def render_export_pdf_bytes(
     base_img: Image.Image,
     design: PuzzleDesign,
@@ -371,7 +386,7 @@ def render_export_pdf_bytes(
     """Render the 300-DPI multi-page PDF bundle and return (bytes, filename)."""
     hi_opts = replace(opts, dpi=300, cell_px=240)
     pdf_bytes = render_pdf_bundle(base_img, design, hi_opts)
-    fname = f"folding_puzzle_{design.difficulty}_{design.seed}.pdf"
+    fname = f"folding_puzzle_{_design_dim_tag(design)}_{design.difficulty}_{design.seed}.pdf"
     return pdf_bytes, fname
 
 
@@ -396,7 +411,7 @@ def render_export_png_bytes(
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", dpi=(300, 300))
-    fname = f"folding_puzzle_{asset_name}_{design.seed}.png"
+    fname = f"folding_puzzle_{_design_dim_tag(design)}_{asset_name}_{design.seed}.png"
     return buf.getvalue(), fname
 
 
@@ -407,6 +422,8 @@ def generate_studio_payload(
     difficulty: str = "medium",
     grid_size: int = 8,
     target_size: int = 4,
+    grid_h: Optional[int] = None,
+    target_h: Optional[int] = None,
     seed: Optional[Union[int, str]] = None,
     allow_diagonal: Optional[Union[str, bool]] = None,
     allow_advanced: Optional[Union[str, bool]] = None,
@@ -442,6 +459,8 @@ def generate_studio_payload(
         difficulty=difficulty,
         grid_size=grid_size,
         target_size=target_size,
+        grid_h=grid_h,
+        target_h=target_h,
         seed=seed,
         allow_diagonal=allow_diagonal,
         allow_advanced=allow_advanced,
@@ -470,17 +489,18 @@ def generate_studio_payload(
     job_id = _store_wasm_job(CachedWasmJob(base_img, design, opts)) if cache_job else uuid.uuid4().hex[:12]
     previews = render_previews_dict(base_img, design, opts)
     design_payload = serialize_design_with_guide(design)
+    dim_tag = _design_dim_tag(design)
 
     return {
         "job_id": job_id,
         "design": design_payload,
         "previews": previews,
         "exports": {
-            "pdf_filename": f"folding_puzzle_{design.difficulty}_{design.seed}.pdf",
-            "puzzle_png_filename": f"folding_puzzle_puzzle_sheet_{design.seed}.png",
-            "square_png_filename": f"folding_puzzle_puzzle_square_{design.seed}.png",
-            "back_png_filename": f"folding_puzzle_back_grid_{design.seed}.png",
-            "solution_png_filename": f"folding_puzzle_solution_guide_{design.seed}.png",
+            "pdf_filename": f"folding_puzzle_{dim_tag}_{design.difficulty}_{design.seed}.pdf",
+            "puzzle_png_filename": f"folding_puzzle_{dim_tag}_puzzle_sheet_{design.seed}.png",
+            "square_png_filename": f"folding_puzzle_{dim_tag}_puzzle_square_{design.seed}.png",
+            "back_png_filename": f"folding_puzzle_{dim_tag}_back_grid_{design.seed}.png",
+            "solution_png_filename": f"folding_puzzle_{dim_tag}_solution_guide_{design.seed}.png",
         },
     }
 
@@ -497,6 +517,8 @@ def generate_studio_json(
         difficulty=params.get("difficulty", "medium"),
         grid_size=params.get("grid_size", 8),
         target_size=params.get("target_size", 4),
+        grid_h=params.get("grid_h"),
+        target_h=params.get("target_h"),
         seed=params.get("seed"),
         allow_diagonal=params.get("allow_diagonal"),
         allow_advanced=params.get("allow_advanced"),

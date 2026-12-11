@@ -149,6 +149,20 @@
   const MC_ARCH_SCALE = 0.96;
   const MC_ROT_Z_SCALE = 0.42;
   const MC_TRANSLATE_LIFT = 0.12;
+  const UNDERSIDE_MC_FOLD_TYPES_3D = new Set(["miter_squash", "squash", "swivel", "waterbomb"]);
+  const MC_POCKET_PBD_ITERATIONS = 60;
+  const MC_POCKET_FP_STIFFNESS = 0.85;
+  const MC_POCKET_PEEL_SLOPE = 0.65;
+  const MC_POCKET_MAX_PEEL = 0.18;
+  const MC_POCKET_FALLBACK_LIFT = 0.35;
+  const MC_POCKET_Z_SEP_FRAC = 0.30;
+  const MC_MOV_MOV_Z_SEP_FRAC = 0.25;
+  const MC_FP_XY_MAX = 0.08;
+  const MC_POCKET_CAP_T_START = 0.55;
+  const MC_POCKET_CAP_T_END = 0.75;
+  const MC_POCKET_LATE_SLACK_SCALE = 0.30;
+  const MC_PEEL_REFRESH_STRIDE = 10;
+  const SCC_MAX_PEEL_EDGES = 128;
   const OVERLAP_DEPTH_EPS = 1e-4;
   const COPLANAR_NORMAL_DOT = 0.999;
   const BBOX_OVERLAP_PAD = 1e-4;
@@ -1318,6 +1332,7 @@
       movPts,
       hoverLift: 0.0,
       outLifted: null,
+      outPocketSide: null,
     };
   }
 
@@ -1342,7 +1357,7 @@
     return best;
   }
 
-  function floodMcPocketLayerJS(seedTids, statIds, statSet, baseStatSet, zPreFn, preState, topo, preByPos, up) {
+  function floodMcPocketLayerJS(seedTids, statIds, statSet, baseStatSet, blockedStatSet, zPreFn, preState, topo, preByPos, up) {
     const numTris = preState.length;
     const compOf = new Int32Array(numTris).fill(-1);
     const compTris = [];
@@ -1368,42 +1383,55 @@
       }
       compTris.push(comp);
     }
-    const blocked = new Uint8Array(compTris.length);
+    const blockedBase = new Uint8Array(compTris.length);
     for (let cid = 0; cid < compTris.length; cid++) {
       const tris = compTris[cid];
       for (let i = 0; i < tris.length; i++) {
         if (baseStatSet.has(tris[i])) {
-          blocked[cid] = 1;
+          blockedBase[cid] = 1;
           break;
         }
       }
     }
     const sel = new Set();
-    seedTids.forEach((tid) => {
+    const queue = [];
+    const sortedSeeds = Array.from(seedTids).sort((a, b) => a - b);
+    for (let sIdx = 0; sIdx < sortedSeeds.length; sIdx++) {
+      const tid = sortedSeeds[sIdx];
       const cid = compOf[tid];
-      if (cid >= 0 && !blocked[cid]) {
-        const tris = compTris[cid];
-        for (let i = 0; i < tris.length; i++) sel.add(tris[i]);
+      if (cid >= 0 && !blockedBase[cid] && !blockedStatSet.has(tid) && !sel.has(tid)) {
+        sel.add(tid);
+        queue.push(tid);
       }
-    });
-    let changed = true;
-    while (changed) {
-      changed = false;
-      const curList = Array.from(sel);
-      for (let idx = 0; idx < curList.length; idx++) {
-        const tid = curList[idx];
-        const zt = zPreFn(preState[tid]);
-        const list = preByPos.get(triPosKey(preState[tid])) || [];
-        for (let oi = 0; oi < list.length; oi++) {
-          const o = list[oi];
-          const oc = compOf[o.tri_id];
-          if (oc >= 0 && !blocked[oc] && !sel.has(o.tri_id)) {
-            const zo = zPreFn(o);
-            if ((up && zo > zt) || (!up && zo < zt)) {
-              const tris = compTris[oc];
-              for (let i = 0; i < tris.length; i++) sel.add(tris[i]);
-              changed = true;
-            }
+    }
+    while (queue.length > 0) {
+      const u = queue.pop();
+      const zt = zPreFn(preState[u]);
+      const nbs = topo.adj[u];
+      for (let ni = 0; ni < nbs.length; ni++) {
+        const nb = nbs[ni];
+        const nc = compOf[nb];
+        if (
+          nc >= 0 &&
+          !blockedBase[nc] &&
+          !blockedStatSet.has(nb) &&
+          !sel.has(nb) &&
+          zPreFn(preState[nb]) === zt
+        ) {
+          sel.add(nb);
+          queue.push(nb);
+        }
+      }
+      const list = preByPos.get(triPosKey(preState[u])) || [];
+      for (let oi = 0; oi < list.length; oi++) {
+        const o = list[oi];
+        const ot = o.tri_id;
+        const oc = compOf[ot];
+        if (oc >= 0 && !blockedBase[oc] && !blockedStatSet.has(ot) && !sel.has(ot)) {
+          const zo = zPreFn(o);
+          if ((up && zo > zt) || (!up && zo < zt)) {
+            sel.add(ot);
+            queue.push(ot);
           }
         }
       }
@@ -1427,7 +1455,8 @@
     const cacheKey = `${simStep}:${undersideView ? 1 : 0}:${isCpCollapse ? 1 : 0}:${movingIds.length}`;
     if (viewCache.has(cacheKey)) return viewCache.get(cacheKey);
 
-    const n = d.grid_size;
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
     const sub = Math.max(1, d.subgrid || 1);
     const scale2x = 2.0 * sub;
     const numTris = preState.length;
@@ -1437,7 +1466,7 @@
 
     const gxFn = (vx2x) => {
       const g = vx2x / scale2x;
-      return undersideView ? n - g : g;
+      return undersideView ? gw - g : g;
     };
     const gyFn = (vy2x) => vy2x / scale2x;
 
@@ -1526,11 +1555,13 @@
       if (!arrQ) { arrQ = []; postByPos.set(pkQ, arrQ); }
       arrQ.push(postState[tid]);
     }
+    postByPos.forEach((arrQ) => {
+      arrQ.sort((a, b) => a.tri_id - b.tri_id);
+    });
 
     let baseZPost = null;
     const baseStatIds = [];
     const isBelowBase = new Uint8Array(numTris);
-    const isAboveBase = new Uint8Array(numTris);
     let hasBelowBase = false;
     const passSide = new Int8Array(numTris).fill(1);
     const statZCounts = new Map();
@@ -1557,183 +1588,19 @@
           isBelowBase[tid] = 1;
           hasBelowBase = true;
           passSide[tid] = -1;
-        } else if (zv > baseZPost) {
-          isAboveBase[tid] = 1;
         }
       }
     }
     const baseStatSet = new Set(baseStatIds);
 
-    // Split pinned crease vertices by local (hPre, hPost) and assign dense IDs sorted by (vr, hp, hq)
+    // Track Union-Find root vertices anchored on stationary triangles
     const statRoots = new Set();
     for (let i = 0; i < statIds.length; i++) {
       const tid = statIds[i];
       for (let k = 0; k < 3; k++) statRoots.add(rootOf[tid * 3 + k]);
     }
 
-    let mcLiftedSet = new Set();
-    let mcLoweredSet = new Set();
-    let liftSegs = [];
-    let lowSegs = [];
-    const liftedRoots = new Set();
-    const loweredRoots = new Set();
-    let hasPinFpLift = false;
-    let hasPinFpLow = false;
-    const movStatAboveFixed = Array.from({ length: numTris }, () => []);
-    const movStatBelowFixed = Array.from({ length: numTris }, () => []);
-    const movStatAboveLifted = Array.from({ length: numTris }, () => []);
-    const movStatBelowLowered = Array.from({ length: numTris }, () => []);
-
-    if (!isCpCollapse && baseZPost !== null) {
-      const overUpSeeds = new Set();
-      const underDnSeeds = new Set();
-      for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
-        const m = movingIds[mIdx];
-        const zm = zPostFn(postState[m]);
-        const list = postByPos.get(triPosKey(postState[m])) || [];
-        for (let oi = 0; oi < list.length; oi++) {
-          const o = list[oi];
-          if (statSet.has(o.tri_id)) {
-            const zo = zPostFn(o);
-            if (!isBelowBase[m] && zo > zm) overUpSeeds.add(o.tri_id);
-            else if (isBelowBase[m] && zo < zm) underDnSeeds.add(o.tri_id);
-          }
-        }
-      }
-      if (overUpSeeds.size > 0) {
-        const filteredUp = new Set();
-        overUpSeeds.forEach((sid) => {
-          const zs = zPostFn(postState[sid]);
-          const lst = postByPos.get(triPosKey(postState[sid])) || [];
-          let hasMovAbove = false;
-          for (let oi = 0; oi < lst.length; oi++) {
-            if (movingSet.has(lst[oi].tri_id) && zPostFn(lst[oi]) > zs) {
-              hasMovAbove = true;
-              break;
-            }
-          }
-          if (!hasMovAbove) filteredUp.add(sid);
-        });
-        if (filteredUp.size > 0) {
-          mcLiftedSet = floodMcPocketLayerJS(filteredUp, statIds, statSet, baseStatSet, zPreFn, preState, topo, preByPos, true);
-        }
-      }
-      if (underDnSeeds.size > 0) {
-        mcLoweredSet = floodMcPocketLayerJS(underDnSeeds, statIds, statSet, baseStatSet, zPreFn, preState, topo, preByPos, false);
-      }
-      mcLiftedSet.forEach((u) => {
-        for (let k = 0; k < 3; k++) liftedRoots.add(rootOf[u * 3 + k]);
-      });
-      mcLoweredSet.forEach((u) => {
-        for (let k = 0; k < 3; k++) loweredRoots.add(rootOf[u * 3 + k]);
-      });
-
-      const pocketAnchorSegs = (pset) => {
-        const seenS = new Set();
-        const outS = [];
-        const sortedU = Array.from(pset).sort((a, b) => a - b);
-        for (let ui = 0; ui < sortedU.length; ui++) {
-          const u = sortedU[ui];
-          const nbs = topo.adj[u];
-          for (let ni = 0; ni < nbs.length; ni++) {
-            const nb = nbs[ni];
-            if (statSet.has(nb) && !pset.has(nb)) {
-              const uv = step0[u].verts_2x;
-              const nv = step0[nb].verts_2x;
-              const sh = [];
-              for (let k = 0; k < 3; k++) {
-                if (nv.some((q) => q[0] === uv[k][0] && q[1] === uv[k][1])) sh.push(k);
-              }
-              if (sh.length === 2) {
-                const p0 = vPreAll[u][sh[0]];
-                const p1 = vPreAll[u][sh[1]];
-                const le = p0[0] < p1[0] || (p0[0] === p1[0] && p0[1] <= p1[1]);
-                const qa = le ? p0 : p1;
-                const qb = le ? p1 : p0;
-                const sk = `${qa[0]},${qa[1]}-${qb[0]},${qb[1]}`;
-                if (!seenS.has(sk)) {
-                  seenS.add(sk);
-                  outS.push([p0[0], p0[1], p1[0], p1[1]]);
-                }
-              }
-            }
-          }
-        }
-        return outS;
-      };
-      if (mcLiftedSet.size > 0) liftSegs = pocketAnchorSegs(mcLiftedSet);
-      if (mcLoweredSet.size > 0) lowSegs = pocketAnchorSegs(mcLoweredSet);
-
-      if (liftedRoots.size > 0 || loweredRoots.size > 0) {
-        for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
-          const [t1, t2] = topo.edges[eIdx];
-          if (preState[t1].z !== preState[t2].z && movingSet.has(t1) && movingSet.has(t2)) {
-            const u1 = step0[t1].verts_2x;
-            const u2 = step0[t2].verts_2x;
-            for (let k1 = 0; k1 < 3; k1++) {
-              for (let k2 = 0; k2 < 3; k2++) {
-                if (u1[k1][0] === u2[k2][0] && u1[k1][1] === u2[k2][1]) {
-                  const r1 = rootOf[t1 * 3 + k1];
-                  const r2 = rootOf[t2 * 3 + k2];
-                  if (statRoots.has(r1) && statRoots.has(r2)) {
-                    if (liftedRoots.has(r1) !== liftedRoots.has(r2)) hasPinFpLift = true;
-                    if (loweredRoots.has(r1) !== loweredRoots.has(r2)) hasPinFpLow = true;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
-        const m = movingIds[mIdx];
-        const zm = zPostFn(postState[m]);
-        const list = postByPos.get(triPosKey(postState[m])) || [];
-        for (let oi = 0; oi < list.length; oi++) {
-          const o = list[oi];
-          if (!statSet.has(o.tri_id)) continue;
-          const zo = zPostFn(o);
-          if (zo > zm) {
-            if (mcLiftedSet.has(o.tri_id)) movStatAboveLifted[m].push(o.tri_id);
-            else movStatAboveFixed[m].push(o.tri_id);
-          } else if (zo < zm) {
-            if (mcLoweredSet.has(o.tri_id)) movStatBelowLowered[m].push(o.tri_id);
-            else movStatBelowFixed[m].push(o.tri_id);
-          }
-        }
-      }
-    }
-
-    // Co-moving stacked reflection/rotation groups
-    const mcStackBuckets = new Map();
-    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
-      const tid = movingIds[mIdx];
-      const sidePrefix = (isCpCollapse || !hasBelowBase) ? 0 : passSide[tid];
-      const mcKey = `${sidePrefix}|${triPosKey(preState[tid])}|${mot[tid].key}`;
-      let mb = mcStackBuckets.get(mcKey);
-      if (!mb) {
-        mb = [];
-        mcStackBuckets.set(mcKey, mb);
-      }
-      mb.push(tid);
-    }
-
-    const mcStackGroups = [];
-    mcStackBuckets.forEach((grp) => {
-      if (grp.length < 2) return;
-      let mzp = 0, mzq = 0;
-      for (let j = 0; j < grp.length; j++) {
-        mzp += hPre[grp[j]];
-        mzq += hPost[grp[j]];
-      }
-      mzp /= grp.length;
-      mzq /= grp.length;
-      if (grp.every((i) => (hPre[i] - mzp) * (mzq - hPost[i]) >= -1e-9)) {
-        mcStackGroups.push({ tids: grp, mzp, mzq });
-      }
-    });
-
+    // Split pinned crease vertices by local (hPre, hPost) and assign dense IDs sorted by (vr, hp, hq)
     const vTrisByTuple = new Map();
     for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
       const tid = movingIds[mIdx];
@@ -1773,6 +1640,235 @@
         nodeIdOf[tid * 3 + k] = nodeIdByTuple.get(`${vr},${hp},${hq}`);
       }
     }
+
+    let mcLiftedSet = new Set();
+    let mcLoweredSet = new Set();
+    let liftSegs = [];
+    let lowSegs = [];
+    const liftedRoots = new Set();
+    const loweredRoots = new Set();
+    let hasPinFpLift = false;
+    let hasPinFpLow = false;
+    const coveredAboveStat = new Set();
+    const coveredBelowStat = new Set();
+    const movStatAboveFixed = Array.from({ length: numTris }, () => []);
+    const movStatBelowFixed = Array.from({ length: numTris }, () => []);
+    const movStatAboveLifted = Array.from({ length: numTris }, () => []);
+    const movStatBelowLifted = Array.from({ length: numTris }, () => []);
+    const movStatAboveLowered = Array.from({ length: numTris }, () => []);
+    const movStatBelowLowered = Array.from({ length: numTris }, () => []);
+    const movMovPairs = [];
+
+    const overUpSeeds = new Set();
+    const underDnSeeds = new Set();
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const m = movingIds[mIdx];
+      const zm = zPostFn(postState[m]);
+      const list = postByPos.get(triPosKey(postState[m])) || [];
+      for (let oi = 0; oi < list.length; oi++) {
+        const o = list[oi];
+        if (statSet.has(o.tri_id)) {
+          const zo = zPostFn(o);
+          if (zo < zm) {
+            coveredAboveStat.add(o.tri_id);
+            if (!isCpCollapse && baseZPost !== null && isBelowBase[m]) underDnSeeds.add(o.tri_id);
+          } else if (zo > zm) {
+            coveredBelowStat.add(o.tri_id);
+            if (!isCpCollapse && baseZPost !== null && !isBelowBase[m]) overUpSeeds.add(o.tri_id);
+          }
+        }
+      }
+    }
+
+    if (!isCpCollapse && baseZPost !== null) {
+      coveredAboveStat.forEach((tid) => overUpSeeds.delete(tid));
+      coveredBelowStat.forEach((tid) => underDnSeeds.delete(tid));
+      if (overUpSeeds.size > 0) {
+        mcLiftedSet = floodMcPocketLayerJS(
+          overUpSeeds, statIds, statSet, baseStatSet, coveredAboveStat, zPreFn, preState, topo, preByPos, true
+        );
+      }
+      if (underDnSeeds.size > 0) {
+        mcLoweredSet = floodMcPocketLayerJS(
+          underDnSeeds, statIds, statSet, baseStatSet, coveredBelowStat, zPreFn, preState, topo, preByPos, false
+        );
+      }
+      mcLiftedSet.forEach((u) => {
+        for (let k = 0; k < 3; k++) liftedRoots.add(rootOf[u * 3 + k]);
+      });
+      mcLoweredSet.forEach((u) => {
+        for (let k = 0; k < 3; k++) loweredRoots.add(rootOf[u * 3 + k]);
+      });
+
+      const pocketAnchorSegs = (pset, proots, isLift) => {
+        const seenS = new Set();
+        const outS = [];
+        const sortedU = Array.from(pset).sort((a, b) => a - b);
+        for (let ui = 0; ui < sortedU.length; ui++) {
+          const u = sortedU[ui];
+          const nbs = topo.adj[u];
+          for (let ni = 0; ni < nbs.length; ni++) {
+            const nb = nbs[ni];
+            if (statSet.has(nb) && !pset.has(nb)) {
+              const uv = step0[u].verts_2x;
+              const nv = step0[nb].verts_2x;
+              const sh = [];
+              for (let k = 0; k < 3; k++) {
+                if (nv.some((q) => q[0] === uv[k][0] && q[1] === uv[k][1])) sh.push(k);
+              }
+              if (sh.length === 2) {
+                const p0 = vPreAll[u][sh[0]];
+                const p1 = vPreAll[u][sh[1]];
+                const le = p0[0] < p1[0] || (p0[0] === p1[0] && p0[1] <= p1[1]);
+                const qa = le ? p0 : p1;
+                const qb = le ? p1 : p0;
+                const sk = `${qa[0]},${qa[1]}-${qb[0]},${qb[1]}`;
+                if (!seenS.has(sk)) {
+                  seenS.add(sk);
+                  outS.push([p0[0], p0[1], p1[0], p1[1]]);
+                }
+              }
+            }
+          }
+        }
+        const otherStatRoots = new Set();
+        for (let si = 0; si < statIds.length; si++) {
+          const u = statIds[si];
+          if (!pset.has(u)) {
+            for (let k = 0; k < 3; k++) otherStatRoots.add(rootOf[u * 3 + k]);
+          }
+        }
+        for (let ui = 0; ui < sortedU.length; ui++) {
+          const u = sortedU[ui];
+          for (let k = 0; k < 3; k++) {
+            if (otherStatRoots.has(rootOf[u * 3 + k])) {
+              const p0 = vPreAll[u][k];
+              const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
+              if (!seenS.has(sk)) {
+                seenS.add(sk);
+                outS.push([p0[0], p0[1], p0[0], p0[1]]);
+              }
+            }
+          }
+        }
+        for (let nid = 0; nid < numNodes; nid++) {
+          const node = nodesList[nid];
+          if (node.isPinned && proots.has(node.vkey[0])) {
+            const staysUnshifted = isLift
+              ? !node.entries.every((ent) => passSide[ent.tid] > 0)
+              : !node.entries.every((ent) => passSide[ent.tid] < 0);
+            if (staysUnshifted) {
+              const ent0 = node.entries[0];
+              const p0 = vPreAll[ent0.tid][ent0.k];
+              const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
+              if (!seenS.has(sk)) {
+                seenS.add(sk);
+                outS.push([p0[0], p0[1], p0[0], p0[1]]);
+              }
+            }
+          }
+        }
+        return outS;
+      };
+      if (mcLiftedSet.size > 0) liftSegs = pocketAnchorSegs(mcLiftedSet, liftedRoots, true);
+      if (mcLoweredSet.size > 0) lowSegs = pocketAnchorSegs(mcLoweredSet, loweredRoots, false);
+
+      if (liftedRoots.size > 0 || loweredRoots.size > 0) {
+        for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
+          const [t1, t2] = topo.edges[eIdx];
+          if (preState[t1].z !== preState[t2].z && movingSet.has(t1) && movingSet.has(t2)) {
+            const u1 = step0[t1].verts_2x;
+            const u2 = step0[t2].verts_2x;
+            for (let k1 = 0; k1 < 3; k1++) {
+              for (let k2 = 0; k2 < 3; k2++) {
+                if (u1[k1][0] === u2[k2][0] && u1[k1][1] === u2[k2][1]) {
+                  const r1 = rootOf[t1 * 3 + k1];
+                  const r2 = rootOf[t2 * 3 + k2];
+                  if (statRoots.has(r1) && statRoots.has(r2)) {
+                    if (liftedRoots.has(r1) !== liftedRoots.has(r2)) hasPinFpLift = true;
+                    if (loweredRoots.has(r1) !== loweredRoots.has(r2)) hasPinFpLow = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const seenMm = new Set();
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const m = movingIds[mIdx];
+      const zm = zPostFn(postState[m]);
+      const vks1 = [nodeIdOf[m * 3], nodeIdOf[m * 3 + 1], nodeIdOf[m * 3 + 2]];
+      const list = postByPos.get(triPosKey(postState[m])) || [];
+      for (let oi = 0; oi < list.length; oi++) {
+        const o = list[oi];
+        const ot = o.tri_id;
+        if (statSet.has(ot)) {
+          const zo = zPostFn(o);
+          if (zo > zm) {
+            if (mcLiftedSet.has(ot)) movStatAboveLifted[m].push(ot);
+            else if (mcLoweredSet.has(ot)) movStatAboveLowered[m].push(ot);
+            else movStatAboveFixed[m].push(ot);
+          } else if (zo < zm) {
+            if (mcLoweredSet.has(ot)) movStatBelowLowered[m].push(ot);
+            else if (mcLiftedSet.has(ot)) movStatBelowLifted[m].push(ot);
+            else movStatBelowFixed[m].push(ot);
+          }
+        } else if (ot !== m) {
+          const zm2 = zPostFn(o);
+          const mmKey = m * numTris + ot;
+          if (zm < zm2 && !seenMm.has(mmKey)) {
+            seenMm.add(mmKey);
+            const vks2 = [nodeIdOf[ot * 3], nodeIdOf[ot * 3 + 1], nodeIdOf[ot * 3 + 2]];
+            const loFree = [];
+            for (let k = 0; k < 3; k++) {
+              const vk = vks1[k];
+              if (!nodePinned[vk] && !vks2.includes(vk) && !loFree.includes(vk)) loFree.push(vk);
+            }
+            const hiFree = [];
+            for (let k = 0; k < 3; k++) {
+              const vk = vks2[k];
+              if (!nodePinned[vk] && !vks1.includes(vk) && !hiFree.includes(vk)) hiFree.push(vk);
+            }
+            if (loFree.length > 0 || hiFree.length > 0) {
+              const dh = Math.max(1, hPost[ot] - hPost[m]);
+              movMovPairs.push([vks1, vks2, loFree, hiFree, dh]);
+            }
+          }
+        }
+      }
+    }
+
+    // Co-moving stacked reflection/rotation groups
+    const mcStackBuckets = new Map();
+    for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+      const tid = movingIds[mIdx];
+      const sidePrefix = (isCpCollapse || !hasBelowBase) ? 0 : passSide[tid];
+      const mcKey = `${sidePrefix}|${triPosKey(preState[tid])}|${mot[tid].key}`;
+      let mb = mcStackBuckets.get(mcKey);
+      if (!mb) {
+        mb = [];
+        mcStackBuckets.set(mcKey, mb);
+      }
+      mb.push(tid);
+    }
+
+    const mcStackGroups = [];
+    mcStackBuckets.forEach((grp) => {
+      if (grp.length < 2) return;
+      let mzp = 0, mzq = 0;
+      for (let j = 0; j < grp.length; j++) {
+        mzp += hPre[grp[j]];
+        mzq += hPost[grp[j]];
+      }
+      mzp /= grp.length;
+      mzq /= grp.length;
+      if (grp.every((i) => (hPre[i] - mzp) * (mzq - hPost[i]) >= -1e-9)) {
+        mcStackGroups.push({ tids: grp, mzp, mzq });
+      }
+    });
 
     // Active PBD edges & already-folded crease pairs in sorted canonical node ID order
     const stride = Math.max(1, numNodes);
@@ -1844,10 +1940,7 @@
       fpList,
       coarseCp,
       zPostFn,
-      baseZPost,
-      baseStatIds,
       isBelowBase,
-      isAboveBase,
       hasBelowBase,
       passSide,
       mcLiftedSet,
@@ -1859,10 +1952,15 @@
       loweredRoots,
       hasPinFpLift,
       hasPinFpLow,
+      coveredAboveStat,
+      coveredBelowStat,
       movStatAboveFixed,
       movStatBelowFixed,
       movStatAboveLifted,
+      movStatBelowLifted,
+      movStatAboveLowered,
       movStatBelowLowered,
+      movMovPairs,
     };
     viewCache.set(cacheKey, cache);
     return cache;
@@ -1875,6 +1973,8 @@
         return evalCoarseCp3DJS(cpCache.coarseCp, preState, postState, movingSet, hPre, hPost, t, sinT, LAYER_STEP_3D, baseHover);
       }
     }
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
     const numTris = preState.length;
     if (sinT < 1e-6) {
       const usePost = t >= 0.5;
@@ -1910,6 +2010,7 @@
         movPts,
         hoverLift: 0.0,
         outLifted: null,
+        outPocketSide: null,
       };
     }
 
@@ -1925,9 +2026,7 @@
       edgeList,
       fpList,
       zPostFn,
-      baseStatIds,
       isBelowBase,
-      isAboveBase,
       hasBelowBase,
       passSide,
       mcLiftedSet,
@@ -1939,10 +2038,15 @@
       loweredRoots,
       hasPinFpLift,
       hasPinFpLow,
+      coveredAboveStat,
+      coveredBelowStat,
       movStatAboveFixed,
       movStatBelowFixed,
       movStatAboveLifted,
+      movStatBelowLifted,
+      movStatAboveLowered,
       movStatBelowLowered,
+      movMovPairs,
     } = cache;
 
     const mcMeta = new Array(numTris).fill(null);
@@ -2028,17 +2132,6 @@
     for (let tid = 0; tid < numTris; tid++) {
       zStatBaseOf[tid] = baseHover + ((1.0 - s) * hPre[tid] + s * hPost[tid]) * layerStep;
     }
-    let zBaseEff = null;
-    if (hasBelowBase && baseStatIds.length > 0) {
-      let baseHSum = 0.0;
-      for (let i = 0; i < baseStatIds.length; i++) {
-        const tid = baseStatIds[i];
-        baseHSum += (1.0 - s) * hPre[tid] + s * hPost[tid];
-      }
-      zBaseEff = baseHover + (baseHSum / baseStatIds.length) * layerStep;
-    }
-
-    const preIsFlat = preState.every((ts) => ts.z === 0);
     const archSignByTid = new Float64Array(numTris);
     if (isCpCollapse) {
       archSignByTid.fill(1.0);
@@ -2057,31 +2150,30 @@
       for (let tid = 0; tid < numTris; tid++) archSignByTid[tid] = passSide[tid];
     }
 
-    const peelSlope = 0.65 * sinT;
-    const maxLUp = hasPinFpLift ? (0.18 * sinT) : Infinity;
-    const maxLDn = hasPinFpLow ? (0.18 * sinT) : Infinity;
+    const peelSlope = MC_POCKET_PEEL_SLOPE * sinT;
+    const maxLUp = hasPinFpLift ? (MC_POCKET_MAX_PEEL * sinT) : Infinity;
+    const maxLDn = hasPinFpLow ? (MC_POCKET_MAX_PEEL * sinT) : Infinity;
     const liftDz = (px, py) => {
-      const raw = (liftSegs.length === 0) ? (0.35 * sinT) : (peelSlope * distPtToSegsJS(px, py, liftSegs));
+      const raw = (liftSegs.length === 0) ? (MC_POCKET_FALLBACK_LIFT * sinT) : (peelSlope * distPtToSegsJS(px, py, liftSegs));
       return raw > maxLUp ? maxLUp : raw;
     };
     const lowDz = (px, py) => {
-      const raw = (lowSegs.length === 0) ? (0.35 * sinT) : (peelSlope * distPtToSegsJS(px, py, lowSegs));
+      const raw = (lowSegs.length === 0) ? (MC_POCKET_FALLBACK_LIFT * sinT) : (peelSlope * distPtToSegsJS(px, py, lowSegs));
       return raw > maxLDn ? maxLDn : raw;
     };
 
-    const useUnifiedPbd = !isCpCollapse && zPostFn !== null;
-    const clampSep = isCpCollapse && hasBelowBase && preIsFlat && zBaseEff !== null;
-
     const numNodes = nodesList.length;
     const pos = new Array(numNodes);
-    const belowOnlyNodes = [];
-    const mixedSeamNodes = [];
-    const aboveOnlyNodes = [];
-    const vFixedFloor = [];
-    const vFixedCap = [];
+    const vAlwaysFloor = [];
+    const vAlwaysCap = [];
+    const vLateFloor = [];
+    const vLateCap = [];
     const vLiftedCapBase = [];
+    const vLiftedFloorBase = [];
     const vLoweredFloorBase = [];
-    const zSepNonCp = 0.30 * layerStep;
+    const vLoweredCapBase = [];
+    const zSepPocket = MC_POCKET_Z_SEP_FRAC * layerStep;
+    const hasZInfo = zPostFn !== null;
 
     for (let nid = 0; nid < numNodes; nid++) {
       const { vkey, isPinned, entries } = nodesList[nid];
@@ -2089,7 +2181,7 @@
         const e = entries[0];
         const [px0, py0] = vPreAll[e.tid][e.k];
         let zPin = zStatBaseOf[e.tid];
-        if (useUnifiedPbd) {
+        if (!isCpCollapse && hasZInfo) {
           if (liftedRoots.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] > 0)) {
             zPin += liftDz(px0, py0);
           } else if (loweredRoots.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] < 0)) {
@@ -2099,70 +2191,116 @@
         pos[nid] = [px0, py0, zPin];
       } else {
         let sx = 0, sy = 0, sz = 0, cnt = 0;
-        let hasNeg = false, hasPos = false, allAbove = true;
         let hasPassNeg = false, hasPassPos = false;
         for (let j = 0; j < entries.length; j++) {
           const e = entries[j];
           const [px0, py0] = vPreAll[e.tid][e.k];
           const aSign = archSignByTid[e.tid];
-          if (aSign < 0.0) hasNeg = true;
-          else hasPos = true;
-          if (!isAboveBase[e.tid]) allAbove = false;
           if (passSide[e.tid] < 0) hasPassNeg = true;
           else hasPassPos = true;
           const p3 = evalFacePt(e.tid, px0, py0, zStatBaseOf[e.tid], aSign);
           sx += p3[0]; sy += p3[1]; sz += p3[2]; cnt += 1;
         }
         let pzN = sz / cnt;
-        if (useUnifiedPbd) {
+        if (hasZInfo) {
+          let minCap = Infinity;
+          let maxFloor = -Infinity;
+          let minLCap = Infinity;
+          let maxLFlr = -Infinity;
+          let maxLwFloor = -Infinity;
+          let minLwCap = Infinity;
+          for (let j = 0; j < entries.length; j++) {
+            const tid = entries[j].tid;
+            const af = movStatAboveFixed[tid];
+            for (let ai = 0; ai < af.length; ai++) {
+              const v = zStatBaseOf[af[ai]] - zSepPocket;
+              if (v < minCap) minCap = v;
+            }
+            const bf = movStatBelowFixed[tid];
+            for (let bi = 0; bi < bf.length; bi++) {
+              const v = zStatBaseOf[bf[bi]] + zSepPocket;
+              if (v > maxFloor) maxFloor = v;
+            }
+            const al = movStatAboveLifted[tid];
+            for (let ai = 0; ai < al.length; ai++) {
+              const v = zStatBaseOf[al[ai]] - zSepPocket;
+              if (v < minLCap) minLCap = v;
+            }
+            const blf = movStatBelowLifted[tid];
+            for (let bi = 0; bi < blf.length; bi++) {
+              const v = zStatBaseOf[blf[bi]] + zSepPocket;
+              if (v > maxLFlr) maxLFlr = v;
+            }
+            const blw = movStatBelowLowered[tid];
+            for (let bi = 0; bi < blw.length; bi++) {
+              const v = zStatBaseOf[blw[bi]] + zSepPocket;
+              if (v > maxLwFloor) maxLwFloor = v;
+            }
+            const alw = movStatAboveLowered[tid];
+            for (let ai = 0; ai < alw.length; ai++) {
+              const v = zStatBaseOf[alw[ai]] - zSepPocket;
+              if (v < minLwCap) minLwCap = v;
+            }
+          }
           if (hasPassNeg && hasPassPos) {
-            if (zBaseEff !== null) {
-              vFixedCap.push([nid, zBaseEff]);
-              pzN = zBaseEff;
+            // Resolve conflicting local seam constraints at midpoint at all t (never defer to lateSlack)
+            if (minCap < Infinity && maxFloor > -Infinity) {
+              if (maxFloor > minCap) {
+                const zMid = 0.5 * (maxFloor + minCap);
+                vAlwaysFloor.push([nid, zMid]);
+                vAlwaysCap.push([nid, zMid]);
+                pzN = zMid;
+              } else {
+                vAlwaysFloor.push([nid, maxFloor]);
+                vAlwaysCap.push([nid, minCap]);
+                if (pzN < maxFloor) pzN = maxFloor;
+                else if (pzN > minCap) pzN = minCap;
+              }
+            } else if (minCap < Infinity) {
+              vAlwaysCap.push([nid, minCap]);
+              if (pzN > minCap) pzN = minCap;
+            } else if (maxFloor > -Infinity) {
+              vAlwaysFloor.push([nid, maxFloor]);
+              if (pzN < maxFloor) pzN = maxFloor;
+            }
+          } else if (hasPassNeg) {
+            // Below-base flaps stay capped below stationary base at all t; lower floors ease in late
+            if (minCap < Infinity && maxFloor > -Infinity) {
+              if (maxFloor > minCap) {
+                const zMid = 0.5 * (maxFloor + minCap);
+                vAlwaysCap.push([nid, zMid]);
+                vLateFloor.push([nid, zMid]);
+              } else {
+                vAlwaysCap.push([nid, minCap]);
+                vLateFloor.push([nid, maxFloor]);
+              }
+            } else if (minCap < Infinity) {
+              vAlwaysCap.push([nid, minCap]);
+            } else if (maxFloor > -Infinity) {
+              vLateFloor.push([nid, maxFloor]);
             }
           } else {
-            let minCap = Infinity;
-            let maxFloor = -Infinity;
-            let minLCap = Infinity;
-            let maxLFloor = -Infinity;
-            for (let j = 0; j < entries.length; j++) {
-              const tid = entries[j].tid;
-              const af = movStatAboveFixed[tid];
-              for (let ai = 0; ai < af.length; ai++) {
-                const v = zStatBaseOf[af[ai]] - zSepNonCp;
-                if (v < minCap) minCap = v;
+            // Above-base flaps hold tabletop/stationary floors at all t; upper caps ease in late
+            if (baseHover > maxFloor) maxFloor = baseHover;
+            if (minCap < Infinity) {
+              if (maxFloor > minCap) {
+                const zMid = Math.max(baseHover, 0.5 * (maxFloor + minCap));
+                vAlwaysFloor.push([nid, zMid]);
+                vLateCap.push([nid, zMid]);
+              } else {
+                vAlwaysFloor.push([nid, maxFloor]);
+                vLateCap.push([nid, minCap]);
               }
-              const bf = movStatBelowFixed[tid];
-              for (let bi = 0; bi < bf.length; bi++) {
-                const v = zStatBaseOf[bf[bi]] + zSepNonCp;
-                if (v > maxFloor) maxFloor = v;
-              }
-              const al = movStatAboveLifted[tid];
-              for (let ai = 0; ai < al.length; ai++) {
-                const v = zStatBaseOf[al[ai]] - zSepNonCp;
-                if (v < minLCap) minLCap = v;
-              }
-              const bl = movStatBelowLowered[tid];
-              for (let bi = 0; bi < bl.length; bi++) {
-                const v = zStatBaseOf[bl[bi]] + zSepNonCp;
-                if (v > maxLFloor) maxLFloor = v;
-              }
+            } else {
+              vAlwaysFloor.push([nid, maxFloor]);
             }
-            if (!hasPassNeg && baseHover > maxFloor) maxFloor = baseHover;
-            if (minCap < Infinity) vFixedCap.push([nid, minCap]);
-            if (maxFloor > -Infinity) vFixedFloor.push([nid, maxFloor]);
-            if (minLCap < Infinity) vLiftedCapBase.push([nid, minLCap]);
-            if (maxLFloor > -Infinity) vLoweredFloorBase.push([nid, maxLFloor]);
           }
-        } else if (clampSep) {
-          if (hasNeg && hasPos) {
-            mixedSeamNodes.push(nid);
-            pzN = zBaseEff;
-          } else if (hasNeg) {
-            belowOnlyNodes.push(nid);
-          } else if (allAbove) {
-            aboveOnlyNodes.push(nid);
-          }
+          if (minLCap < Infinity) vLiftedCapBase.push([nid, minLCap]);
+          if (maxLFlr > -Infinity) vLiftedFloorBase.push([nid, maxLFlr]);
+          if (maxLwFloor > -Infinity) vLoweredFloorBase.push([nid, maxLwFloor]);
+          if (minLwCap < Infinity) vLoweredCapBase.push([nid, minLwCap]);
+        } else if (!hasBelowBase) {
+          vAlwaysFloor.push([nid, baseHover]);
         }
         pos[nid] = [sx / cnt, sy / cnt, pzN];
       }
@@ -2178,26 +2316,41 @@
         const targetD = Math.abs(((1.0 - s) * hp1 + s * hq1) - ((1.0 - s) * hp2 + s * hq2)) * layerStep;
         const dReq = minFpDist > targetD ? minFpDist : targetD;
         if (isCpCollapse) {
+          // Simultaneous CP folds preserve full layer clearance across shared outer seams
           if (dReq > best) best = dReq;
         } else {
+          // Non-CP multi-crease keeps the tightest layer gap so outer flaps do not crush inner pockets
           if (dReq < best) best = dReq;
         }
       }
       fpDMax[fi] = best;
     }
 
+    const movMovScaled = movMovPairs.map(([v1, v2, lf, hf, dh]) => [v1, v2, lf, hf, dh * MC_MOV_MOV_Z_SEP_FRAC * layerStep]);
+    let lateWeight = 1.0;
+    if (t <= MC_POCKET_CAP_T_START) {
+      lateWeight = 0.0;
+    } else if (t < MC_POCKET_CAP_T_END) {
+      const uT = (t - MC_POCKET_CAP_T_START) / (MC_POCKET_CAP_T_END - MC_POCKET_CAP_T_START);
+      lateWeight = uT * uT * (3.0 - 2.0 * uT);
+    }
+    const lateSlack = MC_POCKET_LATE_SLACK_SCALE * Math.max(gw, gh) * sinT * (1.0 - lateWeight);
     const hasAnyPocket = hasBelowBase || mcLiftedSet.size > 0 || mcLoweredSet.size > 0;
-    const pbdIters = useUnifiedPbd ? (hasAnyPocket ? 60 : MC_PBD_ITERATIONS) : (hasBelowBase ? 60 : MC_PBD_ITERATIONS);
-    const fpStiff = useUnifiedPbd && hasAnyPocket ? 0.85 : MC_FOLD_PAIR_STIFFNESS;
-    const applyPocketZ = t >= 0.65;
-    const zSepMargin = 0.5 * layerStep;
+    const pbdIters = hasAnyPocket ? MC_POCKET_PBD_ITERATIONS : MC_PBD_ITERATIONS;
+    const fpStiff = (!isCpCollapse && hasAnyPocket) ? MC_POCKET_FP_STIFFNESS : MC_FOLD_PAIR_STIFFNESS;
+    const enforceFpXy = !isCpCollapse && hasZInfo;
+
+    const liftedCapDz = new Float64Array(vLiftedCapBase.length);
+    const liftedFlrDz = new Float64Array(vLiftedFloorBase.length);
+    const loweredFlrDz = new Float64Array(vLoweredFloorBase.length);
+    const loweredCapDz = new Float64Array(vLoweredCapBase.length);
 
     for (let iter = 0; iter < pbdIters; iter++) {
       for (let ei = 0; ei < edgeList.length; ei++) {
         const { a, b, l0 } = edgeList[ei];
         const pa = pos[a], pb = pos[b];
         const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
-        const distL = Math.hypot(dx, dy, dz);
+        const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
         if (distL < 1e-9) continue;
         const err = (distL - l0) / distL;
         const wa = nodePinned[a] ? 0.0 : 1.0;
@@ -2206,96 +2359,123 @@
         if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
         if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
       }
-      if (useUnifiedPbd) {
-        for (let fi = 0; fi < vFixedFloor.length; fi++) {
-          const [nid, zf] = vFixedFloor[fi];
-          if (pos[nid][2] < zf) pos[nid][2] = zf;
+
+      for (let fi = 0; fi < fpList.length; fi++) {
+        const { a, b } = fpList[fi];
+        const dMax = fpDMax[fi];
+        const pa = pos[a], pb = pos[b];
+        const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
+        const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const wa = nodePinned[a] ? 0.0 : 1.0;
+        const wb = nodePinned[b] ? 0.0 : 1.0;
+        const wsum = wa + wb;
+        if (distL > dMax && distL >= 1e-9) {
+          const err = (distL - dMax) / distL;
+          const corr = (fpStiff * err) / wsum;
+          if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
+          if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
         }
-        if (applyPocketZ) {
-          for (let ci = 0; ci < vFixedCap.length; ci++) {
-            const [nid, zc] = vFixedCap[ci];
-            if (pos[nid][2] > zc) pos[nid][2] = zc;
-          }
-          for (let li = 0; li < vLiftedCapBase.length; li++) {
-            const [nid, zb] = vLiftedCapBase[li];
-            const zc = zb + liftDz(pos[nid][0], pos[nid][1]);
-            if (pos[nid][2] > zc) pos[nid][2] = zc;
-          }
-          for (let li = 0; li < vLoweredFloorBase.length; li++) {
-            const [nid, zb] = vLoweredFloorBase[li];
-            const zf = zb - lowDz(pos[nid][0], pos[nid][1]);
-            if (pos[nid][2] < zf) pos[nid][2] = zf;
-          }
-        }
-        for (let fi = 0; fi < fpList.length; fi++) {
-          const { a, b } = fpList[fi];
-          const dMax = fpDMax[fi];
-          const pa = pos[a], pb = pos[b];
-          const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
-          const distL = Math.hypot(dx, dy, dz);
-          const wa = nodePinned[a] ? 0.0 : 1.0;
-          const wb = nodePinned[b] ? 0.0 : 1.0;
-          if (distL > dMax && distL >= 1e-9) {
-            const err = (distL - dMax) / distL;
-            const corr = (fpStiff * err) / (wa + wb);
-            if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
-            if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
-          }
+        if (enforceFpXy) {
           const ddx = pb[0] - pa[0], ddy = pb[1] - pa[1];
-          const dxy = Math.hypot(ddx, ddy);
-          if (dxy > 0.08) {
-            const cxy = (fpStiff * ((dxy - 0.08) / dxy)) / (wa + wb);
+          const dxy = Math.sqrt(ddx * ddx + ddy * ddy);
+          if (dxy > MC_FP_XY_MAX) {
+            const cxy = (fpStiff * ((dxy - MC_FP_XY_MAX) / dxy)) / wsum;
             if (wa) { pa[0] += ddx * cxy; pa[1] += ddy * cxy; }
             if (wb) { pb[0] -= ddx * cxy; pb[1] -= ddy * cxy; }
           }
         }
-      } else {
-        for (let fi = 0; fi < fpList.length; fi++) {
-          const { a, b } = fpList[fi];
-          const dMax = fpDMax[fi];
-          const pa = pos[a], pb = pos[b];
-          const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
-          const distL = Math.hypot(dx, dy, dz);
-          if (distL <= dMax || distL < 1e-9) continue;
-          const err = (distL - dMax) / distL;
-          const wa = nodePinned[a] ? 0.0 : 1.0;
-          const wb = nodePinned[b] ? 0.0 : 1.0;
-          const corr = (MC_FOLD_PAIR_STIFFNESS * err) / (wa + wb);
-          if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
-          if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
-        }
-        if (!hasBelowBase) {
-          for (let ni = 0; ni < numNodes; ni++) {
-            if (!nodePinned[ni] && pos[ni][2] < baseHover) {
-              pos[ni][2] = baseHover;
+      }
+
+      if (movMovScaled.length > 0 && lateWeight > 0.0) {
+        for (let mi = 0; mi < movMovScaled.length; mi++) {
+          const [vks1, vks2, loFree, hiFree, reqSep] = movMovScaled[mi];
+          const cz1 = (pos[vks1[0]][2] + pos[vks1[1]][2] + pos[vks1[2]][2]) / 3.0;
+          const cz2 = (pos[vks2[0]][2] + pos[vks2[1]][2] + pos[vks2[2]][2]) / 3.0;
+          const reqDz = reqSep * lateWeight;
+          if (cz2 - cz1 < reqDz) {
+            const deficit = reqDz - (cz2 - cz1);
+            if (loFree.length > 0 && hiFree.length > 0) {
+              const shift = 0.5 * deficit;
+              for (let k = 0; k < loFree.length; k++) pos[loFree[k]][2] -= shift;
+              for (let k = 0; k < hiFree.length; k++) pos[hiFree[k]][2] += shift;
+            } else if (hiFree.length > 0) {
+              for (let k = 0; k < hiFree.length; k++) pos[hiFree[k]][2] += deficit;
+            } else if (loFree.length > 0) {
+              for (let k = 0; k < loFree.length; k++) pos[loFree[k]][2] -= deficit;
             }
           }
-        } else if (clampSep) {
-          const zCap = zBaseEff - zSepMargin;
-          for (let bi = 0; bi < belowOnlyNodes.length; bi++) {
-            const nid = belowOnlyNodes[bi];
-            if (pos[nid][2] > zCap) pos[nid][2] = zCap;
-          }
-          for (let mi = 0; mi < mixedSeamNodes.length; mi++) {
-            const nid = mixedSeamNodes[mi];
-            if (pos[nid][2] > zBaseEff) pos[nid][2] = zBaseEff;
-          }
-          const zMin = zBaseEff + zSepMargin;
-          for (let ai = 0; ai < aboveOnlyNodes.length; ai++) {
-            const nid = aboveOnlyNodes[ai];
-            if (pos[nid][2] < zMin) pos[nid][2] = zMin;
-          }
+        }
+      }
+
+      if ((iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === pbdIters - 1)) {
+        for (let li = 0; li < vLiftedCapBase.length; li++) {
+          const nid = vLiftedCapBase[li][0];
+          liftedCapDz[li] = liftDz(pos[nid][0], pos[nid][1]);
+        }
+        for (let li = 0; li < vLiftedFloorBase.length; li++) {
+          const nid = vLiftedFloorBase[li][0];
+          liftedFlrDz[li] = liftDz(pos[nid][0], pos[nid][1]);
+        }
+        for (let li = 0; li < vLoweredFloorBase.length; li++) {
+          const nid = vLoweredFloorBase[li][0];
+          loweredFlrDz[li] = lowDz(pos[nid][0], pos[nid][1]);
+        }
+        for (let li = 0; li < vLoweredCapBase.length; li++) {
+          const nid = vLoweredCapBase[li][0];
+          loweredCapDz[li] = lowDz(pos[nid][0], pos[nid][1]);
+        }
+      }
+
+      for (let fi = 0; fi < vAlwaysFloor.length; fi++) {
+        const [nid, zf] = vAlwaysFloor[fi];
+        if (pos[nid][2] < zf) pos[nid][2] = zf;
+      }
+      for (let ci = 0; ci < vAlwaysCap.length; ci++) {
+        const [nid, zc] = vAlwaysCap[ci];
+        if (pos[nid][2] > zc) pos[nid][2] = zc;
+      }
+      for (let li = 0; li < vLiftedFloorBase.length; li++) {
+        const [nid, zb] = vLiftedFloorBase[li];
+        const zf = zb + liftedFlrDz[li];
+        if (pos[nid][2] < zf) pos[nid][2] = zf;
+      }
+      for (let li = 0; li < vLoweredCapBase.length; li++) {
+        const [nid, zb] = vLoweredCapBase[li];
+        const zc = zb - loweredCapDz[li];
+        if (pos[nid][2] > zc) pos[nid][2] = zc;
+      }
+
+      if (lateWeight > 0.0) {
+        for (let fi = 0; fi < vLateFloor.length; fi++) {
+          const [nid, zf] = vLateFloor[fi];
+          const zfEff = zf - lateSlack;
+          if (pos[nid][2] < zfEff) pos[nid][2] = zfEff;
+        }
+        for (let ci = 0; ci < vLateCap.length; ci++) {
+          const [nid, zc] = vLateCap[ci];
+          const zcEff = zc + lateSlack;
+          if (pos[nid][2] > zcEff) pos[nid][2] = zcEff;
+        }
+        for (let li = 0; li < vLiftedCapBase.length; li++) {
+          const [nid, zb] = vLiftedCapBase[li];
+          const zcEff = zb + liftedCapDz[li] + lateSlack;
+          if (pos[nid][2] > zcEff) pos[nid][2] = zcEff;
+        }
+        for (let li = 0; li < vLoweredFloorBase.length; li++) {
+          const [nid, zb] = vLoweredFloorBase[li];
+          const zfEff = zb - loweredFlrDz[li] - lateSlack;
+          if (pos[nid][2] < zfEff) pos[nid][2] = zfEff;
         }
       }
     }
 
     let zLift = 0.0;
-    if (hasBelowBase || (useUnifiedPbd && mcLoweredIds.length > 0)) {
+    if (hasBelowBase || (!isCpCollapse && mcLoweredIds.length > 0)) {
       let minZ = baseHover;
       for (let ni = 0; ni < numNodes; ni++) {
         if (pos[ni][2] < minZ) minZ = pos[ni][2];
       }
-      if (useUnifiedPbd && mcLoweredIds.length > 0) {
+      if (!isCpCollapse && mcLoweredIds.length > 0) {
         for (let idx = 0; idx < mcLoweredIds.length; idx++) {
           const tid = mcLoweredIds[idx];
           const zb = zStatBaseOf[tid];
@@ -2315,31 +2495,36 @@
     const outNormals = new Array(numTris);
     const outPlaneOffsets = new Array(numTris);
     const outLifted = new Uint8Array(numTris);
+    const outPocketSide = new Int8Array(numTris);
     const movPts = [];
     for (let tid = 0; tid < numTris; tid++) {
       const zEff = (1.0 - s) * hPre[tid] + s * hPost[tid];
       if (!movingSet.has(tid)) {
         const zStat = zStatBaseOf[tid] + zLift;
-        if (useUnifiedPbd && mcLiftedSet.has(tid)) {
+        if (!isCpCollapse && hasZInfo && mcLiftedSet.has(tid)) {
           outVerts[tid] = vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat + liftDz(px0, py0)]);
-          outPasses[tid] = 4;
+          outPasses[tid] = coveredAboveStat.has(tid) ? 1 : 4;
           outRanks[tid] = zEff;
           outNormals[tid] = null;
           outPlaneOffsets[tid] = null;
           outLifted[tid] = 1;
-        } else if (useUnifiedPbd && mcLoweredSet.has(tid)) {
+          outPocketSide[tid] = 1;
+        } else if (!isCpCollapse && hasZInfo && mcLoweredSet.has(tid)) {
           outVerts[tid] = vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat - lowDz(px0, py0)]);
-          outPasses[tid] = -1;
+          outPasses[tid] = coveredBelowStat.has(tid) ? 1 : -1;
           outRanks[tid] = zEff;
           outNormals[tid] = null;
           outPlaneOffsets[tid] = null;
-          outLifted[tid] = 1;
+          outLifted[tid] = 0;
+          outPocketSide[tid] = -1;
         } else {
           outVerts[tid] = vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat]);
           outPasses[tid] = 1;
           outRanks[tid] = zEff;
           outNormals[tid] = [0.0, 0.0, 1.0];
           outPlaneOffsets[tid] = zStat;
+          outLifted[tid] = 0;
+          outPocketSide[tid] = 0;
         }
       } else {
         const p0v = pos[nodeIdOf[tid * 3]];
@@ -2370,13 +2555,15 @@
       movPts,
       hoverLift: 0.0,
       outLifted,
+      outPocketSide,
     };
   }
 
   function buildStep3DSceneJS(d, simStep, progress3d, flipBack = false) {
     const gSteps = getGuideSteps(d);
     const gStates = getGuideStates(d);
-    const n = d.grid_size;
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
     const subgrid = Math.max(1, d.subgrid || 1);
     const scale2x = 2.0 * subgrid;
 
@@ -2423,12 +2610,7 @@
     }
     const movingIds = Array.from(movingSet).sort((a, b) => a - b);
     const isUndersideFold = Boolean(
-      step &&
-        (isHingedFold ||
-          step.fold_type === "miter_squash" ||
-          step.fold_type === "squash" ||
-          step.fold_type === "swivel" ||
-          step.fold_type === "waterbomb")
+      step && (isHingedFold || UNDERSIDE_MC_FOLD_TYPES_3D.has(step.fold_type))
     );
     const foldsUnder = Boolean(step && isUndersideFold && !step.valley && step.fold_type !== "inside_reverse");
     const undersideView = isAction
@@ -2444,7 +2626,7 @@
 
     const gxFn = (vx2x) => {
       const g = vx2x / scale2x;
-      return undersideView ? n - g : g;
+      return undersideView ? gw - g : g;
     };
     const gyFn = (vy2x) => vy2x / scale2x;
     const zPreFn = (ts) => (undersideView ? maxZPre - ts.z : ts.z);
@@ -2462,7 +2644,7 @@
     let hinge = null;
     if (hingeRaw !== null) {
       if (undersideView) {
-        hinge = [[n - hingeRaw[0][0], hingeRaw[0][1]], [n - hingeRaw[1][0], hingeRaw[1][1]]];
+        hinge = [[gw - hingeRaw[0][0], hingeRaw[0][1]], [gw - hingeRaw[1][0], hingeRaw[1][1]]];
       } else {
         hinge = hingeRaw;
       }
@@ -2622,6 +2804,7 @@
           preWindingZ: pwz,
           isMoving: false,
           isLiftedPocket: false,
+          pocketSide: 0,
           borderEdges: edgeFlags[tid],
           drawPass: 1,
           stackRank: rFl,
@@ -2634,8 +2817,8 @@
       if (step && step.fold_type === "precrease" && Array.isArray(step.crease_segments)) {
         for (let i = 0; i < step.crease_segments.length; i++) {
           const [[ax0, ay0], [bx0, by0], pol0] = step.crease_segments[i];
-          const ax = undersideView ? (n - Number(ax0)) : Number(ax0);
-          const bx = undersideView ? (n - Number(bx0)) : Number(bx0);
+          const ax = undersideView ? (gw - Number(ax0)) : Number(ax0);
+          const bx = undersideView ? (gw - Number(bx0)) : Number(bx0);
           const ay = Number(ay0);
           const by = Number(by0);
           const pol = undersideView ? (pol0 === "M" ? "V" : "M") : pol0;
@@ -2658,12 +2841,12 @@
         }
       }
       if (!Number.isFinite(fMinX)) {
-        fMinX = 0; fMaxX = n; fMinY = 0; fMaxY = n;
+        fMinX = 0; fMaxX = gw; fMinY = 0; fMaxY = gh;
       }
       const padMinX = Math.max(0.0, fMinX - 0.55);
-      const padMaxX = Math.min(n, fMaxX + 0.55);
+      const padMaxX = Math.min(gw, fMaxX + 0.55);
       const padMinY = Math.max(0.0, fMinY - 0.55);
-      const padMaxY = Math.min(n, fMaxY + 0.55);
+      const padMaxY = Math.min(gh, fMaxY + 0.55);
       return {
         tris: flatTris,
         creases3d: flatCreases,
@@ -2671,7 +2854,8 @@
         liftArrow3d: null,
         azimuthDeg: -26.0,
         elevationDeg: 38.0,
-        gridSize: n,
+        gridSize: gw,
+        gridH: gh,
         subgrid,
         foldsUnder: undersideView,
         step,
@@ -2700,7 +2884,7 @@
     const archZScale = maxReach > 1.8 ? 0.65 : 0.78;
     const baseHover = (isHingedFold && !swingsUp) ? (0.12 + maxReach * archZScale * sinT) : BASE_HOVER_3D;
 
-    let preCx = n * 0.5, preCy = n * 0.5, postCx = n * 0.5, postCy = n * 0.5, mdx = 0.0, mdy = 0.0;
+    let preCx = gw * 0.5, preCy = gh * 0.5, postCx = gw * 0.5, postCy = gh * 0.5, mdx = 0.0, mdy = 0.0;
     if (movingSet.size > 0) {
       let spx = 0, spy = 0, sqx = 0, sqy = 0, cnt = 0;
       movingSet.forEach((tid) => {
@@ -3261,6 +3445,7 @@
       const isMov = movingSet.has(tid);
       const isInnerPocket = innerPocketMov.has(tid);
       let isLifted = swingsUp && (liftedPocketSet.has(tid) || isInnerPocket);
+      let pocketSide = isLifted ? 1 : 0;
 
       const vPreG = tsPre.verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
       preV2dAll.push(vPreG);
@@ -3419,7 +3604,10 @@
         planeNormal = mcResult.outNormals[tid];
         planeOffset = mcResult.outPlaneOffsets[tid];
         rigidFaceId = mcResult.outRigidFids ? mcResult.outRigidFids[tid] : null;
-        isLifted = mcResult.outLifted ? Boolean(mcResult.outLifted[tid]) : false;
+        pocketSide = mcResult.outPocketSide
+          ? mcResult.outPocketSide[tid]
+          : (mcResult.outLifted && mcResult.outLifted[tid] ? 1 : 0);
+        isLifted = pocketSide > 0;
       }
 
       for (let k = 0; k < 3; k++) {
@@ -3441,6 +3629,7 @@
         preWindingZ,
         isMoving: isMov,
         isLiftedPocket: isLifted,
+        pocketSide,
         borderEdges: edgeFlags[tid],
         drawPass,
         stackRank,
@@ -3529,8 +3718,8 @@
           let bx = seg[1][0], by = seg[1][1];
           let pol = seg[2];
           if (undersideView) {
-            ax = n - ax;
-            bx = n - bx;
+            ax = gw - ax;
+            bx = gw - bx;
             pol = pol === "M" ? "V" : "M";
           }
           const segLen = Math.hypot(bx - ax, by - ay);
@@ -3567,19 +3756,23 @@
     if (isAction && !flipBack) {
       if (step.fold_type === "twist") {
         const cpTw = step.compound_params || {};
-        let cxTw = n * 0.5, cyTw = n * 0.5, maxZTw = 0.5;
+        let cxTw = gw * 0.5, cyTw = gh * 0.5, maxZTw = 0.5;
         if (cpTw.c0 !== undefined && cpTw.c1 !== undefined) {
           let txS = 0.5 * (Number(cpTw.c0) + Number(cpTw.c1));
           let tyS = txS;
-          const maxV = n * subgrid;
-          if (cpTw.transpose) {
+          const maxVx = gw * subgrid;
+          const maxVy = gh * subgrid;
+          const tr = Boolean(cpTw.transpose);
+          if (tr) {
             const tmp = txS;
             txS = tyS;
             tyS = tmp;
           }
-          if (cpTw.flip_x) txS = maxV - txS;
-          if (cpTw.flip_y) tyS = maxV - tyS;
-          cxTw = undersideView ? (n - txS / subgrid) : (txS / subgrid);
+          const outMaxX = tr ? maxVy : maxVx;
+          const outMaxY = tr ? maxVx : maxVy;
+          if (cpTw.flip_x) txS = outMaxX - txS;
+          if (cpTw.flip_y) tyS = outMaxY - tyS;
+          cxTw = undersideView ? (gw - txS / subgrid) : (txS / subgrid);
           cyTw = tyS / subgrid;
         } else if (mov3dPts.length > 0) {
           cxTw = mov3dPts.reduce((acc, p) => acc + p[0], 0) / mov3dPts.length;
@@ -3606,7 +3799,7 @@
         }
         const startDeg = isCw ? -140.0 : -40.0;
         const sweepDeg = isCw ? 135.0 : -135.0;
-        const radTw = Math.max(0.55, n * 0.12);
+        const radTw = Math.max(0.55, Math.min(gw, gh) * 0.12);
         motionArc3d = [];
         for (let k = 0; k <= 18; k++) {
           const ang = ((startDeg + sweepDeg * (k / 18.0)) * Math.PI) / 180.0;
@@ -3704,14 +3897,14 @@
       }
     }
     if (!Number.isFinite(minX)) {
-      minX = 0; maxX = n; minY = 0; maxY = n;
+      minX = 0; maxX = gw; minY = 0; maxY = gh;
     }
     const padMinX = Math.max(0.0, minX - 0.55);
-    const padMaxX = Math.min(n, maxX + 0.55);
+    const padMaxX = Math.min(gw, maxX + 0.55);
     const padMinY = Math.max(0.0, minY - 0.55);
-    const padMaxY = Math.min(n, maxY + 0.55);
+    const padMaxY = Math.min(gh, maxY + 0.55);
     const maxZRef = (step && step.fold_type === "cp_collapse")
-      ? Math.max(1.2, n * 0.36)
+      ? Math.max(1.2, Math.max(gw, gh) * 0.36)
       : Math.max(1.2, maxReach * 0.78 + baseHover + 0.5);
 
     return {
@@ -3721,7 +3914,8 @@
       liftArrow3d,
       azimuthDeg,
       elevationDeg,
-      gridSize: n,
+      gridSize: gw,
+      gridH: gh,
       subgrid,
       foldsUnder: undersideView,
       step,
@@ -3874,6 +4068,136 @@
     return vDot3(vSub3(p0, cam.pos), n) / denom;
   }
 
+  function tarjanSccsJS(nodes, nbrsFn) {
+    let indexCounter = 0;
+    const indices = new Map();
+    const lowlink = new Map();
+    const onStack = new Set();
+    const tarjanStack = [];
+    const sccs = [];
+
+    for (let sIdx = 0; sIdx < nodes.length; sIdx++) {
+      const start = nodes[sIdx];
+      if (indices.has(start)) continue;
+      indices.set(start, indexCounter);
+      lowlink.set(start, indexCounter);
+      indexCounter += 1;
+      onStack.add(start);
+      tarjanStack.push(start);
+      const callStack = [[start, 0, nbrsFn(start)]];
+
+      while (callStack.length > 0) {
+        const top = callStack[callStack.length - 1];
+        const v = top[0];
+        const ni = top[1];
+        const nbrs = top[2];
+        if (ni < nbrs.length) {
+          top[1] = ni + 1;
+          const w = nbrs[ni];
+          if (!indices.has(w)) {
+            indices.set(w, indexCounter);
+            lowlink.set(w, indexCounter);
+            indexCounter += 1;
+            onStack.add(w);
+            tarjanStack.push(w);
+            callStack.push([w, 0, nbrsFn(w)]);
+          } else if (onStack.has(w) && indices.get(w) < lowlink.get(v)) {
+            lowlink.set(v, indices.get(w));
+          }
+        } else {
+          callStack.pop();
+          if (callStack.length > 0) {
+            const pIdx = callStack[callStack.length - 1][0];
+            if (lowlink.get(v) < lowlink.get(pIdx)) lowlink.set(pIdx, lowlink.get(v));
+          }
+          if (lowlink.get(v) === indices.get(v)) {
+            const comp = [];
+            while (true) {
+              const w = tarjanStack.pop();
+              onStack.delete(w);
+              comp.push(w);
+              if (w === v) break;
+            }
+            comp.sort((a, b) => a - b);
+            sccs.push(comp);
+          }
+        }
+      }
+    }
+    return sccs;
+  }
+
+  function kahnOrderJS(nodes, nbrsFn, keyFn) {
+    const inDeg = new Map();
+    const outMap = new Map();
+    for (let i = 0; i < nodes.length; i++) {
+      inDeg.set(nodes[i], 0);
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const u = nodes[i];
+      const nbrs = nbrsFn(u);
+      outMap.set(u, nbrs);
+      for (let j = 0; j < nbrs.length; j++) {
+        const v = nbrs[j];
+        if (inDeg.has(v)) inDeg.set(v, inDeg.get(v) + 1);
+      }
+    }
+    const keyOf = keyFn || ((u) => u);
+    const heap = [];
+    const lessNode = (a, b) => {
+      const ka = keyOf(a), kb = keyOf(b);
+      return ka < kb || (ka === kb && a < b);
+    };
+    const heapPush = (node) => {
+      heap.push(node);
+      let idx = heap.length - 1;
+      while (idx > 0) {
+        const p = (idx - 1) >> 1;
+        if (!lessNode(node, heap[p])) break;
+        heap[idx] = heap[p];
+        idx = p;
+      }
+      heap[idx] = node;
+    };
+    const heapPop = () => {
+      const top = heap[0];
+      const last = heap.pop();
+      if (heap.length > 0) {
+        let idx = 0;
+        const half = heap.length >> 1;
+        while (idx < half) {
+          let left = (idx << 1) + 1;
+          const right = left + 1;
+          if (right < heap.length && lessNode(heap[right], heap[left])) left = right;
+          if (!lessNode(heap[left], last)) break;
+          heap[idx] = heap[left];
+          idx = left;
+        }
+        heap[idx] = last;
+      }
+      return top;
+    };
+    for (let i = 0; i < nodes.length; i++) {
+      const u = nodes[i];
+      if (inDeg.get(u) === 0) heapPush(u);
+    }
+    const res = [];
+    while (heap.length > 0) {
+      const u = heapPop();
+      res.push(u);
+      const nbrs = outMap.get(u);
+      for (let j = 0; j < nbrs.length; j++) {
+        const v = nbrs[j];
+        if (inDeg.has(v)) {
+          const nv = inDeg.get(v) - 1;
+          inDeg.set(v, nv);
+          if (nv === 0) heapPush(v);
+        }
+      }
+    }
+    return res;
+  }
+
   function sortSceneTrisJS(scene, cam) {
     const m = scene.tris.length;
     if (m === 0) return [];
@@ -3905,7 +4229,7 @@
       const camDepth = dxC * camFx + dyC * camFy + dzC * camFz;
       const euclidDist = Math.sqrt(dxC * dxC + dyC * dyC + dzC * dzC);
       let layerKey = 0.0;
-      if (tri.isLiftedPocket && (tri.drawPass === 4 || tri.drawPass === -1)) {
+      if (tri.pocketSide !== 0 && (tri.drawPass === 4 || tri.drawPass === -1)) {
         layerKey = round6(tri.stackRank);
       } else if (tri.planeNormal !== null) {
         const nrm = tri.planeNormal;
@@ -4037,6 +4361,11 @@
     }
 
     const adj = Array.from({ length: m }, () => []);
+    const edgeWeight = new Map();
+    const addEdge = (src, dst, tier, sep) => {
+      adj[src].push(dst);
+      edgeWeight.set(src * m + dst, [tier, sep]);
+    };
     if (gx0 < Infinity) {
       const invGw = 16.0 / Math.max(1e-6, gx1 - gx0);
       const invGh = 16.0 / Math.max(1e-6, gy1 - gy0);
@@ -4172,11 +4501,12 @@
                 const vsgn = camPz - 0.5 * (fzU + fzV);
                 const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
                 if (Math.abs(dn) > 1e-6) {
-                  if (dn > 0.0) adj[v].push(u);
-                  else adj[u].push(v);
+                  const sep = round6(Math.abs(dn));
+                  if (dn > 0.0) addEdge(v, u, 2, sep);
+                  else addEdge(u, v, 2, sep);
                 } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-                  if (triU.stackRank < triV.stackRank) adj[u].push(v);
-                  else adj[v].push(u);
+                  if (triU.stackRank < triV.stackRank) addEdge(u, v, 0, 0.0);
+                  else addEdge(v, u, 0, 0.0);
                 }
                 continue;
               }
@@ -4201,8 +4531,9 @@
               }
 
               if (du !== null && dv !== null && du > 0.0 && dv > 0.0 && Math.abs(du - dv) > OVERLAP_DEPTH_EPS) {
-                if (du > dv) adj[u].push(v);
-                else adj[v].push(u);
+                const sep = round6(Math.abs(du - dv));
+                if (du > dv) addEdge(u, v, 1, sep);
+                else addEdge(v, u, 1, sep);
               } else if (
                 triU.planeNormal !== null &&
                 triV.planeNormal !== null &&
@@ -4229,21 +4560,22 @@
                     : ((cu[0] - cv[0]) * nRef[0] + (cu[1] - cv[1]) * nRef[1] + (cu[2] - cv[2]) * nRef[2]);
                 const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
                 if (Math.abs(dn) > 1e-6) {
-                  if (dn > 0.0) adj[v].push(u);
-                  else adj[u].push(v);
+                  const sep = round6(Math.abs(dn));
+                  if (dn > 0.0) addEdge(v, u, 2, sep);
+                  else addEdge(u, v, 2, sep);
                 } else if (triU.drawPass !== triV.drawPass) {
-                  if (triU.drawPass < triV.drawPass) adj[u].push(v);
-                  else adj[v].push(u);
+                  if (triU.drawPass < triV.drawPass) addEdge(u, v, 0, 1.0);
+                  else addEdge(v, u, 0, 1.0);
                 } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-                  if (triU.stackRank < triV.stackRank) adj[u].push(v);
-                  else adj[v].push(u);
+                  if (triU.stackRank < triV.stackRank) addEdge(u, v, 0, 0.0);
+                  else addEdge(v, u, 0, 0.0);
                 }
               } else if (triU.drawPass !== triV.drawPass) {
-                if (triU.drawPass < triV.drawPass) adj[u].push(v);
-                else adj[v].push(u);
+                if (triU.drawPass < triV.drawPass) addEdge(u, v, 0, 1.0);
+                else addEdge(v, u, 0, 1.0);
               } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-                if (triU.stackRank < triV.stackRank) adj[u].push(v);
-                else adj[v].push(u);
+                if (triU.stackRank < triV.stackRank) addEdge(u, v, 0, 0.0);
+                else addEdge(v, u, 0, 0.0);
               }
             }
           }
@@ -4255,209 +4587,41 @@
       if (adj[i].length > 1) adj[i].sort((a, b) => a - b);
     }
 
-    let indexCounter = 0;
-    const indices = new Int32Array(m).fill(-1);
-    const lowlink = new Int32Array(m);
-    const onStack = new Uint8Array(m);
-    const tarjanStack = [];
-    const sccs = [];
-
-    for (let start = 0; start < m; start++) {
-      if (indices[start] !== -1) continue;
-      const callStack = [[start, 0]];
-      indices[start] = indexCounter;
-      lowlink[start] = indexCounter;
-      indexCounter += 1;
-      onStack[start] = 1;
-      tarjanStack.push(start);
-
-      while (callStack.length > 0) {
-        const top = callStack[callStack.length - 1];
-        const v = top[0];
-        const ni = top[1];
-        const nbrs = adj[v];
-        if (ni < nbrs.length) {
-          top[1] = ni + 1;
-          const w = nbrs[ni];
-          if (indices[w] === -1) {
-            indices[w] = indexCounter;
-            lowlink[w] = indexCounter;
-            indexCounter += 1;
-            onStack[w] = 1;
-            tarjanStack.push(w);
-            callStack.push([w, 0]);
-          } else if (onStack[w] && indices[w] < lowlink[v]) {
-            lowlink[v] = indices[w];
-          }
-        } else {
-          callStack.pop();
-          if (callStack.length > 0) {
-            const pIdx = callStack[callStack.length - 1][0];
-            if (lowlink[v] < lowlink[pIdx]) lowlink[pIdx] = lowlink[v];
-          }
-          if (lowlink[v] === indices[v]) {
-            const comp = [];
-            while (true) {
-              const w = tarjanStack.pop();
-              onStack[w] = 0;
-              comp.push(w);
-              if (w === v) break;
-            }
-            comp.sort((a, b) => a - b);
-            sccs.push(comp);
-          }
-        }
-      }
-    }
+    const allNodes = Array.from({ length: m }, (_, i) => i);
+    const sccs = tarjanSccsJS(allNodes, (u) => adj[u]);
 
     const orderCyclicSccJS = (comp) => {
       const cset = new Set(comp);
       const intEdges = [];
       for (let ui = 0; ui < comp.length; ui++) {
         const u = comp[ui];
-        const su = rawItems[u].screenPts;
-        const tu = rawItems[u].tri;
         const nbrs = adj[u];
         for (let vi = 0; vi < nbrs.length; vi++) {
           const v = nbrs[vi];
           if (!cset.has(v)) continue;
-          const ov = triOverlapCentroid2DJS(su, rawItems[v].screenPts);
-          let w = 1e6;
-          if (ov !== null) {
-            const du = rayDepthAtScreenPtJS(tu, ov[0], ov[1], cam);
-            const dv = rayDepthAtScreenPtJS(rawItems[v].tri, ov[0], ov[1], cam);
-            if (du !== null && dv !== null && du > 0.0 && dv > 0.0 && du - dv > OVERLAP_DEPTH_EPS) {
-              w = round6(du - dv);
-            }
-          }
-          intEdges.push([w, u, v]);
+          const [tier, sep] = edgeWeight.get(u * m + v);
+          intEdges.push([tier, sep, u, v]);
         }
       }
       const dropped = new Set();
-      const maxPeel = Math.min(intEdges.length, 128);
-      for (let stepIdx = 0; stepIdx <= maxPeel; stepIdx++) {
-        const subIdx = new Map();
-        const subLow = new Map();
-        const subOn = new Set();
-        const subStack = [];
-        const subSccs = [];
-        let subCnt = 0;
-        for (let si = 0; si < comp.length; si++) {
-          const stNode = comp[si];
-          if (subIdx.has(stNode)) continue;
-          subIdx.set(stNode, subCnt);
-          subLow.set(stNode, subCnt);
-          subCnt += 1;
-          subOn.add(stNode);
-          subStack.push(stNode);
-          const initNbrs = [];
-          for (let ni = 0; ni < adj[stNode].length; ni++) {
-            const nx = adj[stNode][ni];
-            if (cset.has(nx) && !dropped.has(stNode * m + nx)) initNbrs.push(nx);
-          }
-          const cs = [[stNode, 0, initNbrs]];
-          while (cs.length > 0) {
-            const top = cs[cs.length - 1];
-            const vn = top[0];
-            const ni = top[1];
-            const nbrs = top[2];
-            if (ni < nbrs.length) {
-              top[1] = ni + 1;
-              const wn = nbrs[ni];
-              if (!subIdx.has(wn)) {
-                subIdx.set(wn, subCnt);
-                subLow.set(wn, subCnt);
-                subCnt += 1;
-                subOn.add(wn);
-                subStack.push(wn);
-                const wNbrs = [];
-                for (let wi = 0; wi < adj[wn].length; wi++) {
-                  const nx = adj[wn][wi];
-                  if (cset.has(nx) && !dropped.has(wn * m + nx)) wNbrs.push(nx);
-                }
-                cs.push([wn, 0, wNbrs]);
-              } else if (subOn.has(wn) && subIdx.get(wn) < subLow.get(vn)) {
-                subLow.set(vn, subIdx.get(wn));
-              }
-            } else {
-              cs.pop();
-              if (cs.length > 0) {
-                const pv = cs[cs.length - 1][0];
-                if (subLow.get(vn) < subLow.get(pv)) subLow.set(pv, subLow.get(vn));
-              }
-              if (subLow.get(vn) === subIdx.get(vn)) {
-                const scNodes = [];
-                while (true) {
-                  const wn = subStack.pop();
-                  subOn.delete(wn);
-                  scNodes.push(wn);
-                  if (wn === vn) break;
-                }
-                subSccs.push(scNodes);
-              }
-            }
-          }
+      const maxPeel = Math.min(intEdges.length, SCC_MAX_PEEL_EDGES);
+      const filteredNbrs = (u) => {
+        const out = [];
+        const nbrs = adj[u];
+        for (let ni = 0; ni < nbrs.length; ni++) {
+          const nx = nbrs[ni];
+          if (cset.has(nx) && !dropped.has(u * m + nx)) out.push(nx);
         }
+        return out;
+      };
+      for (let stepIdx = 0; stepIdx <= maxPeel; stepIdx++) {
+        const subSccs = tarjanSccsJS(comp, filteredNbrs);
         const cyclicSets = [];
         for (let si = 0; si < subSccs.length; si++) {
           if (subSccs[si].length > 1) cyclicSets.push(new Set(subSccs[si]));
         }
         if (cyclicSets.length === 0) {
-          const locIn = new Map();
-          for (let i = 0; i < comp.length; i++) locIn.set(comp[i], 0);
-          for (let i = 0; i < comp.length; i++) {
-            const u = comp[i];
-            for (let vi = 0; vi < adj[u].length; vi++) {
-              const v = adj[u][vi];
-              if (cset.has(v) && !dropped.has(u * m + v)) locIn.set(v, locIn.get(v) + 1);
-            }
-          }
-          const locH = [];
-          const locPush = (node) => {
-            locH.push(node);
-            let idx = locH.length - 1;
-            while (idx > 0) {
-              const pIdx = (idx - 1) >> 1;
-              if (locH[pIdx] <= node) break;
-              locH[idx] = locH[pIdx];
-              idx = pIdx;
-            }
-            locH[idx] = node;
-          };
-          const locPop = () => {
-            const top = locH[0];
-            const last = locH.pop();
-            if (locH.length > 0) {
-              let idx = 0;
-              const half = locH.length >> 1;
-              while (idx < half) {
-                let left = (idx << 1) + 1;
-                const right = left + 1;
-                if (right < locH.length && locH[right] < locH[left]) left = right;
-                if (last <= locH[left]) break;
-                locH[idx] = locH[left];
-                idx = left;
-              }
-              locH[idx] = last;
-            }
-            return top;
-          };
-          for (let i = 0; i < comp.length; i++) {
-            if (locIn.get(comp[i]) === 0) locPush(comp[i]);
-          }
-          const res = [];
-          while (locH.length > 0) {
-            const u = locPop();
-            res.push(u);
-            for (let vi = 0; vi < adj[u].length; vi++) {
-              const v = adj[u][vi];
-              if (cset.has(v) && !dropped.has(u * m + v)) {
-                const nv = locIn.get(v) - 1;
-                locIn.set(v, nv);
-                if (nv === 0) locPush(v);
-              }
-            }
-          }
+          const res = kahnOrderJS(comp, filteredNbrs, null);
           return res.length === comp.length ? res : comp;
         }
         const subCompOf = new Map();
@@ -4467,22 +4631,25 @@
         let bestEdge = null;
         for (let ei = 0; ei < intEdges.length; ei++) {
           const cand = intEdges[ei];
-          const w = cand[0], u = cand[1], v = cand[2];
+          const tier = cand[0], sep = cand[1], u = cand[2], v = cand[3];
           if (dropped.has(u * m + v)) continue;
           const cu = subCompOf.has(u) ? subCompOf.get(u) : -1;
           const cv = subCompOf.has(v) ? subCompOf.get(v) : -2;
           if (cu >= 0 && cu === cv) {
             if (
               bestEdge === null ||
-              w < bestEdge[0] ||
-              (w === bestEdge[0] && (u < bestEdge[1] || (u === bestEdge[1] && v < bestEdge[2])))
+              tier < bestEdge[0] ||
+              (tier === bestEdge[0] && (
+                sep < bestEdge[1] ||
+                (sep === bestEdge[1] && (u < bestEdge[2] || (u === bestEdge[2] && v < bestEdge[3])))
+              ))
             ) {
               bestEdge = cand;
             }
           }
         }
         if (bestEdge === null) break;
-        dropped.add(bestEdge[1] * m + bestEdge[2]);
+        dropped.add(bestEdge[2] * m + bestEdge[3]);
       }
       return comp;
     };
@@ -4502,7 +4669,6 @@
       }
     }
     const dagAdj = Array.from({ length: numScc }, () => []);
-    const inDeg = new Int32Array(numScc);
     const seenMark = new Int32Array(numScc).fill(-1);
     for (let cid = 0; cid < numScc; cid++) {
       const comp = sccs[cid];
@@ -4514,61 +4680,18 @@
           if (cw !== cid && seenMark[cw] !== cid) {
             seenMark[cw] = cid;
             outList.push(cw);
-            inDeg[cw] += 1;
           }
         }
       }
     }
-    const heap = [];
-    const heapPush = (cid) => {
-      heap.push(cid);
-      let idx = heap.length - 1;
-      const key = compKey[cid];
-      while (idx > 0) {
-        const p = (idx - 1) >> 1;
-        if (compKey[heap[p]] <= key) break;
-        heap[idx] = heap[p];
-        idx = p;
-      }
-      heap[idx] = cid;
-    };
-    const heapPop = () => {
-      const top = heap[0];
-      const last = heap.pop();
-      if (heap.length > 0) {
-        let idx = 0;
-        const len = heap.length;
-        const key = compKey[last];
-        while (true) {
-          let best = idx;
-          const l = idx * 2 + 1;
-          const r = l + 1;
-          if (l < len && compKey[heap[l]] < key) best = l;
-          if (r < len && compKey[heap[r]] < (best === idx ? key : compKey[heap[best]])) best = r;
-          if (best === idx) break;
-          heap[idx] = heap[best];
-          idx = best;
-        }
-        heap[idx] = last;
-      }
-      return top;
-    };
-    for (let cid = 0; cid < numScc; cid++) {
-      if (inDeg[cid] === 0) heapPush(cid);
-    }
+    const sccNodes = Array.from({ length: numScc }, (_, i) => i);
+    const orderedCids = kahnOrderJS(sccNodes, (cid) => dagAdj[cid], (cid) => compKey[cid]);
     const result = new Array(m);
     let outIdx = 0;
-    while (heap.length > 0) {
-      const cid = heapPop();
-      const comp = sccs[cid];
+    for (let oi = 0; oi < orderedCids.length; oi++) {
+      const comp = sccs[orderedCids[oi]];
       for (let cIdx = 0; cIdx < comp.length; cIdx++) {
         result[outIdx++] = rawItems[comp[cIdx]];
-      }
-      const outList = dagAdj[cid];
-      for (let k = 0; k < outList.length; k++) {
-        const nxt = outList[k];
-        inDeg[nxt] -= 1;
-        if (inDeg[nxt] === 0) heapPush(nxt);
       }
     }
     return result;
@@ -5799,8 +5922,21 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
   }
 
   function applyGenerationPayload(payload, mode) {
-    state.design = payload.design;
-    inputSeed.value = String(payload.design.seed);
+    const d = payload.design;
+    state.design = d;
+    inputSeed.value = String(d.seed);
+
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
+    const tw = d.target_w || d.target_size;
+    const th = d.target_h || d.target_size;
+    const canvasWrap = imgUnfoldedMain ? imgUnfoldedMain.closest(".puzzle-canvas-wrap") : null;
+    if (canvasWrap) {
+      canvasWrap.style.aspectRatio = `${gw} / ${gh}`;
+      canvasWrap.style.maxWidth = gh > gw ? `${Math.round(600 * (gw / gh))}px` : "600px";
+    }
+    if (imgGoalFront) imgGoalFront.style.aspectRatio = `${tw} / ${th}`;
+    if (divGoalBack) divGoalBack.style.aspectRatio = `${tw} / ${th}`;
 
     // Update unfolded + goal + print previews
     imgUnfoldedMain.src = payload.previews.unfolded_grid;
@@ -5880,6 +6016,14 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     cleanImg.src = payload.previews.unfolded_clean;
   }
 
+  function parseGridSelection() {
+    const parts = selectGrid.value.split(",").map(Number);
+    if (parts.length === 4) {
+      return { gridW: parts[0], gridH: parts[1], targetW: parts[2], targetH: parts[3] };
+    }
+    return { gridW: parts[0], gridH: parts[0], targetW: parts[1], targetH: parts[1] };
+  }
+
   async function generatePuzzle() {
     if (state.busy) return;
     const token = ++state.activeGenToken;
@@ -5894,7 +6038,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     }
 
     try {
-      const [gridN, targetM] = selectGrid.value.split(",").map(Number);
+      const { gridW, gridH, targetW, targetH } = parseGridSelection();
 
       if (mode === "wasm") {
         await ensureWasmReady();
@@ -5913,8 +6057,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         const params = {
           title: inputTitle.value || "FoldingPuzzle",
           difficulty: state.difficulty,
-          grid_size: gridN,
-          target_size: targetM,
+          grid_size: gridW,
+          grid_h: gridH,
+          target_size: targetW,
+          target_h: targetH,
           seed: inputSeed.value.trim(),
           allow_diagonal: chkDiagonal.checked ? "true" : "false",
           allow_advanced: chkAdvanced.checked ? "true" : "false",
@@ -5955,8 +6101,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         const tileMarksBool = chkTileMarks ? Boolean(chkTileMarks.checked) : true;
         fd.append("title", inputTitle.value || "FoldingPuzzle");
         fd.append("difficulty", state.difficulty);
-        fd.append("grid_size", String(gridN));
-        fd.append("target_size", String(targetM));
+        fd.append("grid_size", String(gridW));
+        fd.append("grid_h", String(gridH));
+        fd.append("target_size", String(targetW));
+        fd.append("target_h", String(targetH));
         fd.append("seed", inputSeed.value.trim());
         fd.append("allow_diagonal", chkDiagonal.checked ? "true" : "false");
         fd.append("allow_advanced", chkAdvanced.checked ? "true" : "false");
@@ -6058,7 +6206,15 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     svgHints.innerHTML = "";
     const d = state.design;
     if (!d) return;
-    const scale = 800 / (2 * d.grid_size * (d.subgrid || 1)); // 2x coords -> 0..800 viewBox
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
+    const sub = d.subgrid || 1;
+    const unit = 800 / Math.max(gw, gh);
+    const vw = Math.round(gw * unit);
+    const vh = Math.round(gh * unit);
+    svgHints.setAttribute("viewBox", `0 0 ${vw} ${vh}`);
+    const scaleX = vw / (2 * gw * sub);
+    const scaleY = vh / (2 * gh * sub);
 
     if (chkHintClues.checked) {
       // Every shared edge between a front-picture triangle and a back-solid triangle MUST be a crease!
@@ -6088,10 +6244,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
           const [t1, t2] = tris;
           if ((frontSet.has(t1) && backSet.has(t2)) || (frontSet.has(t2) && backSet.has(t1))) {
             const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-            line.setAttribute("x1", String(a[0] * scale));
-            line.setAttribute("y1", String(a[1] * scale));
-            line.setAttribute("x2", String(b[0] * scale));
-            line.setAttribute("y2", String(b[1] * scale));
+            line.setAttribute("x1", String(a[0] * scaleX));
+            line.setAttribute("y1", String(a[1] * scaleY));
+            line.setAttribute("x2", String(b[0] * scaleX));
+            line.setAttribute("y2", String(b[1] * scaleY));
             line.setAttribute("stroke", "#F59E0B");
             line.setAttribute("stroke-width", "7");
             line.setAttribute("stroke-linecap", "round");
@@ -6102,7 +6258,8 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     }
 
     if (chkHintAll.checked && d.steps.length > 0) {
-      const gScale = 800 / d.grid_size;
+      const gScaleX = vw / gw;
+      const gScaleY = vh / gh;
       // Show initial sheet creases to get started
       d.steps.slice(0, 3).forEach((st, idx) => {
         const sv = stepVisuals(st);
@@ -6112,10 +6269,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
             : [{ p0: st.crease_line[0], p1: st.crease_line[1], pol: st.valley ? "V" : "M" }];
         segs.forEach((seg) => {
           const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-          line.setAttribute("x1", String(seg.p0[0] * gScale));
-          line.setAttribute("y1", String(seg.p0[1] * gScale));
-          line.setAttribute("x2", String(seg.p1[0] * gScale));
-          line.setAttribute("y2", String(seg.p1[1] * gScale));
+          line.setAttribute("x1", String(seg.p0[0] * gScaleX));
+          line.setAttribute("y1", String(seg.p0[1] * gScaleY));
+          line.setAttribute("x2", String(seg.p1[0] * gScaleX));
+          line.setAttribute("y2", String(seg.p1[1] * gScaleY));
           const segStroke =
             st.fold_type === "cp_collapse" && st.crease_segments && st.crease_segments.length > 0
               ? seg.pol === "V"
@@ -6272,11 +6429,16 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
   }
 
   function renderSimulatorCanvas3D(ctx, W, H, d, img) {
-    const n = d.grid_size;
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
+    const tw = d.target_w || d.target_size;
+    const th = d.target_h || d.target_size;
     const subgrid = Math.max(1, d.subgrid || 1);
-    const simN = n * subgrid;
+    const simW = gw * subgrid;
+    const simH = gh * subgrid;
     const srcImg = getDownsampledImgJS(img, Math.max(W, H));
-    const imgUnit2x = srcImg.width / (2 * simN);
+    const imgUnit2xX = (srcImg.naturalWidth || srcImg.width) / (2 * simW);
+    const imgUnit2xY = (srcImg.naturalHeight || srcImg.height) / (2 * simH);
 
     let scene;
     if (
@@ -6307,20 +6469,25 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     // Background + perspective tabletop grid
     ctx.fillStyle = "#F8FAFC";
     ctx.fillRect(0, 0, W, H);
-    const tQuad = [proj([0, 0, 0]), proj([n, 0, 0]), proj([n, n, 0]), proj([0, n, 0])];
+    const tQuad = [proj([0, 0, 0]), proj([gw, 0, 0]), proj([gw, gh, 0]), proj([0, gh, 0])];
     ctx.beginPath();
     ctx.moveTo(tQuad[0][0], tQuad[0][1]);
     for (let k = 1; k < 4; k++) ctx.lineTo(tQuad[k][0], tQuad[k][1]);
     ctx.closePath();
     ctx.fillStyle = "#F1F5F9";
     ctx.fill();
-    for (let k = 0; k <= n; k++) {
-      const isB = k === 0 || k === n;
+    for (let k = 0; k <= gw; k++) {
+      const isB = k === 0 || k === gw;
       ctx.strokeStyle = isB ? "#BAC6D6" : "#DCE4EE";
       ctx.lineWidth = isB ? 1.8 : 1;
-      const a = proj([k, 0, 0]), b = proj([k, n, 0]);
+      const a = proj([k, 0, 0]), b = proj([k, gh, 0]);
       ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
-      const c = proj([0, k, 0]), dd = proj([n, k, 0]);
+    }
+    for (let k = 0; k <= gh; k++) {
+      const isB = k === 0 || k === gh;
+      ctx.strokeStyle = isB ? "#BAC6D6" : "#DCE4EE";
+      ctx.lineWidth = isB ? 1.8 : 1;
+      const c = proj([0, k, 0]), dd = proj([gw, k, 0]);
       ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.lineTo(dd[0], dd[1]); ctx.stroke();
     }
 
@@ -6456,7 +6623,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         ctx.closePath();
         ctx.clip();
 
-        const srcTri = tri.uv2x.map(([ux, uy]) => [ux * imgUnit2x, uy * imgUnit2x]);
+        const srcTri = tri.uv2x.map(([ux, uy]) => [ux * imgUnit2xX, uy * imgUnit2xY]);
         const [ta, tb, tc, td, te, tf] = solveAffine(srcTri, dstTri);
         ctx.setTransform(ta, tb, tc, td, te, tf);
         ctx.drawImage(srcImg, 0, 0);
@@ -6504,7 +6671,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       const spts = [dstTri[0], dstTri[1], dstTri[2]];
       const be = tri.borderEdges;
       if (be[0] || be[1] || be[2]) {
-        ctx.strokeStyle = (tri.isMoving || tri.isLiftedPocket) ? "rgba(51, 65, 85, 0.65)" : "rgba(71, 85, 105, 0.45)";
+        ctx.strokeStyle = (tri.isMoving || tri.pocketSide !== 0) ? "rgba(51, 65, 85, 0.65)" : "rgba(71, 85, 105, 0.45)";
         ctx.lineWidth = 1;
         ctx.beginPath();
         for (let k = 0; k < 3; k++) {
@@ -6553,7 +6720,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     const viewMode = scene.foldsUnder ? "3D UNDERSIDE" : "3D VIEW";
     const stepTag = scene.step
       ? `STEP ${scene.step.step_index} (${scene.stepVis.tag})`
-      : `SOLVED (${d.target_size}×${d.target_size})`;
+      : `SOLVED (${tw}×${th})`;
     ctx.fillText(`${viewMode} • ${stepTag} • ${Math.round(scene.t * 100)}%`, 20, 26);
     ctx.restore();
   }
@@ -6575,27 +6742,39 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     }
 
     const pad = 44;
-    const boardPx = W - 2 * pad;
-    const n = d.grid_size;
+    const gw = d.grid_w || d.grid_size;
+    const gh = d.grid_h || d.grid_size;
+    const tw = d.target_w || d.target_size;
+    const th = d.target_h || d.target_size;
     const sub = d.subgrid || 1;
-    const simN = n * sub;
-    const unit2x = boardPx / (2 * simN);
-    const imgUnit2x = img.width / (2 * simN);
+    const simW = gw * sub;
+    const simH = gh * sub;
+    const cellPx = Math.min((W - 2 * pad) / gw, (H - 2 * pad) / gh);
+    const boardW = cellPx * gw;
+    const boardH = cellPx * gh;
+    const offX = (W - boardW) / 2;
+    const offY = (H - boardH) / 2;
+    const unit2x = cellPx / (2 * sub);
+    const imgUnit2xX = (img.naturalWidth || img.width) / (2 * simW);
+    const imgUnit2xY = (img.naturalHeight || img.height) / (2 * simH);
 
     // Background reference grid
     ctx.fillStyle = "#F8FAFC";
     ctx.fillRect(0, 0, W, H);
     ctx.strokeStyle = "#E2E8F0";
     ctx.lineWidth = 1;
-    for (let k = 0; k <= n; k++) {
-      const p = pad + (k * boardPx) / n;
+    for (let k = 0; k <= gw; k++) {
+      const x = offX + k * cellPx;
       ctx.beginPath();
-      ctx.moveTo(p, pad);
-      ctx.lineTo(p, pad + boardPx);
+      ctx.moveTo(x, offY);
+      ctx.lineTo(x, offY + boardH);
       ctx.stroke();
+    }
+    for (let k = 0; k <= gh; k++) {
+      const y = offY + k * cellPx;
       ctx.beginPath();
-      ctx.moveTo(pad, p);
-      ctx.lineTo(pad + boardPx, p);
+      ctx.moveTo(offX, y);
+      ctx.lineTo(offX + boardW, y);
       ctx.stroke();
     }
 
@@ -6606,12 +6785,12 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
 
     // Sort triangles from back-to-front relative to viewer
     // Normal view (Front): draw z ascending (0 -> max), top is highest z, Side A visible when nz == +1
-    // Flipped view (Reverse): mirror X across sheet center (2*n - x) and draw z descending (max -> 0), Side A visible when nz == -1!
+    // Flipped view (Reverse): mirror X across sheet center (2*W - x) and draw z descending (max -> 0), Side A visible when nz == -1!
     const ordered = [...stepStates].sort((a, b) => (state.flipBack ? b.z - a.z : a.z - b.z));
 
     const mapVertCanvas = ([vx, vy]) => {
-      const mx = state.flipBack ? 2 * simN - vx : vx;
-      return [pad + mx * unit2x, pad + vy * unit2x];
+      const mx = state.flipBack ? 2 * simW - vx : vx;
+      return [offX + mx * unit2x, offY + vy * unit2x];
     };
 
     const nextStep = state.simStep < gSteps.length ? gSteps[state.simStep] : null;
@@ -6631,7 +6810,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
 
       const sideAUp = state.flipBack ? ts.nz === -1 : ts.nz === 1;
       if (sideAUp) {
-        const srcTri = step0[ts.tri_id].verts_2x.map(([ux, uy]) => [ux * imgUnit2x, uy * imgUnit2x]);
+        const srcTri = step0[ts.tri_id].verts_2x.map(([ux, uy]) => [ux * imgUnit2xX, uy * imgUnit2xY]);
         const [ta, tb, tc, td, te, tf] = solveAffine(srcTri, dstTri);
         ctx.setTransform(ta, tb, tc, td, te, tf);
         ctx.drawImage(img, 0, 0);
@@ -6795,10 +6974,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
           ctx.save();
           ctx.lineCap = "round";
           nextStep.hidden_edges.forEach(([p0, p1]) => {
-            const hx0 = pad + (p0[0] * boardPx) / n;
-            const hy0 = pad + (p0[1] * boardPx) / n;
-            const hx1 = pad + (p1[0] * boardPx) / n;
-            const hy1 = pad + (p1[1] * boardPx) / n;
+            const hx0 = offX + p0[0] * cellPx;
+            const hy0 = offY + p0[1] * cellPx;
+            const hx1 = offX + p1[0] * cellPx;
+            const hy1 = offY + p1[1] * cellPx;
             ctx.beginPath();
             ctx.moveTo(hx0, hy0);
             ctx.lineTo(hx1, hy1);
@@ -6821,9 +7000,9 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
             pkt.slots.forEach((triPts) => {
               if (!triPts || triPts.length < 3) return;
               ctx.beginPath();
-              ctx.moveTo(pad + (triPts[0][0] * boardPx) / n, pad + (triPts[0][1] * boardPx) / n);
-              ctx.lineTo(pad + (triPts[1][0] * boardPx) / n, pad + (triPts[1][1] * boardPx) / n);
-              ctx.lineTo(pad + (triPts[2][0] * boardPx) / n, pad + (triPts[2][1] * boardPx) / n);
+              ctx.moveTo(offX + triPts[0][0] * cellPx, offY + triPts[0][1] * cellPx);
+              ctx.lineTo(offX + triPts[1][0] * cellPx, offY + triPts[1][1] * cellPx);
+              ctx.lineTo(offX + triPts[2][0] * cellPx, offY + triPts[2][1] * cellPx);
               ctx.closePath();
               ctx.fill();
             });
@@ -6836,10 +7015,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
             ctx.lineCap = "round";
             ctx.setLineDash([3, 7]);
             pktLines.forEach(([p0, p1]) => {
-              const px0 = pad + (p0[0] * boardPx) / n;
-              const py0 = pad + (p0[1] * boardPx) / n;
-              const px1 = pad + (p1[0] * boardPx) / n;
-              const py1 = pad + (p1[1] * boardPx) / n;
+              const px0 = offX + p0[0] * cellPx;
+              const py0 = offY + p0[1] * cellPx;
+              const px1 = offX + p1[0] * cellPx;
+              const py1 = offY + p1[1] * cellPx;
               ctx.beginPath();
               ctx.moveTo(px0, py0);
               ctx.lineTo(px1, py1);
@@ -6861,10 +7040,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
         const isMvColored = ["cp_collapse", "precrease", "weave_tuck", "miter_squash"].includes(nextStep.fold_type);
 
         segs.forEach((seg, sIdx) => {
-          const x0 = pad + (seg.p0[0] * boardPx) / n;
-          const y0 = pad + (seg.p0[1] * boardPx) / n;
-          const x1 = pad + (seg.p1[0] * boardPx) / n;
-          const y1 = pad + (seg.p1[1] * boardPx) / n;
+          const x0 = offX + seg.p0[0] * cellPx;
+          const y0 = offY + seg.p0[1] * cellPx;
+          const x1 = offX + seg.p1[0] * cellPx;
+          const y1 = offY + seg.p1[1] * cellPx;
           const dash =
             nextStep.crease_segments && nextStep.crease_segments.length > 0
               ? seg.pol === "V"
@@ -6897,7 +7076,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     const viewLabel = state.flipBack ? "REVERSE VIEW (FLIPPED)" : "FRONT VIEW";
     const stepLabel =
       state.simStep === gSteps.length
-        ? `SOLVED (${d.target_size}×${d.target_size}) • ${viewLabel}`
+        ? `SOLVED (${tw}×${th}) • ${viewLabel}`
         : `STEP ${state.simStep} OF ${gSteps.length} • ${viewLabel}`;
     ctx.fillText(stepLabel, pad, 26);
     ctx.restore();
@@ -6906,6 +7085,8 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
   function buildStepList() {
     const d = state.design;
     if (!d) return;
+    const tw = d.target_w || d.target_size;
+    const th = d.target_h || d.target_size;
     const gSteps = getGuideSteps(d);
     rangeSimStep.max = String(gSteps.length);
     rangeSimStep.value = String(state.simStep);
@@ -6933,7 +7114,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     doneBtn.type = "button";
     doneBtn.className = "step-item" + (state.simStep === gSteps.length ? " active" : "");
     doneBtn.innerHTML = `
-      <span class="step-badge done">COMPLETED ${d.target_size}×${d.target_size} SQUARE</span>
+      <span class="step-badge done">COMPLETED ${tw}×${th} ${tw === th ? "SQUARE" : "RECTANGLE"}</span>
       <span class="step-desc">Picture reassembled on Front; solid dark squares on Reverse!</span>
     `;
     doneBtn.addEventListener("click", () => {
@@ -6996,8 +7177,8 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
   }
 
   function syncHalfGridAvailability() {
-    const [gridN] = selectGrid.value.split(",").map(Number);
-    const supported = gridN <= 8;
+    const { gridW, gridH } = parseGridSelection();
+    const supported = Math.max(gridW, gridH) <= 8;
     chkHalfGrid.disabled = !supported;
     if (!supported) {
       chkHalfGrid.checked = false;

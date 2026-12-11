@@ -72,7 +72,7 @@
             />
             <div class="dropzone-copy">
               <strong id="source-name">Upload your own image</strong>
-              <small>Drop PNG, JPG, or WebP — auto center-crops to square</small>
+              <small>Drop PNG, JPG, or WebP — auto center-crops to target aspect</small>
             </div>
             <input id="file-input" type="file" accept="image/*" hidden />
           </label>
@@ -108,6 +108,11 @@
                 <option value="8,3">8×8 → 3×3 (Twist Ready)</option>
                 <option value="10,4">10×10 → 4×4 (Grand)</option>
                 <option value="10,5">10×10 → 5×5 (Large)</option>
+                <option value="8,6,4,3">8×6 → 4×3 (4:3 Landscape)</option>
+                <option value="6,8,3,4">6×8 → 3×4 (3:4 Portrait)</option>
+                <option value="10,6,5,3">10×6 → 5×3 (5:3 Wide)</option>
+                <option value="8,8,6,4">8×8 → 6×4 (Square → 3:2)</option>
+                <option value="8,8,4,6">8×8 → 4×6 (Square → 2:3)</option>
               </select>
             </div>
             <div class="field">

@@ -61,19 +61,24 @@ _VEC_ANGLE_DEG: Dict[Tuple[int, int], int] = {
 
 
 _D4_FE_CACHE: Dict[
-    Tuple[int, Tuple[Tuple[Tuple[float, float], Tuple[float, float]], ...], bool, bool, bool],
+    Tuple[int, int, Tuple[Tuple[Tuple[float, float], Tuple[float, float]], ...], bool, bool, bool],
     FrozenSet[int],
 ] = {}
 
 
 @dataclass(frozen=True)
 class CreasePattern:
-    """Topological specification of folded mesh edges on an N x N Coxeter grid."""
+    """Topological specification of folded mesh edges on a W x H Coxeter grid."""
 
     grid_size: int
     folded_edges: FrozenSet[int]
     mv_assignment: Dict[int, str] = field(default_factory=dict)
     name: str = "custom"
+    grid_h: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.grid_h is None:
+            object.__setattr__(self, "grid_h", self.grid_size)
 
 
 @dataclass
@@ -179,7 +184,8 @@ def extract_mv_assignment(
 
 def check_kawasaki(topo: SheetTopology, folded_edges: FrozenSet[int]) -> bool:
     """Verify Kawasaki's flat-foldability theorem at every interior crease vertex."""
-    g2 = 2 * topo.grid_size
+    g2x = 2 * topo.grid_w
+    g2y = 2 * topo.grid_h
     vert_angles: Dict[Tuple[int, int], List[int]] = defaultdict(list)
     for eid in folded_edges:
         t1, _ = topo.edges[eid]
@@ -191,9 +197,9 @@ def check_kawasaki(topo: SheetTopology, folded_edges: FrozenSet[int]) -> bool:
         ang_ba = _VEC_ANGLE_DEG.get((-ux, -uy))
         if ang_ab is None or ang_ba is None:
             return False
-        if 0 < pa[0] < g2 and 0 < pa[1] < g2:
+        if 0 < pa[0] < g2x and 0 < pa[1] < g2y:
             vert_angles[pa].append(ang_ab)
-        if 0 < pb[0] < g2 and 0 < pb[1] < g2:
+        if 0 < pb[0] < g2x and 0 < pb[1] < g2y:
             vert_angles[pb].append(ang_ba)
 
     for angles in vert_angles.values():
@@ -209,7 +215,8 @@ def check_kawasaki(topo: SheetTopology, folded_edges: FrozenSet[int]) -> bool:
 
 def check_maekawa(topo: SheetTopology, mv_assignment: Dict[int, str]) -> bool:
     """Verify Maekawa-Justin's theorem (`|M - V| == 2`) at every interior crease vertex."""
-    g2 = 2 * topo.grid_size
+    g2x = 2 * topo.grid_w
+    g2y = 2 * topo.grid_h
     vert_counts: Dict[Tuple[int, int], List[int]] = defaultdict(lambda: [0, 0])  # [M, V]
     for eid, pol in mv_assignment.items():
         if pol not in ("M", "V"):
@@ -219,9 +226,9 @@ def check_maekawa(topo: SheetTopology, mv_assignment: Dict[int, str]) -> bool:
         pa = topo.init_verts_2x[t1][ia]
         pb = topo.init_verts_2x[t1][ib]
         slot = 0 if pol == "M" else 1
-        if 0 < pa[0] < g2 and 0 < pa[1] < g2:
+        if 0 < pa[0] < g2x and 0 < pa[1] < g2y:
             vert_counts[pa][slot] += 1
-        if 0 < pb[0] < g2 and 0 < pb[1] < g2:
+        if 0 < pb[0] < g2x and 0 < pb[1] < g2y:
             vert_counts[pb][slot] += 1
 
     for mc, vc in vert_counts.values():
@@ -234,7 +241,8 @@ def count_crease_vertices(
     topo: SheetTopology, folded_edges: FrozenSet[int]
 ) -> Tuple[int, int]:
     """Return `(compound_vertices, non_orthogonal_vertices)` for interior vertices."""
-    g2 = 2 * topo.grid_size
+    g2x = 2 * topo.grid_w
+    g2y = 2 * topo.grid_h
     vert_dirs: Dict[Tuple[int, int], Set[Tuple[int, int]]] = defaultdict(set)
     for eid in folded_edges:
         t1, _ = topo.edges[eid]
@@ -242,9 +250,9 @@ def count_crease_vertices(
         pa = topo.init_verts_2x[t1][ia]
         pb = topo.init_verts_2x[t1][ib]
         ux, uy = _edge_unit_dir_2x(pa, pb)
-        if 0 < pa[0] < g2 and 0 < pa[1] < g2:
+        if 0 < pa[0] < g2x and 0 < pa[1] < g2y:
             vert_dirs[pa].add((ux, uy))
-        if 0 < pb[0] < g2 and 0 < pb[1] < g2:
+        if 0 < pb[0] < g2x and 0 < pb[1] < g2y:
             vert_dirs[pb].add((-ux, -uy))
 
     comp_v = 0
@@ -390,9 +398,11 @@ def fold_crease_pattern_2d(
     if any(vt is None for vt in full_verts):
         return None
 
-    g = topo.grid_size
-    g2 = 2 * g
-    g4 = 4 * g
+    gw = topo.grid_w
+    gh = topo.grid_h
+    gw2 = 2 * gw
+    gw4 = 4 * gw
+    gh4 = 4 * gh
     pos4 = [
         (
             (vt[0][0] + vt[1][0] + 2 * vt[2][0]) // 2,
@@ -403,10 +413,10 @@ def fold_crease_pattern_2d(
 
     if flip_orientation:
         full_verts = [
-            ((g2 - vt[0][0], vt[0][1]), (g2 - vt[1][0], vt[1][1]), (g2 - vt[2][0], vt[2][1]))
+            ((gw2 - vt[0][0], vt[0][1]), (gw2 - vt[1][0], vt[1][1]), (gw2 - vt[2][0], vt[2][1]))
             for vt in full_verts
         ]
-        pos4 = [(g4 - p[0], p[1]) for p in pos4]
+        pos4 = [(gw4 - p[0], p[1]) for p in pos4]
         nzs = [-z for z in nzs]
 
     min_x = min(p[0] >> 2 for p in pos4)
@@ -415,14 +425,14 @@ def fold_crease_pattern_2d(
     max_y = max(p[1] >> 2 for p in pos4) + 1
     w = max_x - min_x
     h = max_y - min_y
-    if w > g or h > g:
+    if w > gw or h > gh:
         return None
 
     if shift_grid is not None:
         dx, dy = shift_grid
     elif center_in_grid:
-        target_x0 = (g - w) // 2
-        target_y0 = (g - h) // 2
+        target_x0 = (gw - w) // 2
+        target_y0 = (gh - h) // 2
         dx = target_x0 - min_x
         dy = target_y0 - min_y
     else:
@@ -441,7 +451,7 @@ def fold_crease_pattern_2d(
         ]
         pos4 = [(p[0] + dx4, p[1] + dy4) for p in pos4]
 
-    if any(p[0] < 0 or p[0] >= g4 or p[1] < 0 or p[1] >= g4 for p in pos4):
+    if any(p[0] < 0 or p[0] >= gw4 or p[1] < 0 or p[1] >= gh4 for p in pos4):
         return None
 
     return full_verts, pos4, nzs, (dx, dy)
@@ -558,16 +568,17 @@ def solve_layer_order(
             edge_pair_list.append((eid, f_pos, f_neg))
 
     # Index interior vertices for fast incremental Maekawa pruning
-    g2 = 2 * topo.grid_size
+    gw2 = 2 * topo.grid_w
+    gh2 = 2 * topo.grid_h
     vert_edges: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
     for eid, f_pos, f_neg in edge_pair_list:
         t1, _ = topo.edges[eid]
         ia, ib = topo.edge_v_idx_t1[eid]
         pa = topo.init_verts_2x[t1][ia]
         pb = topo.init_verts_2x[t1][ib]
-        if 0 < pa[0] < g2 and 0 < pa[1] < g2:
+        if 0 < pa[0] < gw2 and 0 < pa[1] < gh2:
             vert_edges[pa].append((f_pos, f_neg))
-        if 0 < pb[0] < g2 and 0 < pb[1] < g2:
+        if 0 < pb[0] < gw2 and 0 < pb[1] < gh2:
             vert_edges[pb].append((f_pos, f_neg))
 
     verts_by_pair: Dict[Tuple[int, int], List[int]] = defaultdict(list)
@@ -1062,6 +1073,7 @@ def verify_cp_collapse_step(
     step: FoldStep,
     sim_grid: int,
     subgrid: int = 1,
+    sim_h: Optional[int] = None,
 ) -> Optional[List[TriangleState]]:
     """Independently replay and verify a CSP Crease-Pattern collapse step."""
     if not step.compound_params:
@@ -1082,7 +1094,8 @@ def verify_cp_collapse_step(
     except (KeyError, IndexError, TypeError, ValueError):
         return None
 
-    if topo.grid_size != sim_grid or len(prev_state) != topo.num_tris:
+    sh = sim_grid if sim_h is None else sim_h
+    if topo.grid_w != sim_grid or topo.grid_h != sh or len(prev_state) != topo.num_tris:
         return None
     if not (0 <= root_tri < topo.num_tris):
         return None
@@ -1196,28 +1209,37 @@ def _xform_cp_segs(
     transpose: bool,
     flip_x: bool,
     flip_y: bool,
+    sim_h: Optional[int] = None,
 ) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
-    g = float(sim_grid)
+    gw = float(sim_grid)
+    gh = float(sim_grid if sim_h is None else sim_h)
     return [
         (
-            _d4_apply_pt_f(float(a[0]), float(a[1]), g, transpose, flip_x, flip_y),
-            _d4_apply_pt_f(float(b[0]), float(b[1]), g, transpose, flip_x, flip_y),
+            _d4_apply_pt_f(float(a[0]), float(a[1]), gw, transpose, flip_x, flip_y, max_y=gh),
+            _d4_apply_pt_f(float(b[0]), float(b[1]), gw, transpose, flip_x, flip_y, max_y=gh),
         )
         for a, b in segs_1x
     ]
 
 
 def _cp_cyclic_pinwheel_segs(
-    sim_grid: int, ox: int, oy: int, sim_target: int
+    sim_grid: int,
+    ox: int,
+    oy: int,
+    sim_target: int,
+    sim_h: Optional[int] = None,
+    sim_th: Optional[int] = None,
 ) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
-    g = float(sim_grid)
+    gw = float(sim_grid)
+    gh = float(sim_grid if sim_h is None else sim_h)
+    th = sim_target if sim_th is None else sim_th
     x0, x1 = float(ox), float(ox + sim_target)
-    y0, y1 = float(oy), float(oy + sim_target)
+    y0, y1 = float(oy), float(oy + th)
     return [
-        ((x0, 0.0), (x0, g)),
-        ((x1, 0.0), (x1, g)),
-        ((0.0, y0), (g, y0)),
-        ((0.0, y1), (g, y1)),
+        ((x0, 0.0), (x0, gh)),
+        ((x1, 0.0), (x1, gh)),
+        ((0.0, y0), (gw, y0)),
+        ((0.0, y1), (gw, y1)),
     ]
 
 
@@ -1248,49 +1270,61 @@ def _cp_blintz_cross_segs(
     ]
 
 
-def _clip_diag_seg(x0: int, y0: int, dx: int, dy: int, sim_grid: int) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+def _clip_diag_seg(
+    x0: int, y0: int, dx: int, dy: int, sim_grid: int, sim_h: Optional[int] = None
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    sh = sim_grid if sim_h is None else sim_h
     tx, ty = x0, y0
-    while 0 <= tx + dx <= sim_grid and 0 <= ty + dy <= sim_grid:
+    while 0 <= tx + dx <= sim_grid and 0 <= ty + dy <= sh:
         tx += dx
         ty += dy
     return ((float(x0), float(y0)), (float(tx), float(ty)))
 
 
 def _cp_miter_windmill_segs(
-    sim_grid: int, ox: int, oy: int, sim_target: int, corners: int = 4
+    sim_grid: int,
+    ox: int,
+    oy: int,
+    sim_target: int,
+    corners: int = 4,
+    sim_h: Optional[int] = None,
+    sim_th: Optional[int] = None,
 ) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    sh = sim_grid if sim_h is None else sim_h
+    th = sim_target if sim_th is None else sim_th
     x0, x1 = ox, ox + sim_target
-    y0, y1 = oy, oy + sim_target
-    if x0 <= 0 or x1 >= sim_grid or y0 <= 0 or y1 >= sim_grid:
+    y0, y1 = oy, oy + th
+    if x0 <= 0 or x1 >= sim_grid or y0 <= 0 or y1 >= sh:
         return None
-    g = float(sim_grid)
+    gw = float(sim_grid)
+    gh = float(sh)
     segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = [
-        ((float(x0), 0.0), (float(x0), g)),
-        ((float(x1), 0.0), (float(x1), g)),
-        ((0.0, float(y0)), (g, float(y0))),
-        ((0.0, float(y1)), (g, float(y1))),
+        ((float(x0), 0.0), (float(x0), gh)),
+        ((float(x1), 0.0), (float(x1), gh)),
+        ((0.0, float(y0)), (gw, float(y0))),
+        ((0.0, float(y1)), (gw, float(y1))),
     ]
-    # Add opposing 45-deg rays forming valid Kawasaki vertices at the inner square corners
+    # Add opposing 45-deg rays forming valid Kawasaki vertices at the inner rectangle corners
     if corners == 2:
         segs.extend(
             [
-                _clip_diag_seg(x1, y0, -1, -1, sim_grid),
-                _clip_diag_seg(x1, y0, 1, -1, sim_grid),
-                _clip_diag_seg(x1, y1, -1, 1, sim_grid),
-                _clip_diag_seg(x1, y1, 1, 1, sim_grid),
+                _clip_diag_seg(x1, y0, -1, -1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x1, y0, 1, -1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x1, y1, -1, 1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x1, y1, 1, 1, sim_grid, sim_h=sh),
             ]
         )
     else:
         segs.extend(
             [
-                _clip_diag_seg(x0, y0, -1, -1, sim_grid),
-                _clip_diag_seg(x0, y0, 1, -1, sim_grid),
-                _clip_diag_seg(x1, y0, -1, -1, sim_grid),
-                _clip_diag_seg(x1, y0, 1, -1, sim_grid),
-                _clip_diag_seg(x1, y1, -1, 1, sim_grid),
-                _clip_diag_seg(x1, y1, 1, 1, sim_grid),
-                _clip_diag_seg(x0, y1, -1, 1, sim_grid),
-                _clip_diag_seg(x0, y1, 1, 1, sim_grid),
+                _clip_diag_seg(x0, y0, -1, -1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x0, y0, 1, -1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x1, y0, -1, -1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x1, y0, 1, -1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x1, y1, -1, 1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x1, y1, 1, 1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x0, y1, -1, 1, sim_grid, sim_h=sh),
+                _clip_diag_seg(x0, y1, 1, 1, sim_grid, sim_h=sh),
             ]
         )
     return segs
@@ -1399,12 +1433,13 @@ _ASYMMETRIC_CORRIDOR_PARAMS: Tuple[
 
 
 def _clip_diag_full_cp(
-    kind: str, param: int, sim_grid: int
+    kind: str, param: int, sim_grid: int, sim_h: Optional[int] = None
 ) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    sh = sim_grid if sim_h is None else sim_h
     pts: List[Tuple[float, float]] = []
     for x in range(sim_grid + 1):
         y = x - param if kind == "D1" else param - x
-        if 0 <= y <= sim_grid:
+        if 0 <= y <= sh:
             pts.append((float(x), float(y)))
     if len(pts) < 2:
         return None
@@ -1484,12 +1519,78 @@ def _synthesize_asymmetric_cp_variants(
     return out
 
 
+_RECT_CORRIDOR_CATALOG: Dict[
+    Tuple[int, int, int, int],
+    Tuple[Tuple[Tuple[int, ...], Tuple[int, ...], Tuple[str, int], Tuple[str, int]], ...],
+] = {
+    (8, 6, 4, 3): (
+        ((3, 7), (2, 5), ("D1", -2), ("D2", 12)),
+        ((3, 7), (2, 5), ("D1", 5), ("D2", 12)),
+        ((3, 7), (1, 4), ("D1", -4), ("D1", -1)),
+    ),
+    (10, 6, 5, 3): (
+        ((4, 9), (2, 5), ("D1", 7), ("D2", 14)),
+        ((4, 9), (1, 4), ("D1", 8), ("D2", 13)),
+        ((4, 9), (1, 4), ("D1", -4), ("D1", 8)),
+    ),
+    (8, 8, 6, 4): (
+        ((1, 7), (3, 7), ("D1", -6), ("D2", 14)),
+    ),
+}
+
+
+def _synthesize_rect_corridor_segs(
+    sim_w: int,
+    sim_h: int,
+    sim_tw: int,
+    sim_th: int,
+    rng: random.Random,
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    """Synthesize asymmetric corridor CP segments for supported rectangular targets."""
+    need_tr = sim_w < sim_h or (sim_w == sim_h and sim_tw < sim_th)
+    cw, ch = (sim_h, sim_w) if need_tr else (sim_w, sim_h)
+    ctw, cth = (sim_th, sim_tw) if need_tr else (sim_tw, sim_th)
+    entries = _RECT_CORRIDOR_CATALOG.get((cw, ch, ctw, cth))
+    if not entries:
+        return None
+    vx, hy, da, db = rng.choice(entries)
+    gw, gh = float(cw), float(ch)
+    out: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
+    for x in vx:
+        a, b = (float(x), 0.0), (float(x), gh)
+        out.add((a, b) if a < b else (b, a))
+    for y in hy:
+        a, b = (0.0, float(y)), (gw, float(y))
+        out.add((a, b) if a < b else (b, a))
+    for k_d, p_d in (da, db):
+        seg = _clip_diag_full_cp(k_d, p_d, cw, sim_h=ch)
+        if seg is None:
+            return None
+        a, b = seg
+        if a != b:
+            out.add((a, b) if a < b else (b, a))
+    segs = sorted(out)
+    if need_tr:
+        segs = [((a[1], a[0]), (b[1], b[0])) for a, b in segs]
+    return segs
+
+
 def _fujimoto_diamond_folded_edges(
-    topo: SheetTopology, sim_grid: int, sim_target: int, cx: int, cy: int, r: int = 1
+    topo: SheetTopology,
+    sim_grid: int,
+    sim_target: int,
+    cx: int,
+    cy: int,
+    r: int = 1,
+    sim_h: Optional[int] = None,
+    sim_th: Optional[int] = None,
 ) -> Optional[FrozenSet[int]]:
-    """Build exact folded edges of a 45°-diamond Fujimoto Square Twist wrapped to `sim_target`."""
+    """Build exact folded edges of a 45°-diamond Fujimoto Square Twist wrapped to `sim_target` x `sim_th`."""
+    sh = sim_grid if sim_h is None else sim_h
+    sth = sim_target if sim_th is None else sim_th
+
     def ray(x: int, y: int, dx: int, dy: int) -> Tuple[Tuple[float, float], Tuple[float, float]]:
-        return _clip_diag_seg(x, y, dx, dy, sim_grid)
+        return _clip_diag_seg(x, y, dx, dy, sim_grid, sim_h=sh)
 
     T = (cx, cy - r)
     R = (cx + r, cy)
@@ -1520,10 +1621,10 @@ def _fujimoto_diamond_folded_edges(
     ys = [p[1] >> 2 for p in pos4]
     x0, x1 = min(xs), max(xs) + 1
     y0, y1 = min(ys), max(ys) + 1
-    if (x1 - x0) < sim_target or (y1 - y0) < sim_target:
+    if (x1 - x0) < sim_target or (y1 - y0) < sth:
         return None
     ox = x0 + (x1 - x0 - sim_target) // 2
-    oy = y0 + (y1 - y0 - sim_target) // 2
+    oy = y0 + (y1 - y0 - sth) // 2
 
     def _ref2d(
         cur_v: List[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
@@ -1552,7 +1653,7 @@ def _fujimoto_diamond_folded_edges(
         ys = [p[1] >> 2 for p in pos4]
         cx0, cx1 = min(xs), max(xs) + 1
         cy0, cy1 = min(ys), max(ys) + 1
-        if cx0 >= ox and cx1 <= ox + sim_target and cy0 >= oy and cy1 <= oy + sim_target:
+        if cx0 >= ox and cx1 <= ox + sim_target and cy0 >= oy and cy1 <= oy + sth:
             break
         if ox > cx0:
             verts, pos4, nzs = _ref2d(verts, pos4, nzs, "V", ox, -1)
@@ -1560,16 +1661,16 @@ def _fujimoto_diamond_folded_edges(
             verts, pos4, nzs = _ref2d(verts, pos4, nzs, "V", ox + sim_target, 1)
         elif oy > cy0:
             verts, pos4, nzs = _ref2d(verts, pos4, nzs, "H", oy, -1)
-        elif oy + sim_target < cy1:
-            verts, pos4, nzs = _ref2d(verts, pos4, nzs, "H", oy + sim_target, 1)
+        elif oy + sth < cy1:
+            verts, pos4, nzs = _ref2d(verts, pos4, nzs, "H", oy + sth, 1)
 
     xs = [p[0] >> 2 for p in pos4]
     ys = [p[1] >> 2 for p in pos4]
     cx0, cx1 = min(xs), max(xs) + 1
     cy0, cy1 = min(ys), max(ys) + 1
-    if (cx1 - cx0) != sim_target or (cy1 - cy0) != sim_target:
+    if (cx1 - cx0) != sim_target or (cy1 - cy0) != sth:
         return None
-    if cx0 < ox or cx1 > ox + sim_target or cy0 < oy or cy1 > oy + sim_target:
+    if cx0 < ox or cx1 > ox + sim_target or cy0 < oy or cy1 > oy + sth:
         return None
 
     return frozenset(eid for eid, (t1, t2) in enumerate(topo.edges) if nzs[t1] != nzs[t2])
@@ -1594,16 +1695,22 @@ def generate_puzzle_from_crease_pattern(
     prefer_cyclic: bool = False,
     flip_orientation: Optional[bool] = None,
     work_limit: int = 2_000_000,
+    grid_h: Optional[int] = None,
+    target_h: Optional[int] = None,
 ) -> Optional[PuzzleDesign]:
     """Generate and verify a complete single-step PuzzleDesign from a 2D Crease Pattern."""
+    gh = grid_size if grid_h is None else grid_h
+    th = target_size if target_h is None else target_h
     sub = max(1, subgrid)
     sim_grid = grid_size * sub
+    sim_h = gh * sub
     sim_target = target_size * sub
-    topo = get_topology(sim_grid)
-    init_state = initial_sheet_state(sim_grid)
+    sim_th = th * sub
+    topo = get_topology(sim_grid, sim_h)
+    init_state = initial_sheet_state(sim_grid, sim_h)
 
     if isinstance(segments_or_edges, CreasePattern):
-        if segments_or_edges.grid_size != sim_grid:
+        if segments_or_edges.grid_size != sim_grid or segments_or_edges.grid_h != sim_h:
             return None
         folded_edges = frozenset(segments_or_edges.folded_edges)
         if fixed_mv is None and segments_or_edges.mv_assignment:
@@ -1645,7 +1752,7 @@ def generate_puzzle_from_crease_pattern(
             rng=rng,
         )
         for sol in sols:
-            term = evaluate_terminal_state(sol.state, sim_target)
+            term = evaluate_terminal_state(sol.state, sim_target, sim_th)
             if term is None:
                 continue
             step = build_cp_collapse_step(
@@ -1660,6 +1767,8 @@ def generate_puzzle_from_crease_pattern(
                 [step],
                 [init_state, sol.state],
                 subgrid=sub,
+                grid_h=gh,
+                target_h=th,
             )
             if design is not None and verify_puzzle(design):
                 found.append(design)
@@ -1704,9 +1813,17 @@ def generate_cp_candidates(
     seen_signatures: Set[Tuple[int, FrozenSet[int], FrozenSet[int]]],
     existing_designs: Sequence[PuzzleDesign] = (),
     allow_diagonal: bool = True,
+    sim_h: Optional[int] = None,
+    sim_th: Optional[int] = None,
+    vis_h: Optional[int] = None,
+    vis_th: Optional[int] = None,
 ) -> List[PuzzleDesign]:
     """Produce verified CSP Crease-Pattern candidates (cyclic, interlocked & re-layered)."""
-    init_state = initial_sheet_state(sim_grid)
+    sh = sim_grid if sim_h is None else sim_h
+    sth = sim_target if sim_th is None else sim_th
+    vh = vis_grid if vis_h is None else vis_h
+    vth = vis_target if vis_th is None else vis_th
+    init_state = initial_sheet_state(sim_grid, sh)
     results: List[PuzzleDesign] = []
 
     def _try_solve_fe(
@@ -1735,7 +1852,7 @@ def generate_cp_candidates(
                 rng=rng,
             )
             for sol in sols:
-                term = evaluate_terminal_state(sol.state, sim_target)
+                term = evaluate_terminal_state(sol.state, sim_target, sth)
                 if term is None:
                     continue
                 if prefer_cyc and not sol.is_cyclic:
@@ -1743,7 +1860,7 @@ def generate_cp_candidates(
                 step = build_cp_collapse_step(
                     topo, init_state, sol, fe, cp_name, step_index=1, subgrid=subgrid
                 )
-                if verify_cp_collapse_step(topo, init_state, step, sim_grid, subgrid=subgrid) is None:
+                if verify_cp_collapse_step(topo, init_state, step, sim_grid, subgrid=subgrid, sim_h=sh) is None:
                     continue
                 design = _build_design_from_steps(
                     topo,
@@ -1754,6 +1871,8 @@ def generate_cp_candidates(
                     [step],
                     [init_state, sol.state],
                     subgrid=subgrid,
+                    grid_h=vh,
+                    target_h=vth,
                 )
                 if design is None or design.metrics.front_islands <= 1:
                     continue
@@ -1765,7 +1884,7 @@ def generate_cp_candidates(
                 if sig not in seen_signatures:
                     seen_signatures.add(sig)
                     results.append(design)
-            min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * max(1.0, sim_grid / 8.0)))
+            min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * max(1.0, (sim_grid + sh) / 16.0)))
             qualifying = [
                 r
                 for r in results
@@ -1778,34 +1897,41 @@ def generate_cp_candidates(
             if len(qualifying) >= max_sols:
                 break
 
-    # Random D4 transform helper per catalog entry (caches canonical 8x8 folded_edges by D4 key)
+    # Random D4/D2 transform helper per catalog entry (caches folded_edges by transform key)
+    allow_transpose = sim_grid == sh and sim_target == sth
+
     def _d4_fe(segs: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]]) -> FrozenSet[int]:
-        tr = rng.choice((False, True))
+        tr = rng.choice((False, True)) if allow_transpose else False
         fx = rng.choice((False, True))
         fy = rng.choice((False, True))
         seg_key = tuple(((a[0], a[1]), (b[0], b[1])) for a, b in segs)
-        ck = (sim_grid, seg_key, tr, fx, fy)
+        ck = (sim_grid, sh, seg_key, tr, fx, fy)
         cached_fe = _D4_FE_CACHE.get(ck)
         if cached_fe is not None:
             return cached_fe
-        fe_out = edges_from_segments(topo, _xform_cp_segs(segs, sim_grid, tr, fx, fy))
+        fe_out = edges_from_segments(topo, _xform_cp_segs(segs, sim_grid, tr, fx, fy, sim_h=sh))
         _D4_FE_CACHE[ck] = fe_out
         return fe_out
 
     # 1. Cyclic 4-Way Pinwheel Interlock (works on integer & half-grid offsets!)
-    margin = sim_grid - sim_target
-    cat_limit = 4000 if sim_grid <= 8 else 2500
-    if margin >= 2 and sim_target >= 2:
-        if subgrid > 1 and margin >= 8:
-            ox, oy = 3, 5
-        else:
-            ox = max(1, margin // 2)
-            oy = max(1, margin // 2)
-        fe_cyc = _d4_fe(_cp_cyclic_pinwheel_segs(sim_grid, ox, oy, sim_target))
+    margin_x = sim_grid - sim_target
+    margin_y = sh - sth
+    cat_limit = 4000 if max(sim_grid, sh) <= 8 else 2500
+    if margin_x >= 2 and margin_y >= 2 and sim_target >= 2 and sth >= 2:
+        ox = 3 if (subgrid > 1 and margin_x >= 6) else max(1, margin_x // 2)
+        oy = (5 if margin_y >= 8 else 3) if (subgrid > 1 and margin_y >= 6) else max(1, margin_y // 2)
+        fe_cyc = _d4_fe(_cp_cyclic_pinwheel_segs(sim_grid, ox, oy, sim_target, sim_h=sh, sim_th=sth))
         _try_solve_fe(fe_cyc, "4-Way Pinwheel", prefer_cyc=True, max_sols=3, node_limit=cat_limit)
 
-    # 2. Blintz-Cross & Asymmetric Half-Blintz-Cross (exact when sim_grid == 2*sim_target & even)
-    if allow_diagonal and sim_grid == 2 * sim_target and sim_target % 2 == 0 and subgrid == 1:
+    # 2. Blintz-Cross & Asymmetric Half-Blintz-Cross (exact when square sim_grid == 2*sim_target & even)
+    if (
+        allow_diagonal
+        and sim_grid == sh
+        and sim_target == sth
+        and sim_grid == 2 * sim_target
+        and sim_target % 2 == 0
+        and subgrid == 1
+    ):
         _try_solve_fe(
             _d4_fe(_cp_blintz_cross_segs(sim_grid, half_blintz=False)),
             "Blintz-Cross",
@@ -1822,34 +1948,35 @@ def generate_cp_candidates(
         )
 
     # 3. Kawasaki Miter Windmill (4-corner and asymmetric 2-corner, supports half-grid offsets!)
-    if allow_diagonal and margin >= 2:
-        if subgrid > 1 and margin >= 8:
-            m2_segs = _cp_miter_windmill_segs(sim_grid, 3, 5, sim_target, corners=2)
+    if allow_diagonal and margin_x >= 2 and margin_y >= 2:
+        if subgrid > 1 and margin_x >= 6 and margin_y >= 6:
+            oy2 = 5 if margin_y >= 8 else 3
+            m2_segs = _cp_miter_windmill_segs(sim_grid, 3, oy2, sim_target, corners=2, sim_h=sh, sim_th=sth)
             if m2_segs:
                 _try_solve_fe(_d4_fe(m2_segs), "Half-Grid 2-Miter Windmill", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
-            m4_segs = _cp_miter_windmill_segs(sim_grid, 3, 3, sim_target, corners=4)
+            m4_segs = _cp_miter_windmill_segs(sim_grid, 3, 3, sim_target, corners=4, sim_h=sh, sim_th=sth)
             if m4_segs:
                 _try_solve_fe(_d4_fe(m4_segs), "Half-Grid Miter Windmill", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
         elif subgrid == 1:
             c_cnt = rng.choice((2, 4))
-            ox_c = max(1, min(margin - 1, margin // 2 - (1 if c_cnt == 2 and margin >= 4 else 0)))
-            oy_c = max(1, min(margin - 1, margin // 2))
-            m_segs = _cp_miter_windmill_segs(sim_grid, ox_c, oy_c, sim_target, corners=c_cnt)
+            ox_c = max(1, min(margin_x - 1, margin_x // 2 - (1 if c_cnt == 2 and margin_x >= 4 else 0)))
+            oy_c = max(1, min(margin_y - 1, margin_y // 2))
+            m_segs = _cp_miter_windmill_segs(sim_grid, ox_c, oy_c, sim_target, corners=c_cnt, sim_h=sh, sim_th=sth)
             if m_segs:
                 label = "2-Miter Asymmetric Windmill" if c_cnt == 2 else "4-Corner Miter Windmill"
                 _try_solve_fe(_d4_fe(m_segs), label, prefer_cyc=False, max_sols=2, node_limit=cat_limit)
 
     # 4. Unified Fujimoto Diamond Twist (on N >= 2M + 2 grids like 10x10->4x4, 8x8->3x3)
-    if allow_diagonal and sim_grid - 2 >= 2 * sim_target and subgrid == 1:
-        cx, cy = sim_grid // 2, sim_grid // 2
-        fe_tw = _fujimoto_diamond_folded_edges(topo, sim_grid, sim_target, cx, cy, r=1)
+    if allow_diagonal and sim_grid - 2 >= 2 * sim_target and sh - 2 >= 2 * sth and subgrid == 1:
+        cx, cy = sim_grid // 2, sh // 2
+        fe_tw = _fujimoto_diamond_folded_edges(topo, sim_grid, sim_target, cx, cy, r=1, sim_h=sh, sim_th=sth)
         if fe_tw is not None:
             _try_solve_fe(fe_tw, "Fujimoto Diamond Twist", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
 
     # 5. Bilateral & Asymmetric Foldology-style Pleat/Swivel/Corridor Molecules
     # Intentionally scoped to integer 8x8 -> 4x4 (subgrid=1) grids; half-grid master uses
     # 2/4-corner miter windmill templates above while keeping segment builders grid-scalable.
-    if allow_diagonal and subgrid == 1 and sim_grid == 8 and sim_target == 4:
+    if allow_diagonal and subgrid == 1 and sim_grid == 8 and sh == 8 and sim_target == 4 and sth == 4:
         for label, segs_fn in (
             ("Bilateral Double-Pleat", _cp_bilateral_double_pleat_segs),
             ("Bilateral Swivel-Pleat", _cp_bilateral_swivel_pleat_segs),
@@ -1869,6 +1996,17 @@ def generate_cp_candidates(
             _try_solve_fe(
                 _d4_fe(a_segs),
                 a_label,
+                prefer_cyc=False,
+                allow_cyc=False,
+                max_sols=1,
+                node_limit=cat_limit,
+            )
+    elif allow_diagonal and subgrid == 1 and (sim_grid != sh or sim_target != sth):
+        r_segs = _synthesize_rect_corridor_segs(sim_grid, sh, sim_target, sth, rng)
+        if r_segs:
+            _try_solve_fe(
+                _d4_fe(r_segs),
+                "Asymmetric Rectangular Corridor",
                 prefer_cyc=False,
                 allow_cyc=False,
                 max_sols=1,

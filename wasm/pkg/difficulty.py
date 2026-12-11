@@ -67,24 +67,24 @@ ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 14.0,
+        "score_band": 20.0,
         "cp_target": 0,
     },
     "expert": {
+        "pool_limit": 9,
+        "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
+        "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
+        "max_nodes": DEFAULT_SOLVER_MAX_NODES,
+        "score_band": 15.0,
+        "cp_target": 4,
+    },
+    "master": {
         "pool_limit": 8,
         "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 14.0,
+        "score_band": 16.0,
         "cp_target": 3,
-    },
-    "master": {
-        "pool_limit": 6,
-        "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
-        "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
-        "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 14.0,
-        "cp_target": 2,
     },
 }
 
@@ -369,7 +369,7 @@ def analyze_visual_clues_raw(
 
 def analyze_visual_clues(design: PuzzleDesign) -> VisualClueReport:
     """Compute visual clue giveaway, stealth crease, and decoy seam metrics for a puzzle."""
-    topo = get_topology(design.sim_grid)
+    topo = get_topology(design.sim_grid_w, design.sim_grid_h)
     return analyze_visual_clues_raw(
         topo,
         design.front_tri_to_target,
@@ -392,7 +392,8 @@ class _GreedySolverContext:
     """
 
     num_tris: int
-    span_4x: int
+    span_x_4x: int
+    span_y_4x: int
     unit_scale: float
     front_ids: Tuple[int, ...]
     back_ids: Tuple[int, ...]
@@ -411,10 +412,13 @@ class _GreedySolverContext:
 
 
 def _build_solver_context(design: PuzzleDesign) -> _GreedySolverContext:
-    sim_n = design.sim_grid
-    sim_m = design.sim_target
-    span_4x = 4 * sim_m
-    topo = get_topology(sim_n)
+    sim_w = design.sim_grid_w
+    sim_h = design.sim_grid_h
+    sim_tw = design.sim_target_w
+    sim_th = design.sim_target_h
+    span_x_4x = 4 * sim_tw
+    span_y_4x = 4 * sim_th
+    topo = get_topology(sim_w, sim_h)
     init = design.states_by_step[0]
     T = len(init)
     step_inc = design.subgrid if design.subgrid > 1 else 1
@@ -486,24 +490,27 @@ def _build_solver_context(design: PuzzleDesign) -> _GreedySolverContext:
                 has_diag_clue = True
 
     cand_line_set: Set[Tuple[str, int]] = set()
-    for p in range(step_inc, sim_n, step_inc):
+    for p in range(step_inc, sim_w, step_inc):
         cand_line_set.add(("V", p))
+    for p in range(step_inc, sim_h, step_inc):
         cand_line_set.add(("H", p))
     if has_diag_clue:
-        for p in range(-sim_n + step_inc, sim_n, step_inc):
+        for p in range(-sim_h + step_inc, sim_w, step_inc):
             cand_line_set.add(("D1", p))
-        for p in range(step_inc, 2 * sim_n, step_inc):
+        for p in range(step_inc, sim_w + sim_h, step_inc):
             cand_line_set.add(("D2", p))
     if design.subgrid > 1:
         # Half-grid border/diagonal clues (e.g. .5 lines) can expose pure simple-fold shortcuts.
-        for p in range(1, sim_n):
+        for p in range(1, sim_w):
             cand_line_set.add(("V", p))
+        for p in range(1, sim_h):
             cand_line_set.add(("H", p))
         cand_line_set.update(clue_line_weight.keys())
 
     return _GreedySolverContext(
         num_tris=T,
-        span_4x=span_4x,
+        span_x_4x=span_x_4x,
+        span_y_4x=span_y_4x,
         unit_scale=256.0 / max(1, T),
         front_ids=front_ids,
         back_ids=back_ids,
@@ -628,8 +635,8 @@ def _evaluate_solver_state_z(
     bm = _D4_MATS[best_f]
     front_nz = d4_det[best_f]
 
-    c2x = bm[0] * ctx.span_4x + bm[1] * ctx.span_4x + best_ox
-    c2y = bm[2] * ctx.span_4x + bm[3] * ctx.span_4x + best_oy
+    c2x = bm[0] * ctx.span_x_4x + bm[1] * ctx.span_y_4x + best_ox
+    c2y = bm[2] * ctx.span_x_4x + bm[3] * ctx.span_y_4x + best_oy
     tx0, tx1 = (best_ox, c2x) if best_ox < c2x else (c2x, best_ox)
     ty0, ty1 = (best_oy, c2y) if best_oy < c2y else (c2y, best_oy)
 
@@ -833,8 +840,8 @@ def _evaluate_whole_packet_fold_pair(
     bm = _D4_MATS[best_f]
     front_nz = d4_det[best_f]
 
-    c2x = bm[0] * ctx.span_4x + bm[1] * ctx.span_4x + best_ox
-    c2y = bm[2] * ctx.span_4x + bm[3] * ctx.span_4x + best_oy
+    c2x = bm[0] * ctx.span_x_4x + bm[1] * ctx.span_y_4x + best_ox
+    c2y = bm[2] * ctx.span_x_4x + bm[3] * ctx.span_y_4x + best_oy
     tx0, tx1 = (best_ox, c2x) if best_ox < c2x else (c2x, best_ox)
     ty0, ty1 = (best_oy, c2y) if best_oy < c2y else (c2y, best_oy)
 
@@ -1005,7 +1012,8 @@ def _probe_pleat_and_flap_shortcuts(
     `("simple", total_steps)` when a single whole-packet diagonal fold + simple suffix
     succeeds, or `(None, None)` when neither probe solves the sheet.
     """
-    n = design.sim_grid
+    nw = design.sim_grid_w
+    nh = design.sim_grid_h
     px0, py0, d40 = ctx.init_px, ctx.init_py, ctx.init_d4
     sub_depth = min(4, max(1, max_depth - 2))
     dp_vals = (1, 2) if design.subgrid == 1 else (1, 2, 4)
@@ -1014,8 +1022,9 @@ def _probe_pleat_and_flap_shortcuts(
     valid_orth: Dict[str, List[int]] = {}
     for kind in ("V", "H"):
         coords = px0 if kind == "V" else py0
+        lim = nw if kind == "V" else nh
         kept: List[int] = []
-        for p in range(1, n):
+        for p in range(1, lim):
             p4 = 4 * p
             if not any((coords[t1] > p4) != (coords[t2] > p4) for t1, t2 in ctx.intact_front_edges):
                 kept.append(p)
@@ -1113,9 +1122,9 @@ def _probe_pleat_and_flap_shortcuts(
     # Probe B: isolated single-corner diagonal folds via whole-packet reflection table
     flap_cands: List[Tuple[float, _SolverState, _SolverEval]] = []
     for d in dp_vals:
-        if d >= n:
+        if d >= nw or d >= nh:
             continue
-        for kind, param in (("D2", d), ("D2", 2 * n - d), ("D1", n - d), ("D1", -(n - d))):
+        for kind, param in (("D2", d), ("D2", nw + nh - d), ("D1", nw - d), ("D1", -(nh - d))):
             if ctx.clue_line_weight.get((kind, param), 0) <= 0:
                 continue
             surviving, _ = _evaluate_whole_packet_fold_pair(ctx, px0, py0, d40, ctx.init_z, kind, param)
@@ -1301,7 +1310,13 @@ def evaluate_deductive_difficulty(
     # 3. Fragmentation, floating islands & orientation entropy (up to 18.5 pts before penalties)
     frag_pts = min(7.0, max(0, m.front_islands - 1) * 1.1)
     rot_pts = min(5.0, max(0, len(m.rotations_used) - 1) * 1.7)
-    from .engine import front_orientation_slab_stats, get_topology, has_intact_back
+    from .engine import (
+        SINGLE_AXIS_SLAB_RATIO,
+        front_orientation_slab_stats,
+        get_topology,
+        has_intact_back,
+        is_single_axis_slab,
+    )
 
     intact_back = has_intact_back(m.back_islands)
     anchor_ratio = m.max_fragment_tris / max(1, len(design.front_tri_to_target))
@@ -1314,11 +1329,13 @@ def evaluate_deductive_difficulty(
         else 0.0
     )
     orient_axes, top2_same_rot_ratio = front_orientation_slab_stats(
-        get_topology(design.sim_grid), design.front_tri_to_target
+        get_topology(design.sim_grid_w, design.sim_grid_h), design.front_tri_to_target
     )
+    # Require front_islands > 1 (single-island puzzles already get full chunk_pen)
+    # and cap deductive impact at 8 pts on the 0-100 solver rubric.
     single_axis_slab_pen = (
-        min(8.0, (top2_same_rot_ratio - 0.58) * 45.0)
-        if (orient_axes == 1 and top2_same_rot_ratio > 0.58 and m.front_islands > 1)
+        min(8.0, (top2_same_rot_ratio - SINGLE_AXIS_SLAB_RATIO) * 45.0)
+        if (is_single_axis_slab(orient_axes, top2_same_rot_ratio) and m.front_islands > 1)
         else 0.0
     )
 
@@ -1331,7 +1348,11 @@ def evaluate_deductive_difficulty(
         for s in design.steps
     )
     cp_pts = (
-        (16.5 if (is_cyc or is_dense_acyclic_cp(vc.true_creases, vc.stealth_creases, design.sim_grid)) else 12.0)
+        (
+            16.5
+            if (is_cyc or is_dense_acyclic_cp(vc.true_creases, vc.stealth_creases, design.sim_grid_w, sim_h=design.sim_grid_h))
+            else 12.0
+        )
         if m.cp_collapses > 0
         else 0.0
     )

@@ -53,6 +53,7 @@ from .perspective3d import (
 )
 from .renderer import (
     PrintOptions,
+    prepare_base_image,
     render_back_grid_image,
     render_folded_check_images,
     render_pdf_bundle,
@@ -95,6 +96,7 @@ __all__ = [
     "generate_puzzle_from_crease_pattern",
     "grade_deductive_score",
     "optimize_design_orientation_for_image",
+    "prepare_base_image",
     "render_3d_step_diagram",
     "render_back_grid_image",
     "render_folded_check_images",

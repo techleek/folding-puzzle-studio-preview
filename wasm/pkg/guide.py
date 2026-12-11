@@ -218,7 +218,7 @@ def _rigid_align_to_anchor(
     if not (
         check_mesh_isometry(topo, aligned)
         and check_non_crossing(topo, aligned)
-        and _in_bounds(aligned, topo.grid_size)
+        and _in_bounds(aligned, topo.grid_w, topo.grid_h)
     ):
         return None
     return aligned, flipped_180, rot_k
@@ -266,7 +266,7 @@ def _inherit_intermediate_state(
     if not (
         check_mesh_isometry(topo, st)
         and check_non_crossing(topo, st)
-        and _in_bounds(st, topo.grid_size)
+        and _in_bounds(st, topo.grid_w, topo.grid_h)
     ):
         return None
     return st
@@ -440,27 +440,30 @@ def _make_turn_over_step(
     num_tris: int,
     flipped_180: bool,
     rot_k: int = 0,
+    target_h: Optional[int] = None,
 ) -> FoldStep:
+    th = target_size if target_h is None else target_h
+    dim_s = f"{target_size}×{th}"
     rot_k_mod = rot_k % 4
     if flipped_180:
         if rot_k_mod == 0:
             desc = (
-                f"Turn over: Flip the folded {target_size}×{target_size} packet left-to-right (180°) "
+                f"Turn over: Flip the folded {dim_s} packet left-to-right (180°) "
                 f"so the picture faces up."
             )
         elif rot_k_mod == 1:
             desc = (
-                f"Turn over: Flip the folded {target_size}×{target_size} packet left-to-right, then "
+                f"Turn over: Flip the folded {dim_s} packet left-to-right, then "
                 f"rotate 90° clockwise (diagonal flip) so the picture faces up."
             )
         elif rot_k_mod == 2:
             desc = (
-                f"Turn over: Flip the folded {target_size}×{target_size} packet top-to-bottom (180°) "
+                f"Turn over: Flip the folded {dim_s} packet top-to-bottom (180°) "
                 f"so the picture faces up."
             )
         else:
             desc = (
-                f"Turn over: Flip the folded {target_size}×{target_size} packet left-to-right, then "
+                f"Turn over: Flip the folded {dim_s} packet left-to-right, then "
                 f"rotate 90° counter-clockwise (diagonal flip) so the picture faces up."
             )
         return FoldStep(
@@ -481,13 +484,13 @@ def _make_turn_over_step(
     inv_k = (-rot_k_mod) % 4
     rot_deg = {0: 0, 1: 90, 2: 180, 3: -90}[inv_k]
     if inv_k == 1:
-        desc = f"Orient packet: Rotate the folded {target_size}×{target_size} packet 90° clockwise to frame the completed picture."
+        desc = f"Orient packet: Rotate the folded {dim_s} packet 90° clockwise to frame the completed picture."
     elif inv_k == 2:
-        desc = f"Orient packet: Rotate the folded {target_size}×{target_size} packet 180° to frame the completed picture."
+        desc = f"Orient packet: Rotate the folded {dim_s} packet 180° to frame the completed picture."
     elif inv_k == 3:
-        desc = f"Orient packet: Rotate the folded {target_size}×{target_size} packet 90° counter-clockwise to frame the completed picture."
+        desc = f"Orient packet: Rotate the folded {dim_s} packet 90° counter-clockwise to frame the completed picture."
     else:
-        desc = f"Orient packet: Center the folded {target_size}×{target_size} packet to frame the completed picture."
+        desc = f"Orient packet: Center the folded {dim_s} packet to frame the completed picture."
     return FoldStep(
         step_index=0,
         kind="MULTI",
@@ -639,7 +642,7 @@ def _decompose_cyclic_pinwheel(
         if not moving:
             return None
         nxt = apply_fold_to_subset(cur_state, moving, kind, param, valley=valley)
-        if not (check_mesh_isometry(topo, nxt) and check_non_crossing(topo, nxt) and _in_bounds(nxt, topo.grid_size)):
+        if not (check_mesh_isometry(topo, nxt) and check_non_crossing(topo, nxt) and _in_bounds(nxt, topo.grid_w, topo.grid_h)):
             return None
         line_s = _line_label(kind, param, sub)
         if idx == 0:
@@ -1015,7 +1018,7 @@ def _decompose_blintz_cross(
                 if not (
                     check_mesh_isometry(topo, cand)
                     and check_non_crossing(topo, cand)
-                    and _in_bounds(cand, topo.grid_size)
+                    and _in_bounds(cand, topo.grid_w, topo.grid_h)
                 ):
                     continue
                 fe_c = extract_folded_edges(topo, cand)
@@ -1143,7 +1146,8 @@ def _decompose_blintz_cross(
             moved_tri_ids=moved_rem,
             description=(
                 f"Fold all remaining box corners together along the M/V lines "
-                f"to form the {design.target_size}×{design.target_size} square."
+                f"to form the {design.target_w}×{design.target_h} "
+                f"{'square' if design.target_w == design.target_h else 'rectangle'}."
             ),
             fold_type="cp_collapse",
             compound_params=None,
@@ -1265,7 +1269,7 @@ def _decompose_hybrid_corner_miter(
         if not (
             check_mesh_isometry(topo, expected)
             and check_non_crossing(topo, expected)
-            and _in_bounds(expected, topo.grid_size)
+            and _in_bounds(expected, topo.grid_w, topo.grid_h)
         ):
             return None
         mv_exp = extract_mv_assignment(topo, expected, nxt_fe)
@@ -1377,7 +1381,7 @@ def _decompose_hybrid_corner_miter(
                     if not (
                         check_mesh_isometry(topo, cand)
                         and check_non_crossing(topo, cand)
-                        and _in_bounds(cand, topo.grid_size)
+                        and _in_bounds(cand, topo.grid_w, topo.grid_h)
                     ):
                         continue
                     fe_c = extract_folded_edges(topo, cand)
@@ -1647,7 +1651,8 @@ def _decompose_phased_precrease(
             moved_tri_ids=moved_all,
             description=(
                 f"Pinch the pre-creased vertices along the M/V pattern and collapse flat into "
-                f"the {design.target_size}×{design.target_size} square."
+                f"the {design.target_w}×{design.target_h} "
+                f"{'square' if design.target_w == design.target_h else 'rectangle'}."
             ),
             fold_type="cp_collapse",
             compound_params=orig_step.compound_params,
@@ -1687,7 +1692,8 @@ def _decompose_sequential_cp_prefix(
     steps: List[FoldStep] = []
     states: List[List[TriangleState]] = [list(init_state)]
 
-    n = topo.grid_size
+    nw = topo.grid_w
+    nh = topo.grid_h
     for _ in range(3):
         rem_cur = _rem_moving(cur_state)
         edges_on_line: Dict[Tuple[str, int], Set[int]] = defaultdict(set)
@@ -1722,9 +1728,13 @@ def _decompose_sequential_cp_prefix(
         ] = None
         for k in ("V", "H", "D1", "D2"):
             prange = (
-                range(1, n)
-                if k in ("V", "H")
-                else (range(-(n - 1), n) if k == "D1" else range(1, 2 * n))
+                range(1, nw)
+                if k == "V"
+                else (
+                    range(1, nh)
+                    if k == "H"
+                    else (range(-(nh - 1), nw) if k == "D1" else range(1, nw + nh))
+                )
             )
             for p in prange:
                 on_line = edges_on_line.get((k, p))
@@ -1744,7 +1754,7 @@ def _decompose_sequential_cp_prefix(
                 for val in (True, False):
                     nxt = apply_fold_to_subset(cur_state, mov, k, p, val)
                     if not (
-                        _in_bounds(nxt, n)
+                        _in_bounds(nxt, nw, nh)
                         and check_mesh_isometry(topo, nxt)
                         and check_non_crossing(topo, nxt)
                     ):
@@ -1818,7 +1828,8 @@ def _decompose_sequential_cp_prefix(
             moved_tri_ids=rem_mov,
             description=(
                 f"Collapse the remaining pre-creased flaps flat into the "
-                f"{design.target_size}×{design.target_size} square."
+                f"{design.target_w}×{design.target_h} "
+                f"{'square' if design.target_w == design.target_h else 'rectangle'}."
             ),
             fold_type="cp_collapse",
             compound_params=orig_compound_params,
@@ -1875,7 +1886,7 @@ def _decompose_cp_step(
                 and all(
                     check_mesh_isometry(topo, st)
                     and check_non_crossing(topo, st)
-                    and _in_bounds(st, topo.grid_size)
+                    and _in_bounds(st, topo.grid_w, topo.grid_h)
                     for st in c_states
                 )
             ):
@@ -1887,7 +1898,11 @@ def _decompose_cp_step(
 
     steps, states = chosen
     if not _states_equal(states[-1], final_state):
-        steps.append(_make_turn_over_step(design.target_size, topo.num_tris, flipped_180, rot_k))
+        steps.append(
+            _make_turn_over_step(
+                design.target_w, topo.num_tris, flipped_180, rot_k, target_h=design.target_h
+            )
+        )
         states.append(list(final_state))
 
     return steps, states
@@ -1902,14 +1917,14 @@ def verify_sequential_guide(design: PuzzleDesign, guide: SequentialGuide) -> boo
     if not _states_equal(guide.states_by_step[-1], design.states_by_step[-1]):
         return False
 
-    topo = get_topology(design.sim_grid)
+    topo = get_topology(design.sim_grid_w, design.sim_grid_h)
     for st in guide.states_by_step:
         if len(st) != topo.num_tris:
             return False
         if not (
             check_mesh_isometry(topo, st)
             and check_non_crossing(topo, st)
-            and _in_bounds(st, design.sim_grid)
+            and _in_bounds(st, design.sim_grid_w, design.sim_grid_h)
         ):
             return False
 
@@ -1983,7 +1998,7 @@ def verify_sequential_guide(design: PuzzleDesign, guide: SequentialGuide) -> boo
 
 def build_sequential_folding_guide(design: PuzzleDesign) -> SequentialGuide:
     """Build a verified step-by-step folding guide from any `PuzzleDesign`."""
-    topo = get_topology(design.sim_grid)
+    topo = get_topology(design.sim_grid_w, design.sim_grid_h)
     guide_steps: List[FoldStep] = []
     guide_states: List[List[TriangleState]] = [list(design.states_by_step[0])]
     expanded = False
