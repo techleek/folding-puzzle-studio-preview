@@ -86,6 +86,9 @@ _MC_MOV_MOV_Z_SEP_FRAC = 0.85  # Minimum fraction of layer_step separating co-lo
 _MC_MOV_MOV_XY_T_START = 0.75  # Progress where late corner XY alignment begins pulling co-located moving layers together
 _MC_MOV_MOV_XY_STIFFNESS = 0.65  # XY corner alignment stiffness applied across (_MC_MOV_MOV_XY_T_START, 1.0]
 _MC_MOV_MOV_Z_GS_ITERS = 12  # Post-PBD Gauss-Seidel iterations projecting moving-vs-moving Z pairs and Z clamps
+_MC_GS_EDGE_STIFFNESS = 0.95  # Strain-limiting edge correction stiffness interleaved in post-PBD Z-GS passes
+_MC_GS_EDGE_STRAIN_MIN = 0.92  # Lower edge/rest-length deadband bound for post-PBD Z-GS strain limiting
+_MC_GS_EDGE_STRAIN_MAX = 1.15  # Upper edge/rest-length deadband bound for post-PBD Z-GS strain limiting
 _MC_BELOW_LIFT_MAX_FRAC = 0.22  # Grid-scaled maximum downward clearance floor for -Z pocketed layers below base
 _MC_FP_XY_MAX = 0.08  # Max XY separation permitted across folded non-CP crease vertex pairs
 _MC_POCKET_CAP_T_START = 0.55  # Progress where late pocket Z caps/floors begin smoothly blending in
@@ -1584,14 +1587,17 @@ def _relax_mc_vertices_pbd(
     Per-iteration order:
       1. Edge-length constraints (`edge_list`)
       2. Fold-pair distance & optional XY separation constraints (`fp_list`)
-      3. Co-located moving-vs-moving corner Z separation & optional XY alignment (`mm_corner_pairs`, scaled by `w_pbd = late_weight ** 4` and `xy_align_w`)
-      4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds, followed by `z_gs_iters` post-PBD Gauss-Seidel Z separation/clamp passes (`w_gs = late_weight ** 6`).
+      3. Co-located moving-vs-moving corner Z separation & optional XY alignment (`mm_corner_pairs`, scaled by `w_late = late_weight ** 4` and `xy_align_w`)
+      4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds, followed by `z_gs_iters` post-PBD Gauss-Seidel Z separation/clamp passes (`w_late = late_weight ** 4`).
 
     When `late_weight == 1.0` and `late_slack == 0.0` (the defaults), late caps/floors (`v_late_*`,
     `v_lifted_late_cap_base`, `v_lowered_late_floor_base`) act as strict clamps identical to the always-active
     clamps. During the `_MC_POCKET_CAP_T_START`..`_MC_POCKET_CAP_T_END` transition (`0.0 < late_weight < 1.0`),
-    smooth weights (`w_pbd = late_weight ** 4`, `w_gs = late_weight ** 6`) and `late_slack`
+    smooth weight `w_late = late_weight ** 4` and `late_slack`
     relax those bounds smoothly so arching flaps ease into pockets without mid-fold Z teleports.
+    When `iterations > 0` and `w_late > 0.0`, the final `z_gs_iters` passes interleave strain-limiting
+    `_project_edges(_MC_GS_EDGE_STIFFNESS * lw_clamped, _MC_GS_EDGE_STRAIN_MIN, _MC_GS_EDGE_STRAIN_MAX)`
+    so Z corrections do not collapse triangle edges outside `[0.92, 1.15]`.
     Nearest-segment pocket peel offsets are refreshed every `_MC_PEEL_REFRESH_STRIDE` iterations
     and on the final iteration.
     """
@@ -1601,15 +1607,77 @@ def _relax_mc_vertices_pbd(
     lowered_cap_dz = [0.0] * len(v_lowered_always_cap_base) if v_lowered_always_cap_base else []
 
     if late_weight <= 0.0:
-        w_pbd = 0.0
-        w_gs = 0.0
+        lw_clamped = 0.0
+        w_late = 0.0
     elif late_weight >= 1.0:
-        w_pbd = 1.0
-        w_gs = 1.0
+        lw_clamped = 1.0
+        w_late = 1.0
     else:
-        lw2 = late_weight * late_weight
-        w_pbd = lw2 * lw2
-        w_gs = w_pbd * lw2
+        lw_clamped = late_weight
+        lw2 = lw_clamped * lw_clamped
+        w_late = lw2 * lw2
+
+    def _project_edges(e_stiff: float, lo_r: float = 1.0, hi_r: float = 1.0) -> None:
+        has_deadband = lo_r < hi_r
+        for (a_v, b_v), l0 in edge_list:
+            pa, pb = pos[a_v], pos[b_v]
+            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist_l < 1e-9:
+                continue
+            if has_deadband:
+                lo = lo_r * l0
+                hi = hi_r * l0
+                if dist_l < lo:
+                    err = (dist_l - lo) / dist_l
+                elif dist_l > hi:
+                    err = (dist_l - hi) / dist_l
+                else:
+                    continue
+            else:
+                err = (dist_l - l0) / dist_l
+            wa = 0.0 if a_v in pinned else 1.0
+            wb = 0.0 if b_v in pinned else 1.0
+            corr = e_stiff * err / (wa + wb)
+            if wa:
+                pa[0] += dx * corr
+                pa[1] += dy * corr
+                pa[2] += dz * corr
+            if wb:
+                pb[0] -= dx * corr
+                pb[1] -= dy * corr
+                pb[2] -= dz * corr
+
+    def _project_fp() -> None:
+        for (a_v, b_v), d_max in fp_list:
+            pa, pb = pos[a_v], pos[b_v]
+            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
+            wa = 0.0 if a_v in pinned else 1.0
+            wb = 0.0 if b_v in pinned else 1.0
+            wsum = wa + wb
+            if dist_l > d_max and dist_l >= 1e-9:
+                err = (dist_l - d_max) / dist_l
+                corr = fp_stiffness * err / wsum
+                if wa:
+                    pa[0] += dx * corr
+                    pa[1] += dy * corr
+                    pa[2] += dz * corr
+                if wb:
+                    pb[0] -= dx * corr
+                    pb[1] -= dy * corr
+                    pb[2] -= dz * corr
+            if enforce_fp_xy:
+                ddx, ddy = pb[0] - pa[0], pb[1] - pa[1]
+                dxy = math.sqrt(ddx * ddx + ddy * ddy)
+                if dxy > _MC_FP_XY_MAX:
+                    cxy = fp_stiffness * ((dxy - _MC_FP_XY_MAX) / dxy) / wsum
+                    if wa:
+                        pa[0] += ddx * cxy
+                        pa[1] += ddy * cxy
+                    if wb:
+                        pb[0] -= ddx * cxy
+                        pb[1] -= ddy * cxy
 
     def _project_mm_z(apply_xy: bool, w_z: float) -> None:
         if not mm_corner_pairs:
@@ -1710,62 +1778,22 @@ def _relax_mc_vertices_pbd(
                         pos[vk][2] += w_late * (zf_eff - pos[vk][2])
 
     for it in range(iterations):
-        for (a_v, b_v), l0 in edge_list:
-            pa, pb = pos[a_v], pos[b_v]
-            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if dist_l < 1e-9:
-                continue
-            err = (dist_l - l0) / dist_l
-            wa = 0.0 if a_v in pinned else 1.0
-            wb = 0.0 if b_v in pinned else 1.0
-            corr = _MC_EDGE_STIFFNESS * err / (wa + wb)
-            if wa:
-                pa[0] += dx * corr
-                pa[1] += dy * corr
-                pa[2] += dz * corr
-            if wb:
-                pb[0] -= dx * corr
-                pb[1] -= dy * corr
-                pb[2] -= dz * corr
-
-        for (a_v, b_v), d_max in fp_list:
-            pa, pb = pos[a_v], pos[b_v]
-            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-            dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
-            wa = 0.0 if a_v in pinned else 1.0
-            wb = 0.0 if b_v in pinned else 1.0
-            wsum = wa + wb
-            if dist_l > d_max and dist_l >= 1e-9:
-                err = (dist_l - d_max) / dist_l
-                corr = fp_stiffness * err / wsum
-                if wa:
-                    pa[0] += dx * corr
-                    pa[1] += dy * corr
-                    pa[2] += dz * corr
-                if wb:
-                    pb[0] -= dx * corr
-                    pb[1] -= dy * corr
-                    pb[2] -= dz * corr
-            if enforce_fp_xy:
-                ddx, ddy = pb[0] - pa[0], pb[1] - pa[1]
-                dxy = math.sqrt(ddx * ddx + ddy * ddy)
-                if dxy > _MC_FP_XY_MAX:
-                    cxy = fp_stiffness * ((dxy - _MC_FP_XY_MAX) / dxy) / wsum
-                    if wa:
-                        pa[0] += ddx * cxy
-                        pa[1] += ddy * cxy
-                    if wb:
-                        pb[0] -= ddx * cxy
-                        pb[1] -= ddy * cxy
-
-        _project_mm_z(True, w_pbd)
+        _project_edges(_MC_EDGE_STIFFNESS, 1.0, 1.0)
+        _project_fp()
+        _project_mm_z(True, w_late)
         refresh_peel = (it % _MC_PEEL_REFRESH_STRIDE == 0) or (it == iterations - 1)
-        _apply_z_clamps(refresh_peel, w_pbd)
+        _apply_z_clamps(refresh_peel, w_late)
 
+    gs_edge_stiff = (_MC_GS_EDGE_STIFFNESS * lw_clamped) if (iterations > 0 and w_late > 0.0) else 0.0
     for g_it in range(z_gs_iters):
-        _project_mm_z(False, w_gs)
-        _apply_z_clamps(g_it == 0 and iterations <= 0, w_gs)
+        if gs_edge_stiff > 0.0:
+            _project_edges(gs_edge_stiff, _MC_GS_EDGE_STRAIN_MIN, _MC_GS_EDGE_STRAIN_MAX)
+        _project_mm_z(False, w_late)
+        refresh_gs = (
+            (g_it == 0 and iterations <= 0)
+            or (gs_edge_stiff > 0.0 and ((g_it % _MC_PEEL_REFRESH_STRIDE == 0) or (g_it == z_gs_iters - 1)))
+        )
+        _apply_z_clamps(refresh_gs, w_late)
 
 
 def _squash_kinematics_schedule(
@@ -4560,6 +4588,149 @@ def _sort_scene_tris(
             flat_z[i] = tri.plane_offset
 
     adj: List[List[int]] = [[] for _ in range(m)]
+    px_buf0 = [0.0] * 8
+    py_buf0 = [0.0] * 8
+    px_buf1 = [0.0] * 8
+    py_buf1 = [0.0] * 8
+    cbx = [0.0, 0.0, 0.0]
+    cby = [0.0, 0.0, 0.0]
+
+    def _classify_overlap_pair(a_idx: int, b_idx: int) -> Optional[Tuple[int, int, float]]:
+        """Classify overlap `(a_idx, b_idx)` as `(direction, tier, sep)` or `None` if tied/disjoint."""
+        tri_a = ordered_base[a_idx].tri
+        tri_b = ordered_base[b_idx].tri
+        flat_both = is_flat_z[a_idx] and is_flat_z[b_idx]
+        if flat_both:
+            if (
+                abs(flat_z[a_idx] - flat_z[b_idx]) <= 1e-6
+                and abs(tri_a.stack_rank - tri_b.stack_rank) <= 1e-6
+            ):
+                return None
+
+        px_a, py_a, px_b, py_b = px_buf0, py_buf0, px_buf1, py_buf1
+        px_a[0] = sx0_arr[a_idx]
+        py_a[0] = sy0_arr[a_idx]
+        px_a[1] = sx1_arr[a_idx]
+        py_a[1] = sy1_arr[a_idx]
+        px_a[2] = sx2_arr[a_idx]
+        py_a[2] = sy2_arr[a_idx]
+        n_pts = 3
+        cbx[0], cby[0] = sx0_arr[b_idx], sy0_arr[b_idx]
+        cbx[1], cby[1] = sx1_arr[b_idx], sy1_arr[b_idx]
+        cbx[2], cby[2] = sx2_arr[b_idx], sy2_arr[b_idx]
+
+        for k in range(3):
+            ax_c, ay_c = cbx[k], cby[k]
+            kn = 0 if k == 2 else k + 1
+            ex = cbx[kn] - ax_c
+            ey = cby[kn] - ay_c
+            out_n = 0
+            for idx_p in range(n_pts):
+                nxt_p = 0 if idx_p + 1 == n_pts else idx_p + 1
+                cx_p, cy_p = px_a[idx_p], py_a[idx_p]
+                nx_p, ny_p = px_a[nxt_p], py_a[nxt_p]
+                d_cur = ex * (cy_p - ay_c) - ey * (cx_p - ax_c)
+                d_nxt = ex * (ny_p - ay_c) - ey * (nx_p - ax_c)
+                if d_cur >= -1e-9:
+                    px_b[out_n] = cx_p
+                    py_b[out_n] = cy_p
+                    out_n += 1
+                    if d_nxt < -1e-9:
+                        tv = d_cur / (d_cur - d_nxt)
+                        px_b[out_n] = cx_p + tv * (nx_p - cx_p)
+                        py_b[out_n] = cy_p + tv * (ny_p - cy_p)
+                        out_n += 1
+                elif d_nxt >= -1e-9:
+                    tv = d_cur / (d_cur - d_nxt)
+                    px_b[out_n] = cx_p + tv * (nx_p - cx_p)
+                    py_b[out_n] = cy_p + tv * (ny_p - cy_p)
+                    out_n += 1
+            n_pts = out_n
+            if n_pts < 3:
+                return None
+            px_a, px_b = px_b, px_a
+            py_a, py_b = py_b, py_a
+
+        area2 = 0.0
+        ov_cx = 0.0
+        ov_cy = 0.0
+        for idx_p in range(n_pts):
+            nxt_p = 0 if idx_p + 1 == n_pts else idx_p + 1
+            px0, py0 = px_a[idx_p], py_a[idx_p]
+            px1, py1 = px_a[nxt_p], py_a[nxt_p]
+            cr = px0 * py1 - px1 * py0
+            area2 += cr
+            ov_cx += (px0 + px1) * cr
+            ov_cy += (py0 + py1) * cr
+        if abs(area2) < _MIN_OVERLAP_AREA2:
+            return None
+
+        if flat_both:
+            fz_a = flat_z[a_idx]
+            fz_b = flat_z[b_idx]
+            off_diff = fz_a - fz_b
+            vsgn = cam_pz - 0.5 * (fz_a + fz_b)
+            dn = off_diff * (1.0 if vsgn >= 0.0 else -1.0)
+            if abs(dn) > 1e-6:
+                return (-1 if dn > 0.0 else 1, _SCC_TIER_PLANE, round(abs(dn), 6))
+            if abs(tri_a.stack_rank - tri_b.stack_rank) > 1e-6:
+                return (1 if tri_a.stack_rank < tri_b.stack_rank else -1, _SCC_TIER_TIE, _SCC_TIE_STACK_RANK)
+            return None
+
+        ov_x = ov_cx / (3.0 * area2)
+        ov_y = ov_cy / (3.0 * area2)
+        ray_u = (ov_x - cam_cx) / cam_focal
+        ray_v = (cam_cy - ov_y) / cam_focal
+        rx = cam_fx + ray_u * cam_rx + ray_v * cam_ux
+        ry = cam_fy + ray_u * cam_ry + ray_v * cam_uy
+        rz = cam_fz + ray_u * cam_rz + ray_v * cam_uz
+
+        du: Optional[float] = None
+        if plane_ok[a_idx]:
+            den_u = rx * pnx_arr[a_idx] + ry * pny_arr[a_idx] + rz * pnz_arr[a_idx]
+            if abs(den_u) >= 1e-9:
+                du = pnum_arr[a_idx] / den_u
+        dv: Optional[float] = None
+        if plane_ok[b_idx]:
+            den_v = rx * pnx_arr[b_idx] + ry * pny_arr[b_idx] + rz * pnz_arr[b_idx]
+            if abs(den_v) >= 1e-9:
+                dv = pnum_arr[b_idx] / den_v
+
+        if du is not None and dv is not None and du > 0.0 and dv > 0.0 and abs(du - dv) > _OVERLAP_DEPTH_EPS:
+            return (1 if du > dv else -1, _SCC_TIER_RAY, round(abs(du - dv), 6))
+
+        if tri_a.plane_normal is not None and tri_b.plane_normal is not None:
+            n_ref = tri_a.plane_normal
+            ndot = (
+                n_ref[0] * tri_b.plane_normal[0]
+                + n_ref[1] * tri_b.plane_normal[1]
+                + n_ref[2] * tri_b.plane_normal[2]
+            )
+            if abs(ndot) > _COPLANAR_NORMAL_DOT:
+                cu = ordered_base[a_idx].centroid
+                cv = ordered_base[b_idx].centroid
+                mid0 = 0.5 * (cu[0] + cv[0])
+                mid1 = 0.5 * (cu[1] + cv[1])
+                mid2 = 0.5 * (cu[2] + cv[2])
+                vsgn = n_ref[0] * (cam_px - mid0) + n_ref[1] * (cam_py - mid1) + n_ref[2] * (cam_pz - mid2)
+                if abs(ndot) > 1.0 - 1e-6 and tri_a.plane_offset is not None and tri_b.plane_offset is not None:
+                    off_diff = tri_a.plane_offset - (tri_b.plane_offset if ndot >= 0.0 else -tri_b.plane_offset)
+                else:
+                    off_diff = (
+                        (cu[0] - cv[0]) * n_ref[0]
+                        + (cu[1] - cv[1]) * n_ref[1]
+                        + (cu[2] - cv[2]) * n_ref[2]
+                    )
+                dn = off_diff * (1.0 if vsgn >= 0.0 else -1.0)
+                if abs(dn) > 1e-6:
+                    return (-1 if dn > 0.0 else 1, _SCC_TIER_PLANE, round(abs(dn), 6))
+
+        if tri_a.draw_pass != tri_b.draw_pass:
+            return (1 if tri_a.draw_pass < tri_b.draw_pass else -1, _SCC_TIER_TIE, _SCC_TIE_DRAW_PASS)
+        if abs(tri_a.stack_rank - tri_b.stack_rank) > 1e-6:
+            return (1 if tri_a.stack_rank < tri_b.stack_rank else -1, _SCC_TIER_TIE, _SCC_TIE_STACK_RANK)
+        return None
+
     if gx0 < math.inf:
         inv_gw = 16.0 / max(1e-6, gx1 - gx0)
         inv_gh = 16.0 / max(1e-6, gy1 - gy0)
@@ -4580,13 +4751,6 @@ def _sort_scene_tris(
                 for cx in range(cx0, cx1 + 1):
                     buckets[row_off + cx].append(i)
 
-        px_a = [0.0] * 8
-        py_a = [0.0] * 8
-        px_b = [0.0] * 8
-        py_b = [0.0] * 8
-        cbx = [0.0] * 3
-        cby = [0.0] * 3
-
         for cy in range(16):
             row_off = cy * 16
             for cx in range(16):
@@ -4602,9 +4766,6 @@ def _sort_scene_tris(
                     uy1 = y1_arr[u]
                     ucx0 = cx0_arr[u]
                     ucy0 = cy0_arr[u]
-                    tri_u = ordered_base[u].tri
-                    flat_u = is_flat_z[u]
-                    fz_u = flat_z[u]
                     for bi in range(ai + 1, blen):
                         v = bkt[bi]
                         if (cx0_arr[v] if cx0_arr[v] > ucx0 else ucx0) != cx:
@@ -4618,169 +4779,9 @@ def _sort_scene_tris(
                             or y1_arr[v] <= uy0 + _BBOX_OVERLAP_PAD
                         ):
                             continue
-                        tri_v = ordered_base[v].tri
-                        flat_both = flat_u and is_flat_z[v]
-                        if flat_both:
-                            if (
-                                abs(fz_u - flat_z[v]) <= 1e-6
-                                and abs(tri_u.stack_rank - tri_v.stack_rank) <= 1e-6
-                            ):
-                                continue
-
-                        px_a[0] = sx0_arr[u]
-                        py_a[0] = sy0_arr[u]
-                        px_a[1] = sx1_arr[u]
-                        py_a[1] = sy1_arr[u]
-                        px_a[2] = sx2_arr[u]
-                        py_a[2] = sy2_arr[u]
-                        n_pts = 3
-                        cbx[0], cby[0] = sx0_arr[v], sy0_arr[v]
-                        cbx[1], cby[1] = sx1_arr[v], sy1_arr[v]
-                        cbx[2], cby[2] = sx2_arr[v], sy2_arr[v]
-
-                        for k in range(3):
-                            ax_c, ay_c = cbx[k], cby[k]
-                            kn = 0 if k == 2 else k + 1
-                            ex = cbx[kn] - ax_c
-                            ey = cby[kn] - ay_c
-                            out_n = 0
-                            for idx_p in range(n_pts):
-                                nxt_p = 0 if idx_p + 1 == n_pts else idx_p + 1
-                                cx_p, cy_p = px_a[idx_p], py_a[idx_p]
-                                nx_p, ny_p = px_a[nxt_p], py_a[nxt_p]
-                                d_cur = ex * (cy_p - ay_c) - ey * (cx_p - ax_c)
-                                d_nxt = ex * (ny_p - ay_c) - ey * (nx_p - ax_c)
-                                if d_cur >= -1e-9:
-                                    px_b[out_n] = cx_p
-                                    py_b[out_n] = cy_p
-                                    out_n += 1
-                                    if d_nxt < -1e-9:
-                                        tv = d_cur / (d_cur - d_nxt)
-                                        px_b[out_n] = cx_p + tv * (nx_p - cx_p)
-                                        py_b[out_n] = cy_p + tv * (ny_p - cy_p)
-                                        out_n += 1
-                                elif d_nxt >= -1e-9:
-                                    tv = d_cur / (d_cur - d_nxt)
-                                    px_b[out_n] = cx_p + tv * (nx_p - cx_p)
-                                    py_b[out_n] = cy_p + tv * (ny_p - cy_p)
-                                    out_n += 1
-                            n_pts = out_n
-                            if n_pts < 3:
-                                break
-                            px_a, px_b = px_b, px_a
-                            py_a, py_b = py_b, py_a
-
-                        if n_pts < 3:
-                            continue
-
-                        area2 = 0.0
-                        ov_cx = 0.0
-                        ov_cy = 0.0
-                        for idx_p in range(n_pts):
-                            nxt_p = 0 if idx_p + 1 == n_pts else idx_p + 1
-                            px0, py0 = px_a[idx_p], py_a[idx_p]
-                            px1, py1 = px_a[nxt_p], py_a[nxt_p]
-                            cr = px0 * py1 - px1 * py0
-                            area2 += cr
-                            ov_cx += (px0 + px1) * cr
-                            ov_cy += (py0 + py1) * cr
-                        if abs(area2) < _MIN_OVERLAP_AREA2:
-                            continue
-
-                        if flat_both:
-                            fz_v = flat_z[v]
-                            off_diff = fz_u - fz_v
-                            vsgn = cam_pz - 0.5 * (fz_u + fz_v)
-                            dn = off_diff * (1.0 if vsgn >= 0.0 else -1.0)
-                            if abs(dn) > 1e-6:
-                                if dn > 0.0:
-                                    adj[v].append(u)
-                                else:
-                                    adj[u].append(v)
-                            elif abs(tri_u.stack_rank - tri_v.stack_rank) > 1e-6:
-                                if tri_u.stack_rank < tri_v.stack_rank:
-                                    adj[u].append(v)
-                                else:
-                                    adj[v].append(u)
-                            continue
-
-                        ov_x = ov_cx / (3.0 * area2)
-                        ov_y = ov_cy / (3.0 * area2)
-                        ray_u = (ov_x - cam_cx) / cam_focal
-                        ray_v = (cam_cy - ov_y) / cam_focal
-                        rx = cam_fx + ray_u * cam_rx + ray_v * cam_ux
-                        ry = cam_fy + ray_u * cam_ry + ray_v * cam_uy
-                        rz = cam_fz + ray_u * cam_rz + ray_v * cam_uz
-
-                        du: Optional[float] = None
-                        if plane_ok[u]:
-                            den_u = rx * pnx_arr[u] + ry * pny_arr[u] + rz * pnz_arr[u]
-                            if abs(den_u) >= 1e-9:
-                                du = pnum_arr[u] / den_u
-                        dv: Optional[float] = None
-                        if plane_ok[v]:
-                            den_v = rx * pnx_arr[v] + ry * pny_arr[v] + rz * pnz_arr[v]
-                            if abs(den_v) >= 1e-9:
-                                dv = pnum_arr[v] / den_v
-
-                        if du is not None and dv is not None and du > 0.0 and dv > 0.0 and abs(du - dv) > _OVERLAP_DEPTH_EPS:
-                            if du > dv:
-                                adj[u].append(v)
-                            else:
-                                adj[v].append(u)
-                        elif (
-                            tri_u.plane_normal is not None
-                            and tri_v.plane_normal is not None
-                            and abs(
-                                tri_u.plane_normal[0] * tri_v.plane_normal[0]
-                                + tri_u.plane_normal[1] * tri_v.plane_normal[1]
-                                + tri_u.plane_normal[2] * tri_v.plane_normal[2]
-                            )
-                            > _COPLANAR_NORMAL_DOT
-                        ):
-                            n_ref = tri_u.plane_normal
-                            ndot = (
-                                n_ref[0] * tri_v.plane_normal[0]
-                                + n_ref[1] * tri_v.plane_normal[1]
-                                + n_ref[2] * tri_v.plane_normal[2]
-                            )
-                            cu = ordered_base[u].centroid
-                            cv = ordered_base[v].centroid
-                            mid0 = 0.5 * (cu[0] + cv[0])
-                            mid1 = 0.5 * (cu[1] + cv[1])
-                            mid2 = 0.5 * (cu[2] + cv[2])
-                            vsgn = n_ref[0] * (cam_px - mid0) + n_ref[1] * (cam_py - mid1) + n_ref[2] * (cam_pz - mid2)
-                            if abs(ndot) > 1.0 - 1e-6 and tri_u.plane_offset is not None and tri_v.plane_offset is not None:
-                                off_diff = tri_u.plane_offset - (tri_v.plane_offset if ndot >= 0.0 else -tri_v.plane_offset)
-                            else:
-                                off_diff = (
-                                    (cu[0] - cv[0]) * n_ref[0]
-                                    + (cu[1] - cv[1]) * n_ref[1]
-                                    + (cu[2] - cv[2]) * n_ref[2]
-                                )
-                            dn = off_diff * (1.0 if vsgn >= 0.0 else -1.0)
-                            if abs(dn) > 1e-6:
-                                if dn > 0.0:
-                                    adj[v].append(u)
-                                else:
-                                    adj[u].append(v)
-                            elif tri_u.draw_pass != tri_v.draw_pass:
-                                if tri_u.draw_pass < tri_v.draw_pass:
-                                    adj[u].append(v)
-                                else:
-                                    adj[v].append(u)
-                            elif abs(tri_u.stack_rank - tri_v.stack_rank) > 1e-6:
-                                if tri_u.stack_rank < tri_v.stack_rank:
-                                    adj[u].append(v)
-                                else:
-                                    adj[v].append(u)
-                        elif tri_u.draw_pass != tri_v.draw_pass:
-                            if tri_u.draw_pass < tri_v.draw_pass:
-                                adj[u].append(v)
-                            else:
-                                adj[v].append(u)
-                        elif abs(tri_u.stack_rank - tri_v.stack_rank) > 1e-6:
-                            if tri_u.stack_rank < tri_v.stack_rank:
+                        cls_res = _classify_overlap_pair(u, v)
+                        if cls_res is not None:
+                            if cls_res[0] > 0:
                                 adj[u].append(v)
                             else:
                                 adj[v].append(u)
@@ -4788,122 +4789,6 @@ def _sort_scene_tris(
     for nbrs in adj:
         if len(nbrs) > 1:
             nbrs.sort()
-
-    def _edge_weight_for_pair(u: int, v: int) -> Tuple[int, float]:
-        """Classify directed overlap edge `(u, v)` lazily for cyclic SCC breaking."""
-        a_idx, b_idx = (u, v) if u < v else (v, u)
-        tri_a = ordered_base[a_idx].tri
-        tri_b = ordered_base[b_idx].tri
-        if is_flat_z[a_idx] and is_flat_z[b_idx]:
-            dn = abs(flat_z[a_idx] - flat_z[b_idx])
-            if dn > 1e-6:
-                return (_SCC_TIER_PLANE, round(dn, 6))
-            return (_SCC_TIER_TIE, _SCC_TIE_STACK_RANK)
-
-        px_a_e = [sx0_arr[a_idx], sx1_arr[a_idx], sx2_arr[a_idx], 0.0, 0.0, 0.0, 0.0, 0.0]
-        py_a_e = [sy0_arr[a_idx], sy1_arr[a_idx], sy2_arr[a_idx], 0.0, 0.0, 0.0, 0.0, 0.0]
-        px_b_e = [0.0] * 8
-        py_b_e = [0.0] * 8
-        cbx_e = (sx0_arr[b_idx], sx1_arr[b_idx], sx2_arr[b_idx])
-        cby_e = (sy0_arr[b_idx], sy1_arr[b_idx], sy2_arr[b_idx])
-        n_pts = 3
-        for k in range(3):
-            ax_c, ay_c = cbx_e[k], cby_e[k]
-            kn = 0 if k == 2 else k + 1
-            ex, ey = cbx_e[kn] - ax_c, cby_e[kn] - ay_c
-            out_n = 0
-            for idx_p in range(n_pts):
-                nxt_p = 0 if idx_p + 1 == n_pts else idx_p + 1
-                cx_p, cy_p = px_a_e[idx_p], py_a_e[idx_p]
-                nx_p, ny_p = px_a_e[nxt_p], py_a_e[nxt_p]
-                d_cur = ex * (cy_p - ay_c) - ey * (cx_p - ax_c)
-                d_nxt = ex * (ny_p - ay_c) - ey * (nx_p - ax_c)
-                if d_cur >= -1e-9:
-                    px_b_e[out_n] = cx_p
-                    py_b_e[out_n] = cy_p
-                    out_n += 1
-                    if d_nxt < -1e-9:
-                        tv = d_cur / (d_cur - d_nxt)
-                        px_b_e[out_n] = cx_p + tv * (nx_p - cx_p)
-                        py_b_e[out_n] = cy_p + tv * (ny_p - cy_p)
-                        out_n += 1
-                elif d_nxt >= -1e-9:
-                    tv = d_cur / (d_cur - d_nxt)
-                    px_b_e[out_n] = cx_p + tv * (nx_p - cx_p)
-                    py_b_e[out_n] = cy_p + tv * (ny_p - cy_p)
-                    out_n += 1
-            n_pts = out_n
-            if n_pts < 3:
-                return (_SCC_TIER_TIE, _SCC_TIE_STACK_RANK)
-            px_a_e, px_b_e = px_b_e, px_a_e
-            py_a_e, py_b_e = py_b_e, py_a_e
-
-        area2 = 0.0
-        ov_cx = 0.0
-        ov_cy = 0.0
-        for idx_p in range(n_pts):
-            nxt_p = 0 if idx_p + 1 == n_pts else idx_p + 1
-            px0, py0 = px_a_e[idx_p], py_a_e[idx_p]
-            px1, py1 = px_a_e[nxt_p], py_a_e[nxt_p]
-            cr = px0 * py1 - px1 * py0
-            area2 += cr
-            ov_cx += (px0 + px1) * cr
-            ov_cy += (py0 + py1) * cr
-        if abs(area2) < _MIN_OVERLAP_AREA2:
-            return (_SCC_TIER_TIE, _SCC_TIE_STACK_RANK)
-
-        ov_x = ov_cx / (3.0 * area2)
-        ov_y = ov_cy / (3.0 * area2)
-        ray_u = (ov_x - cam_cx) / cam_focal
-        ray_v = (cam_cy - ov_y) / cam_focal
-        rx = cam_fx + ray_u * cam_rx + ray_v * cam_ux
-        ry = cam_fy + ray_u * cam_ry + ray_v * cam_uy
-        rz = cam_fz + ray_u * cam_rz + ray_v * cam_uz
-        du: Optional[float] = None
-        if plane_ok[a_idx]:
-            den_u = rx * pnx_arr[a_idx] + ry * pny_arr[a_idx] + rz * pnz_arr[a_idx]
-            if abs(den_u) >= 1e-9:
-                du = pnum_arr[a_idx] / den_u
-        dv: Optional[float] = None
-        if plane_ok[b_idx]:
-            den_v = rx * pnx_arr[b_idx] + ry * pny_arr[b_idx] + rz * pnz_arr[b_idx]
-            if abs(den_v) >= 1e-9:
-                dv = pnum_arr[b_idx] / den_v
-        if du is not None and dv is not None and du > 0.0 and dv > 0.0 and abs(du - dv) > _OVERLAP_DEPTH_EPS:
-            return (_SCC_TIER_RAY, round(abs(du - dv), 6))
-
-        if (
-            tri_a.plane_normal is not None
-            and tri_b.plane_normal is not None
-            and abs(
-                tri_a.plane_normal[0] * tri_b.plane_normal[0]
-                + tri_a.plane_normal[1] * tri_b.plane_normal[1]
-                + tri_a.plane_normal[2] * tri_b.plane_normal[2]
-            )
-            > _COPLANAR_NORMAL_DOT
-        ):
-            n_ref = tri_a.plane_normal
-            ndot = (
-                n_ref[0] * tri_b.plane_normal[0]
-                + n_ref[1] * tri_b.plane_normal[1]
-                + n_ref[2] * tri_b.plane_normal[2]
-            )
-            cu = ordered_base[a_idx].centroid
-            cv = ordered_base[b_idx].centroid
-            if abs(ndot) > 1.0 - 1e-6 and tri_a.plane_offset is not None and tri_b.plane_offset is not None:
-                off_diff = tri_a.plane_offset - (tri_b.plane_offset if ndot >= 0.0 else -tri_b.plane_offset)
-            else:
-                off_diff = (
-                    (cu[0] - cv[0]) * n_ref[0]
-                    + (cu[1] - cv[1]) * n_ref[1]
-                    + (cu[2] - cv[2]) * n_ref[2]
-                )
-            if abs(off_diff) > 1e-6:
-                return (_SCC_TIER_PLANE, round(abs(off_diff), 6))
-
-        if tri_a.draw_pass != tri_b.draw_pass:
-            return (_SCC_TIER_TIE, _SCC_TIE_DRAW_PASS)
-        return (_SCC_TIER_TIE, _SCC_TIE_STACK_RANK)
 
     sccs = _tarjan_sccs(m, adj)
     comp_pos = [-1] * m
@@ -4920,7 +4805,12 @@ def _sort_scene_tris(
                 lv = comp_pos[v_orig]
                 if lv >= 0:
                     out_lu.append(lv)
-                    tier, sep = _edge_weight_for_pair(u_orig, v_orig)
+                    a_idx, b_idx = (u_orig, v_orig) if u_orig < v_orig else (v_orig, u_orig)
+                    cls_res = _classify_overlap_pair(a_idx, b_idx)
+                    if cls_res is not None:
+                        tier, sep = cls_res[1], cls_res[2]
+                    else:
+                        tier, sep = _SCC_TIER_TIE, _SCC_TIE_STACK_RANK
                     int_edges.append((tier, sep, u_orig, v_orig, lu, lv))
         for u_orig in comp:
             comp_pos[u_orig] = -1

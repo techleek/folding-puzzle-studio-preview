@@ -161,6 +161,9 @@
   const MC_MOV_MOV_XY_T_START = 0.75;
   const MC_MOV_MOV_XY_STIFFNESS = 0.65;
   const MC_MOV_MOV_Z_GS_ITERS = 12;
+  const MC_GS_EDGE_STIFFNESS = 0.95;
+  const MC_GS_EDGE_STRAIN_MIN = 0.92;
+  const MC_GS_EDGE_STRAIN_MAX = 1.15;
   const MC_BELOW_LIFT_MAX_FRAC = 0.22;
   const MC_FP_XY_MAX = 0.08;
   const MC_POCKET_CAP_T_START = 0.55;
@@ -2352,15 +2355,15 @@
     const loweredFlrDz = new Float64Array(vLoweredLateFloorBase ? vLoweredLateFloorBase.length : 0);
     const loweredCapDz = new Float64Array(vLoweredAlwaysCapBase ? vLoweredAlwaysCapBase.length : 0);
 
-    let wPbd = 0.0;
-    let wGs = 0.0;
+    let lwClamped = 0.0;
+    let wLate = 0.0;
     if (lateWeight >= 1.0) {
-      wPbd = 1.0;
-      wGs = 1.0;
+      lwClamped = 1.0;
+      wLate = 1.0;
     } else if (lateWeight > 0.0) {
-      const lw2 = lateWeight * lateWeight;
-      wPbd = lw2 * lw2;
-      wGs = wPbd * lw2;
+      lwClamped = lateWeight;
+      const lw2 = lwClamped * lwClamped;
+      wLate = lw2 * lw2;
     }
 
     const projectMmZ = (applyXy, wZ) => {
@@ -2499,21 +2502,37 @@
       }
     };
 
-    for (let iter = 0; iter < iterations; iter++) {
+    const projectEdges = (eStiff, loR = 1.0, hiR = 1.0) => {
+      const hasDeadband = loR < hiR;
       for (let ei = 0; ei < edgeList.length; ei++) {
         const { a, b, l0 } = edgeList[ei];
         const pa = pos[a], pb = pos[b];
         const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
         const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
         if (distL < 1e-9) continue;
-        const err = (distL - l0) / distL;
+        let err;
+        if (hasDeadband) {
+          const lo = loR * l0;
+          const hi = hiR * l0;
+          if (distL < lo) {
+            err = (distL - lo) / distL;
+          } else if (distL > hi) {
+            err = (distL - hi) / distL;
+          } else {
+            continue;
+          }
+        } else {
+          err = (distL - l0) / distL;
+        }
         const wa = nodePinned[a] ? 0.0 : 1.0;
         const wb = nodePinned[b] ? 0.0 : 1.0;
-        const corr = (MC_EDGE_STIFFNESS * err) / (wa + wb);
+        const corr = (eStiff * err) / (wa + wb);
         if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
         if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
       }
+    };
 
+    const projectFp = () => {
       for (let fi = 0; fi < fpList.length; fi++) {
         const { a, b } = fpList[fi];
         const dMax = fpDMax[fi];
@@ -2539,15 +2558,26 @@
           }
         }
       }
+    };
 
-      projectMmZ(true, wPbd);
+    for (let iter = 0; iter < iterations; iter++) {
+      projectEdges(MC_EDGE_STIFFNESS, 1.0, 1.0);
+      projectFp();
+      projectMmZ(true, wLate);
       const refreshPeel = (iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === iterations - 1);
-      applyZClamps(refreshPeel, wPbd);
+      applyZClamps(refreshPeel, wLate);
     }
 
+    const gsEdgeStiff = iterations > 0 && wLate > 0.0 ? MC_GS_EDGE_STIFFNESS * lwClamped : 0.0;
     for (let gIt = 0; gIt < zGsIters; gIt++) {
-      projectMmZ(false, wGs);
-      applyZClamps(gIt === 0 && iterations <= 0, wGs);
+      if (gsEdgeStiff > 0.0) {
+        projectEdges(gsEdgeStiff, MC_GS_EDGE_STRAIN_MIN, MC_GS_EDGE_STRAIN_MAX);
+      }
+      projectMmZ(false, wLate);
+      const refreshGs =
+        (gIt === 0 && iterations <= 0) ||
+        (gsEdgeStiff > 0.0 && ((gIt % MC_PEEL_REFRESH_STRIDE === 0) || (gIt === zGsIters - 1)));
+      applyZClamps(refreshGs, wLate);
     }
   }
 
@@ -4905,249 +4935,43 @@
     }
 
     const adj = Array.from({ length: m }, () => []);
-    if (gx0 < Infinity) {
-      const invGw = 32.0 / Math.max(1e-6, gx1 - gx0);
-      const invGh = 32.0 / Math.max(1e-6, gy1 - gy0);
-      const cx0Arr = new Int32Array(m);
-      const cy0Arr = new Int32Array(m);
-      const buckets = Array.from({ length: 1024 }, () => []);
-      for (let i = 0; i < m; i++) {
-        if (!triOk[i]) continue;
-        const cx0 = Math.max(0, Math.min(31, Math.floor((x0Arr[i] - gx0) * invGw)));
-        const cx1 = Math.max(0, Math.min(31, Math.floor((x1Arr[i] - gx0) * invGw)));
-        const cy0 = Math.max(0, Math.min(31, Math.floor((y0Arr[i] - gy0) * invGh)));
-        const cy1 = Math.max(0, Math.min(31, Math.floor((y1Arr[i] - gy0) * invGh)));
-        cx0Arr[i] = cx0;
-        cy0Arr[i] = cy0;
-        for (let cy = cy0; cy <= cy1; cy++) {
-          const rowOff = cy * 32;
-          for (let cx = cx0; cx <= cx1; cx++) {
-            buckets[rowOff + cx].push(i);
-          }
-        }
-      }
+    const pxBuf0 = new Float64Array(8);
+    const pyBuf0 = new Float64Array(8);
+    const pxBuf1 = new Float64Array(8);
+    const pyBuf1 = new Float64Array(8);
+    const cbx = new Float64Array(3);
+    const cby = new Float64Array(3);
 
-      const pxBuf0 = new Float64Array(8);
-      const pyBuf0 = new Float64Array(8);
-      const pxBuf1 = new Float64Array(8);
-      const pyBuf1 = new Float64Array(8);
-      const cbx = new Float64Array(3);
-      const cby = new Float64Array(3);
-
-      for (let cy = 0; cy < 32; cy++) {
-        const rowOff = cy * 32;
-        for (let cx = 0; cx < 32; cx++) {
-          const bkt = buckets[rowOff + cx];
-          const blen = bkt.length;
-          if (blen < 2) continue;
-          for (let ai = 0; ai < blen; ai++) {
-            const u = bkt[ai];
-            const ux0 = x0Arr[u];
-            const ux1 = x1Arr[u];
-            const uy0 = y0Arr[u];
-            const uy1 = y1Arr[u];
-            const ucx0 = cx0Arr[u];
-            const ucy0 = cy0Arr[u];
-            const triU = rawItems[u].tri;
-            const flatU = isFlatZ[u];
-            const fzU = flatZ[u];
-            for (let bi = ai + 1; bi < blen; bi++) {
-              const v = bkt[bi];
-              if ((cx0Arr[v] > ucx0 ? cx0Arr[v] : ucx0) !== cx) continue;
-              if ((cy0Arr[v] > ucy0 ? cy0Arr[v] : ucy0) !== cy) continue;
-              if (
-                ux1 <= x0Arr[v] + BBOX_OVERLAP_PAD ||
-                x1Arr[v] <= ux0 + BBOX_OVERLAP_PAD ||
-                uy1 <= y0Arr[v] + BBOX_OVERLAP_PAD ||
-                y1Arr[v] <= uy0 + BBOX_OVERLAP_PAD
-              ) {
-                continue;
-              }
-              const triV = rawItems[v].tri;
-              const flatBoth = flatU && isFlatZ[v];
-              if (flatBoth) {
-                if (
-                  Math.abs(fzU - flatZ[v]) <= 1e-6 &&
-                  Math.abs(triU.stackRank - triV.stackRank) <= 1e-6
-                ) {
-                  continue;
-                }
-              }
-
-              let pxA = pxBuf0, pyA = pyBuf0, pxB = pxBuf1, pyB = pyBuf1;
-              pxA[0] = sx0Arr[u];
-              pyA[0] = sy0Arr[u];
-              pxA[1] = sx1Arr[u];
-              pyA[1] = sy1Arr[u];
-              pxA[2] = sx2Arr[u];
-              pyA[2] = sy2Arr[u];
-              let nPts = 3;
-              cbx[0] = sx0Arr[v]; cby[0] = sy0Arr[v];
-              cbx[1] = sx1Arr[v]; cby[1] = sy1Arr[v];
-              cbx[2] = sx2Arr[v]; cby[2] = sy2Arr[v];
-
-              for (let k = 0; k < 3; k++) {
-                const axC = cbx[k], ayC = cby[k];
-                const kn = k === 2 ? 0 : k + 1;
-                const ex = cbx[kn] - axC;
-                const ey = cby[kn] - ayC;
-                let outN = 0;
-                for (let idxP = 0; idxP < nPts; idxP++) {
-                  const nxtP = idxP + 1 === nPts ? 0 : idxP + 1;
-                  const cxP = pxA[idxP], cyP = pyA[idxP];
-                  const nxP = pxA[nxtP], nyP = pyA[nxtP];
-                  const dCur = ex * (cyP - ayC) - ey * (cxP - axC);
-                  const dNxt = ex * (nyP - ayC) - ey * (nxP - axC);
-                  if (dCur >= -1e-9) {
-                    pxB[outN] = cxP;
-                    pyB[outN] = cyP;
-                    outN += 1;
-                    if (dNxt < -1e-9) {
-                      const tv = dCur / (dCur - dNxt);
-                      pxB[outN] = cxP + tv * (nxP - cxP);
-                      pyB[outN] = cyP + tv * (nyP - cyP);
-                      outN += 1;
-                    }
-                  } else if (dNxt >= -1e-9) {
-                    const tv = dCur / (dCur - dNxt);
-                    pxB[outN] = cxP + tv * (nxP - cxP);
-                    pyB[outN] = cyP + tv * (nyP - cyP);
-                    outN += 1;
-                  }
-                }
-                nPts = outN;
-                if (nPts < 3) break;
-                const tpx = pxA; pxA = pxB; pxB = tpx;
-                const tpy = pyA; pyA = pyB; pyB = tpy;
-              }
-              if (nPts < 3) continue;
-
-              let area2 = 0.0, ovCx = 0.0, ovCy = 0.0;
-              for (let idxP = 0; idxP < nPts; idxP++) {
-                const nxtP = idxP + 1 === nPts ? 0 : idxP + 1;
-                const px0 = pxA[idxP], py0 = pyA[idxP];
-                const px1 = pxA[nxtP], py1 = pyA[nxtP];
-                const cr = px0 * py1 - px1 * py0;
-                area2 += cr;
-                ovCx += (px0 + px1) * cr;
-                ovCy += (py0 + py1) * cr;
-              }
-              if (Math.abs(area2) < MIN_OVERLAP_AREA2) continue;
-
-              if (flatBoth) {
-                const fzV = flatZ[v];
-                const offDiff = fzU - fzV;
-                const vsgn = camPz - 0.5 * (fzU + fzV);
-                const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
-                if (Math.abs(dn) > 1e-6) {
-                  if (dn > 0.0) adj[v].push(u);
-                  else adj[u].push(v);
-                } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-                  if (triU.stackRank < triV.stackRank) adj[u].push(v);
-                  else adj[v].push(u);
-                }
-                continue;
-              }
-
-              const ovX = ovCx / (3.0 * area2);
-              const ovY = ovCy / (3.0 * area2);
-              const rayU = (ovX - camCx) / camFocal;
-              const rayV = (camCy - ovY) / camFocal;
-              const rx = camFx + rayU * camRx + rayV * camUx;
-              const ry = camFy + rayU * camRy + rayV * camUy;
-              const rz = camFz + rayU * camRz + rayV * camUz;
-
-              let du = null;
-              if (planeOk[u]) {
-                const denU = rx * pnxArr[u] + ry * pnyArr[u] + rz * pnzArr[u];
-                if (Math.abs(denU) >= 1e-9) du = pnumArr[u] / denU;
-              }
-              let dv = null;
-              if (planeOk[v]) {
-                const denV = rx * pnxArr[v] + ry * pnyArr[v] + rz * pnzArr[v];
-                if (Math.abs(denV) >= 1e-9) dv = pnumArr[v] / denV;
-              }
-
-              if (du !== null && dv !== null && du > 0.0 && dv > 0.0 && Math.abs(du - dv) > OVERLAP_DEPTH_EPS) {
-                if (du > dv) adj[u].push(v);
-                else adj[v].push(u);
-              } else if (
-                triU.planeNormal !== null &&
-                triV.planeNormal !== null &&
-                Math.abs(
-                  triU.planeNormal[0] * triV.planeNormal[0] +
-                  triU.planeNormal[1] * triV.planeNormal[1] +
-                  triU.planeNormal[2] * triV.planeNormal[2]
-                ) > COPLANAR_NORMAL_DOT
-              ) {
-                const nRef = triU.planeNormal;
-                const ndot =
-                  nRef[0] * triV.planeNormal[0] +
-                  nRef[1] * triV.planeNormal[1] +
-                  nRef[2] * triV.planeNormal[2];
-                const cu = rawItems[u].centroid;
-                const cv = rawItems[v].centroid;
-                const mid0 = 0.5 * (cu[0] + cv[0]);
-                const mid1 = 0.5 * (cu[1] + cv[1]);
-                const mid2 = 0.5 * (cu[2] + cv[2]);
-                const vsgn = nRef[0] * (camPx - mid0) + nRef[1] * (camPy - mid1) + nRef[2] * (camPz - mid2);
-                const offDiff =
-                  Math.abs(ndot) > 1.0 - 1e-6 && triU.planeOffset !== null && triV.planeOffset !== null
-                    ? triU.planeOffset - (ndot >= 0.0 ? triV.planeOffset : -triV.planeOffset)
-                    : ((cu[0] - cv[0]) * nRef[0] + (cu[1] - cv[1]) * nRef[1] + (cu[2] - cv[2]) * nRef[2]);
-                const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
-                if (Math.abs(dn) > 1e-6) {
-                  if (dn > 0.0) adj[v].push(u);
-                  else adj[u].push(v);
-                } else if (triU.drawPass !== triV.drawPass) {
-                  if (triU.drawPass < triV.drawPass) adj[u].push(v);
-                  else adj[v].push(u);
-                } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-                  if (triU.stackRank < triV.stackRank) adj[u].push(v);
-                  else adj[v].push(u);
-                }
-              } else if (triU.drawPass !== triV.drawPass) {
-                if (triU.drawPass < triV.drawPass) adj[u].push(v);
-                else adj[v].push(u);
-              } else if (Math.abs(triU.stackRank - triV.stackRank) > 1e-6) {
-                if (triU.stackRank < triV.stackRank) adj[u].push(v);
-                else adj[v].push(u);
-              }
-            }
-          }
-        }
-      }
-    }
-
-    for (let i = 0; i < m; i++) {
-      if (adj[i].length > 1) adj[i].sort((a, b) => a - b);
-    }
-
-    const edgeWeightForPair = (u, v) => {
-      const aIdx = u < v ? u : v;
-      const bIdx = u < v ? v : u;
+    const classifyOverlapPair = (aIdx, bIdx) => {
       const triA = rawItems[aIdx].tri;
       const triB = rawItems[bIdx].tri;
-      if (isFlatZ[aIdx] && isFlatZ[bIdx]) {
-        const dn = Math.abs(flatZ[aIdx] - flatZ[bIdx]);
-        if (dn > 1e-6) return [SCC_TIER_PLANE, round6(dn)];
-        return [SCC_TIER_TIE, SCC_TIE_STACK_RANK];
+      const flatBoth = isFlatZ[aIdx] && isFlatZ[bIdx];
+      if (flatBoth) {
+        if (
+          Math.abs(flatZ[aIdx] - flatZ[bIdx]) <= 1e-6 &&
+          Math.abs(triA.stackRank - triB.stackRank) <= 1e-6
+        ) {
+          return null;
+        }
       }
 
-      let pxA = new Float64Array(8);
-      let pyA = new Float64Array(8);
-      let pxB = new Float64Array(8);
-      let pyB = new Float64Array(8);
-      pxA[0] = sx0Arr[aIdx]; pyA[0] = sy0Arr[aIdx];
-      pxA[1] = sx1Arr[aIdx]; pyA[1] = sy1Arr[aIdx];
-      pxA[2] = sx2Arr[aIdx]; pyA[2] = sy2Arr[aIdx];
-      const cbxE = [sx0Arr[bIdx], sx1Arr[bIdx], sx2Arr[bIdx]];
-      const cbyE = [sy0Arr[bIdx], sy1Arr[bIdx], sy2Arr[bIdx]];
+      let pxA = pxBuf0, pyA = pyBuf0, pxB = pxBuf1, pyB = pyBuf1;
+      pxA[0] = sx0Arr[aIdx];
+      pyA[0] = sy0Arr[aIdx];
+      pxA[1] = sx1Arr[aIdx];
+      pyA[1] = sy1Arr[aIdx];
+      pxA[2] = sx2Arr[aIdx];
+      pyA[2] = sy2Arr[aIdx];
       let nPts = 3;
+      cbx[0] = sx0Arr[bIdx]; cby[0] = sy0Arr[bIdx];
+      cbx[1] = sx1Arr[bIdx]; cby[1] = sy1Arr[bIdx];
+      cbx[2] = sx2Arr[bIdx]; cby[2] = sy2Arr[bIdx];
+
       for (let k = 0; k < 3; k++) {
-        const axC = cbxE[k], ayC = cbyE[k];
+        const axC = cbx[k], ayC = cby[k];
         const kn = k === 2 ? 0 : k + 1;
-        const ex = cbxE[kn] - axC, ey = cbyE[kn] - ayC;
+        const ex = cbx[kn] - axC;
+        const ey = cby[kn] - ayC;
         let outN = 0;
         for (let idxP = 0; idxP < nPts; idxP++) {
           const nxtP = idxP + 1 === nPts ? 0 : idxP + 1;
@@ -5173,7 +4997,7 @@
           }
         }
         nPts = outN;
-        if (nPts < 3) return [SCC_TIER_TIE, SCC_TIE_STACK_RANK];
+        if (nPts < 3) return null;
         const tpx = pxA; pxA = pxB; pxB = tpx;
         const tpy = pyA; pyA = pyB; pyB = tpy;
       }
@@ -5188,7 +5012,22 @@
         ovCx += (px0 + px1) * cr;
         ovCy += (py0 + py1) * cr;
       }
-      if (Math.abs(area2) < MIN_OVERLAP_AREA2) return [SCC_TIER_TIE, SCC_TIE_STACK_RANK];
+      if (Math.abs(area2) < MIN_OVERLAP_AREA2) return null;
+
+      if (flatBoth) {
+        const fzA = flatZ[aIdx];
+        const fzB = flatZ[bIdx];
+        const offDiff = fzA - fzB;
+        const vsgn = camPz - 0.5 * (fzA + fzB);
+        const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
+        if (Math.abs(dn) > 1e-6) {
+          return [dn > 0.0 ? -1 : 1, SCC_TIER_PLANE, round6(Math.abs(dn))];
+        }
+        if (Math.abs(triA.stackRank - triB.stackRank) > 1e-6) {
+          return [triA.stackRank < triB.stackRank ? 1 : -1, SCC_TIER_TIE, SCC_TIE_STACK_RANK];
+        }
+        return null;
+      }
 
       const ovX = ovCx / (3.0 * area2);
       const ovY = ovCy / (3.0 * area2);
@@ -5208,38 +5047,106 @@
         const denV = rx * pnxArr[bIdx] + ry * pnyArr[bIdx] + rz * pnzArr[bIdx];
         if (Math.abs(denV) >= 1e-9) dv = pnumArr[bIdx] / denV;
       }
+
       if (du !== null && dv !== null && du > 0.0 && dv > 0.0 && Math.abs(du - dv) > OVERLAP_DEPTH_EPS) {
-        return [SCC_TIER_RAY, round6(Math.abs(du - dv))];
+        return [du > dv ? 1 : -1, SCC_TIER_RAY, round6(Math.abs(du - dv))];
       }
 
-      if (
-        triA.planeNormal !== null &&
-        triB.planeNormal !== null &&
-        Math.abs(
-          triA.planeNormal[0] * triB.planeNormal[0] +
-          triA.planeNormal[1] * triB.planeNormal[1] +
-          triA.planeNormal[2] * triB.planeNormal[2]
-        ) > COPLANAR_NORMAL_DOT
-      ) {
+      if (triA.planeNormal !== null && triB.planeNormal !== null) {
         const nRef = triA.planeNormal;
         const ndot =
           nRef[0] * triB.planeNormal[0] +
           nRef[1] * triB.planeNormal[1] +
           nRef[2] * triB.planeNormal[2];
-        const cu = rawItems[aIdx].centroid;
-        const cv = rawItems[bIdx].centroid;
-        const offDiff =
-          Math.abs(ndot) > 1.0 - 1e-6 && triA.planeOffset !== null && triB.planeOffset !== null
-            ? triA.planeOffset - (ndot >= 0.0 ? triB.planeOffset : -triB.planeOffset)
-            : ((cu[0] - cv[0]) * nRef[0] + (cu[1] - cv[1]) * nRef[1] + (cu[2] - cv[2]) * nRef[2]);
-        if (Math.abs(offDiff) > 1e-6) {
-          return [SCC_TIER_PLANE, round6(Math.abs(offDiff))];
+        if (Math.abs(ndot) > COPLANAR_NORMAL_DOT) {
+          const cu = rawItems[aIdx].centroid;
+          const cv = rawItems[bIdx].centroid;
+          const mid0 = 0.5 * (cu[0] + cv[0]);
+          const mid1 = 0.5 * (cu[1] + cv[1]);
+          const mid2 = 0.5 * (cu[2] + cv[2]);
+          const vsgn = nRef[0] * (camPx - mid0) + nRef[1] * (camPy - mid1) + nRef[2] * (camPz - mid2);
+          const offDiff =
+            Math.abs(ndot) > 1.0 - 1e-6 && triA.planeOffset !== null && triB.planeOffset !== null
+              ? triA.planeOffset - (ndot >= 0.0 ? triB.planeOffset : -triB.planeOffset)
+              : ((cu[0] - cv[0]) * nRef[0] + (cu[1] - cv[1]) * nRef[1] + (cu[2] - cv[2]) * nRef[2]);
+          const dn = offDiff * (vsgn >= 0.0 ? 1.0 : -1.0);
+          if (Math.abs(dn) > 1e-6) {
+            return [dn > 0.0 ? -1 : 1, SCC_TIER_PLANE, round6(Math.abs(dn))];
+          }
         }
       }
 
-      if (triA.drawPass !== triB.drawPass) return [SCC_TIER_TIE, SCC_TIE_DRAW_PASS];
-      return [SCC_TIER_TIE, SCC_TIE_STACK_RANK];
+      if (triA.drawPass !== triB.drawPass) {
+        return [triA.drawPass < triB.drawPass ? 1 : -1, SCC_TIER_TIE, SCC_TIE_DRAW_PASS];
+      }
+      if (Math.abs(triA.stackRank - triB.stackRank) > 1e-6) {
+        return [triA.stackRank < triB.stackRank ? 1 : -1, SCC_TIER_TIE, SCC_TIE_STACK_RANK];
+      }
+      return null;
     };
+
+    if (gx0 < Infinity) {
+      const invGw = 32.0 / Math.max(1e-6, gx1 - gx0);
+      const invGh = 32.0 / Math.max(1e-6, gy1 - gy0);
+      const cx0Arr = new Int32Array(m);
+      const cy0Arr = new Int32Array(m);
+      const buckets = Array.from({ length: 1024 }, () => []);
+      for (let i = 0; i < m; i++) {
+        if (!triOk[i]) continue;
+        const cx0 = Math.max(0, Math.min(31, Math.floor((x0Arr[i] - gx0) * invGw)));
+        const cx1 = Math.max(0, Math.min(31, Math.floor((x1Arr[i] - gx0) * invGw)));
+        const cy0 = Math.max(0, Math.min(31, Math.floor((y0Arr[i] - gy0) * invGh)));
+        const cy1 = Math.max(0, Math.min(31, Math.floor((y1Arr[i] - gy0) * invGh)));
+        cx0Arr[i] = cx0;
+        cy0Arr[i] = cy0;
+        for (let cy = cy0; cy <= cy1; cy++) {
+          const rowOff = cy * 32;
+          for (let cx = cx0; cx <= cx1; cx++) {
+            buckets[rowOff + cx].push(i);
+          }
+        }
+      }
+
+      for (let cy = 0; cy < 32; cy++) {
+        const rowOff = cy * 32;
+        for (let cx = 0; cx < 32; cx++) {
+          const bkt = buckets[rowOff + cx];
+          const blen = bkt.length;
+          if (blen < 2) continue;
+          for (let ai = 0; ai < blen; ai++) {
+            const u = bkt[ai];
+            const ux0 = x0Arr[u];
+            const ux1 = x1Arr[u];
+            const uy0 = y0Arr[u];
+            const uy1 = y1Arr[u];
+            const ucx0 = cx0Arr[u];
+            const ucy0 = cy0Arr[u];
+            for (let bi = ai + 1; bi < blen; bi++) {
+              const v = bkt[bi];
+              if ((cx0Arr[v] > ucx0 ? cx0Arr[v] : ucx0) !== cx) continue;
+              if ((cy0Arr[v] > ucy0 ? cy0Arr[v] : ucy0) !== cy) continue;
+              if (
+                ux1 <= x0Arr[v] + BBOX_OVERLAP_PAD ||
+                x1Arr[v] <= ux0 + BBOX_OVERLAP_PAD ||
+                uy1 <= y0Arr[v] + BBOX_OVERLAP_PAD ||
+                y1Arr[v] <= uy0 + BBOX_OVERLAP_PAD
+              ) {
+                continue;
+              }
+              const clsRes = classifyOverlapPair(u, v);
+              if (clsRes !== null) {
+                if (clsRes[0] > 0) adj[u].push(v);
+                else adj[v].push(u);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < m; i++) {
+      if (adj[i].length > 1) adj[i].sort((a, b) => a - b);
+    }
 
     const sccs = tarjanSccsJS(m, adj);
     const compPos = new Int32Array(m).fill(-1);
@@ -5258,7 +5165,11 @@
           const lv = compPos[vOrig];
           if (lv >= 0) {
             outLu.push(lv);
-            const [tier, sep] = edgeWeightForPair(uOrig, vOrig);
+            const aIdx = uOrig < vOrig ? uOrig : vOrig;
+            const bIdx = uOrig < vOrig ? vOrig : uOrig;
+            const clsRes = classifyOverlapPair(aIdx, bIdx);
+            const tier = clsRes !== null ? clsRes[1] : SCC_TIER_TIE;
+            const sep = clsRes !== null ? clsRes[2] : SCC_TIE_STACK_RANK;
             intEdges.push([tier, sep, uOrig, vOrig, lu, lv]);
           }
         }
