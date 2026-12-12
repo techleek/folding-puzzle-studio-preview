@@ -154,6 +154,8 @@
   const MC_POCKET_PBD_ITERATIONS = 60;
   const MC_POCKET_FP_STIFFNESS = 0.85;
   const MC_POCKET_PEEL_SLOPE = 0.65;
+  const MC_CP_POCKET_PEEL_SLOPE = 0.80;
+  const MC_CP_POCKET_HINGE_RAD = (48.0 * Math.PI) / 180.0;
   const MC_POCKET_MAX_PEEL = 0.18;
   const MC_POCKET_FALLBACK_LIFT = 0.35;
   const MC_POCKET_Z_SEP_FRAC = 0.30;
@@ -1655,6 +1657,35 @@
       }
     }
 
+    if (isCpCollapse && hasBelowBase) {
+      const cpBucketsInit = new Map();
+      for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+        const tid = movingIds[mIdx];
+        const mcKey = `0|${triPosKey(preState[tid])}|${mot[tid].key}`;
+        let mb = cpBucketsInit.get(mcKey);
+        if (!mb) {
+          mb = [];
+          cpBucketsInit.set(mcKey, mb);
+        }
+        mb.push(tid);
+      }
+      cpBucketsInit.forEach((grp) => {
+        if (grp.length < 2) return;
+        let mzp = 0, mzq = 0;
+        for (let j = 0; j < grp.length; j++) {
+          mzp += hPre[grp[j]];
+          mzq += hPost[grp[j]];
+        }
+        mzp /= grp.length;
+        mzq /= grp.length;
+        if (grp.every((i) => (hPre[i] - mzp) * (mzq - hPost[i]) >= -1e-9)) {
+          if (grp.some((tid) => !isBelowBase[tid])) {
+            for (let j = 0; j < grp.length; j++) passSide[grp[j]] = 1;
+          }
+        }
+      });
+    }
+
     let mcLiftedSet = new Set();
     let mcLoweredSet = new Set();
     let liftSegs = [];
@@ -1663,6 +1694,14 @@
     const loweredRoots = new Set();
     let hasPinFpLift = false;
     let hasPinFpLow = false;
+    let cpLiftComp = new Map();
+    let cpLowComp = new Map();
+    let cpLiftSegs = [];
+    let cpLowSegs = [];
+    let cpLiftHinges = [];
+    let cpLowHinges = [];
+    let cpLiftRootCid = new Map();
+    let cpLowRootCid = new Map();
     const coveredAboveStat = new Set();
     const coveredBelowStat = new Set();
     const movStatAboveFixed = Array.from({ length: numTris }, () => []);
@@ -1677,6 +1716,7 @@
     const underDnSeeds = new Set();
     for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
       const m = movingIds[mIdx];
+      const isBelowM = isCpCollapse ? (passSide[m] < 0) : Boolean(isBelowBase[m]);
       const zm = zPostFn(postState[m]);
       const list = postByPos.get(triPosKey(postState[m])) || [];
       for (let oi = 0; oi < list.length; oi++) {
@@ -1685,16 +1725,16 @@
           const zo = zPostFn(o);
           if (zo < zm) {
             coveredAboveStat.add(o.tri_id);
-            if (!isCpCollapse && baseZPost !== null && isBelowBase[m]) underDnSeeds.add(o.tri_id);
+            if (baseZPost !== null && isBelowM) underDnSeeds.add(o.tri_id);
           } else if (zo > zm) {
             coveredBelowStat.add(o.tri_id);
-            if (!isCpCollapse && baseZPost !== null && !isBelowBase[m]) overUpSeeds.add(o.tri_id);
+            if (baseZPost !== null && !isBelowM) overUpSeeds.add(o.tri_id);
           }
         }
       }
     }
 
-    if (!isCpCollapse && baseZPost !== null) {
+    if (baseZPost !== null) {
       coveredAboveStat.forEach((tid) => overUpSeeds.delete(tid));
       coveredBelowStat.forEach((tid) => underDnSeeds.delete(tid));
       if (overUpSeeds.size > 0) {
@@ -1714,98 +1754,340 @@
         for (let k = 0; k < 3; k++) loweredRoots.add(rootOf[u * 3 + k]);
       });
 
-      const pocketAnchorSegs = (pset, proots, isLift) => {
-        const seenS = new Set();
-        const outS = [];
-        const sortedU = Array.from(pset).sort((a, b) => a - b);
-        for (let ui = 0; ui < sortedU.length; ui++) {
-          const u = sortedU[ui];
-          const nbs = topo.adj[u];
-          for (let ni = 0; ni < nbs.length; ni++) {
-            const nb = nbs[ni];
-            if (statSet.has(nb) && !pset.has(nb)) {
-              const uv = step0[u].verts_2x;
-              const nv = step0[nb].verts_2x;
-              const sh = [];
-              for (let k = 0; k < 3; k++) {
-                if (nv.some((q) => q[0] === uv[k][0] && q[1] === uv[k][1])) sh.push(k);
-              }
-              if (sh.length === 2) {
-                const p0 = vPreAll[u][sh[0]];
-                const p1 = vPreAll[u][sh[1]];
-                const le = p0[0] < p1[0] || (p0[0] === p1[0] && p0[1] <= p1[1]);
-                const qa = le ? p0 : p1;
-                const qb = le ? p1 : p0;
-                const sk = `${qa[0]},${qa[1]}-${qb[0]},${qb[1]}`;
-                if (!seenS.has(sk)) {
-                  seenS.add(sk);
-                  outS.push([p0[0], p0[1], p1[0], p1[1]]);
+      if (!isCpCollapse) {
+        const pocketAnchorSegs = (pset, proots, isLift) => {
+          const seenS = new Set();
+          const outS = [];
+          const sortedU = Array.from(pset).sort((a, b) => a - b);
+          for (let ui = 0; ui < sortedU.length; ui++) {
+            const u = sortedU[ui];
+            const nbs = topo.adj[u];
+            for (let ni = 0; ni < nbs.length; ni++) {
+              const nb = nbs[ni];
+              if (statSet.has(nb) && !pset.has(nb)) {
+                const uv = step0[u].verts_2x;
+                const nv = step0[nb].verts_2x;
+                const sh = [];
+                for (let k = 0; k < 3; k++) {
+                  if (nv.some((q) => q[0] === uv[k][0] && q[1] === uv[k][1])) sh.push(k);
                 }
-              }
-            }
-          }
-        }
-        const otherStatRoots = new Set();
-        for (let si = 0; si < statIds.length; si++) {
-          const u = statIds[si];
-          if (!pset.has(u)) {
-            for (let k = 0; k < 3; k++) otherStatRoots.add(rootOf[u * 3 + k]);
-          }
-        }
-        for (let ui = 0; ui < sortedU.length; ui++) {
-          const u = sortedU[ui];
-          for (let k = 0; k < 3; k++) {
-            if (otherStatRoots.has(rootOf[u * 3 + k])) {
-              const p0 = vPreAll[u][k];
-              const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
-              if (!seenS.has(sk)) {
-                seenS.add(sk);
-                outS.push([p0[0], p0[1], p0[0], p0[1]]);
-              }
-            }
-          }
-        }
-        for (let nid = 0; nid < numNodes; nid++) {
-          const node = nodesList[nid];
-          if (node.isPinned && proots.has(node.vkey[0])) {
-            const staysUnshifted = isLift
-              ? !node.entries.every((ent) => passSide[ent.tid] > 0)
-              : !node.entries.every((ent) => passSide[ent.tid] < 0);
-            if (staysUnshifted) {
-              const ent0 = node.entries[0];
-              const p0 = vPreAll[ent0.tid][ent0.k];
-              const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
-              if (!seenS.has(sk)) {
-                seenS.add(sk);
-                outS.push([p0[0], p0[1], p0[0], p0[1]]);
-              }
-            }
-          }
-        }
-        return outS;
-      };
-      if (mcLiftedSet.size > 0) liftSegs = pocketAnchorSegs(mcLiftedSet, liftedRoots, true);
-      if (mcLoweredSet.size > 0) lowSegs = pocketAnchorSegs(mcLoweredSet, loweredRoots, false);
-
-      if (liftedRoots.size > 0 || loweredRoots.size > 0) {
-        for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
-          const [t1, t2] = topo.edges[eIdx];
-          if (preState[t1].z !== preState[t2].z && movingSet.has(t1) && movingSet.has(t2)) {
-            const u1 = step0[t1].verts_2x;
-            const u2 = step0[t2].verts_2x;
-            for (let k1 = 0; k1 < 3; k1++) {
-              for (let k2 = 0; k2 < 3; k2++) {
-                if (u1[k1][0] === u2[k2][0] && u1[k1][1] === u2[k2][1]) {
-                  const r1 = rootOf[t1 * 3 + k1];
-                  const r2 = rootOf[t2 * 3 + k2];
-                  if (statRoots.has(r1) && statRoots.has(r2)) {
-                    if (liftedRoots.has(r1) !== liftedRoots.has(r2)) hasPinFpLift = true;
-                    if (loweredRoots.has(r1) !== loweredRoots.has(r2)) hasPinFpLow = true;
+                if (sh.length === 2) {
+                  const p0 = vPreAll[u][sh[0]];
+                  const p1 = vPreAll[u][sh[1]];
+                  const le = p0[0] < p1[0] || (p0[0] === p1[0] && p0[1] <= p1[1]);
+                  const qa = le ? p0 : p1;
+                  const qb = le ? p1 : p0;
+                  const sk = `${qa[0]},${qa[1]}-${qb[0]},${qb[1]}`;
+                  if (!seenS.has(sk)) {
+                    seenS.add(sk);
+                    outS.push([p0[0], p0[1], p1[0], p1[1]]);
                   }
                 }
               }
             }
           }
+          const otherStatRoots = new Set();
+          for (let si = 0; si < statIds.length; si++) {
+            const u = statIds[si];
+            if (!pset.has(u)) {
+              for (let k = 0; k < 3; k++) otherStatRoots.add(rootOf[u * 3 + k]);
+            }
+          }
+          for (let ui = 0; ui < sortedU.length; ui++) {
+            const u = sortedU[ui];
+            for (let k = 0; k < 3; k++) {
+              if (otherStatRoots.has(rootOf[u * 3 + k])) {
+                const p0 = vPreAll[u][k];
+                const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
+                if (!seenS.has(sk)) {
+                  seenS.add(sk);
+                  outS.push([p0[0], p0[1], p0[0], p0[1]]);
+                }
+              }
+            }
+          }
+          for (let nid = 0; nid < numNodes; nid++) {
+            const node = nodesList[nid];
+            if (node.isPinned && proots.has(node.vkey[0])) {
+              const staysUnshifted = isLift
+                ? !node.entries.every((ent) => passSide[ent.tid] > 0)
+                : !node.entries.every((ent) => passSide[ent.tid] < 0);
+              if (staysUnshifted) {
+                const ent0 = node.entries[0];
+                const p0 = vPreAll[ent0.tid][ent0.k];
+                const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
+                if (!seenS.has(sk)) {
+                  seenS.add(sk);
+                  outS.push([p0[0], p0[1], p0[0], p0[1]]);
+                }
+              }
+            }
+          }
+          return outS;
+        };
+        if (mcLiftedSet.size > 0) liftSegs = pocketAnchorSegs(mcLiftedSet, liftedRoots, true);
+        if (mcLoweredSet.size > 0) lowSegs = pocketAnchorSegs(mcLoweredSet, loweredRoots, false);
+
+        if (liftedRoots.size > 0 || loweredRoots.size > 0) {
+          for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
+            const [t1, t2] = topo.edges[eIdx];
+            if (preState[t1].z !== preState[t2].z && movingSet.has(t1) && movingSet.has(t2)) {
+              const u1 = step0[t1].verts_2x;
+              const u2 = step0[t2].verts_2x;
+              for (let k1 = 0; k1 < 3; k1++) {
+                for (let k2 = 0; k2 < 3; k2++) {
+                  if (u1[k1][0] === u2[k2][0] && u1[k1][1] === u2[k2][1]) {
+                    const r1 = rootOf[t1 * 3 + k1];
+                    const r2 = rootOf[t2 * 3 + k2];
+                    if (statRoots.has(r1) && statRoots.has(r2)) {
+                      if (liftedRoots.has(r1) !== liftedRoots.has(r2)) hasPinFpLift = true;
+                      if (loweredRoots.has(r1) !== loweredRoots.has(r2)) hasPinFpLow = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        const fpCornerPairsCp = [];
+        if (liftedRoots.size > 0 || loweredRoots.size > 0) {
+          for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
+            const [t1, t2] = topo.edges[eIdx];
+            if (preState[t1].z !== preState[t2].z && movingSet.has(t1) && movingSet.has(t2)) {
+              const u1 = step0[t1].verts_2x;
+              const u2 = step0[t2].verts_2x;
+              for (let k1 = 0; k1 < 3; k1++) {
+                for (let k2 = 0; k2 < 3; k2++) {
+                  if (u1[k1][0] === u2[k2][0] && u1[k1][1] === u2[k2][1]) {
+                    const r1 = rootOf[t1 * 3 + k1];
+                    const r2 = rootOf[t2 * 3 + k2];
+                    if (statRoots.has(r1) && statRoots.has(r2)) {
+                      fpCornerPairsCp.push([r1, r2, vPreAll[t1][k1], vPreAll[t2][k2]]);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        const buildCpPocketComponents = (pset, isLift) => {
+          if (pset.size === 0) return [new Map(), [], [], new Map()];
+          const otherStatRoots = new Set();
+          for (let si = 0; si < statIds.length; si++) {
+            const u = statIds[si];
+            if (!pset.has(u)) {
+              for (let k = 0; k < 3; k++) otherStatRoots.add(rootOf[u * 3 + k]);
+            }
+          }
+          const sortedP = Array.from(pset).sort((a, b) => a - b);
+          const compOfTri = new Map();
+          const comps = [];
+          for (let si = 0; si < sortedP.length; si++) {
+            const seedU = sortedP[si];
+            if (compOfTri.has(seedU)) continue;
+            const cid = comps.length;
+            const cset = new Set([seedU]);
+            compOfTri.set(seedU, cid);
+            const q = [seedU];
+            let qi = 0;
+            while (qi < q.length) {
+              const u = q[qi++];
+              const zu = zPreFn(preState[u]);
+              const nbs = topo.adj[u];
+              for (let ni = 0; ni < nbs.length; ni++) {
+                const nb = nbs[ni];
+                if (pset.has(nb) && !cset.has(nb) && Math.abs(zPreFn(preState[nb]) - zu) <= 1e-9) {
+                  cset.add(nb);
+                  compOfTri.set(nb, cid);
+                  q.push(nb);
+                }
+              }
+              const vList = preByPos.get(triPosKey(preState[u])) || [];
+              for (let vi = 0; vi < vList.length; vi++) {
+                const nb = vList[vi].tri_id;
+                if (pset.has(nb) && !cset.has(nb)) {
+                  cset.add(nb);
+                  compOfTri.set(nb, cid);
+                  q.push(nb);
+                }
+              }
+            }
+            comps.push(cset);
+          }
+
+          const rootComps = new Map();
+          for (let cid = 0; cid < comps.length; cid++) {
+            comps[cid].forEach((u) => {
+              for (let k = 0; k < 3; k++) {
+                const r = rootOf[u * 3 + k];
+                let sIds = rootComps.get(r);
+                if (!sIds) {
+                  sIds = new Set();
+                  rootComps.set(r, sIds);
+                }
+                sIds.add(cid);
+              }
+            });
+          }
+          const pinRootsAll = new Set(otherStatRoots);
+          rootComps.forEach((cids, r) => {
+            if (cids.size >= 2) pinRootsAll.add(r);
+          });
+
+          const compSegs = [];
+          const compHinges = [];
+          for (let cid = 0; cid < comps.length; cid++) {
+            const cset = comps[cid];
+            const cSorted = Array.from(cset).sort((a, b) => a - b);
+            const croots = new Set();
+            for (let ui = 0; ui < cSorted.length; ui++) {
+              const u = cSorted[ui];
+              for (let k = 0; k < 3; k++) croots.add(rootOf[u * 3 + k]);
+            }
+            const seenS = new Set();
+            const outS = [];
+            const realPtsMap = new Map();
+            const addPt = (p) => {
+              const pk = `${p[0]},${p[1]}`;
+              if (!realPtsMap.has(pk)) realPtsMap.set(pk, [p[0], p[1]]);
+            };
+            for (let ui = 0; ui < cSorted.length; ui++) {
+              const u = cSorted[ui];
+              const nbs = topo.adj[u];
+              for (let ni = 0; ni < nbs.length; ni++) {
+                const nb = nbs[ni];
+                if (statSet.has(nb) && !cset.has(nb)) {
+                  const uv = step0[u].verts_2x;
+                  const nv = step0[nb].verts_2x;
+                  const sh = [];
+                  for (let k = 0; k < 3; k++) {
+                    if (nv.some((q) => q[0] === uv[k][0] && q[1] === uv[k][1])) sh.push(k);
+                  }
+                  if (sh.length === 2) {
+                    const p0 = vPreAll[u][sh[0]];
+                    const p1 = vPreAll[u][sh[1]];
+                    const le = p0[0] < p1[0] || (p0[0] === p1[0] && p0[1] <= p1[1]);
+                    const qa = le ? p0 : p1;
+                    const qb = le ? p1 : p0;
+                    const sk = `${qa[0]},${qa[1]}-${qb[0]},${qb[1]}`;
+                    if (!seenS.has(sk)) {
+                      seenS.add(sk);
+                      outS.push([p0[0], p0[1], p1[0], p1[1]]);
+                      addPt(p0);
+                      addPt(p1);
+                    }
+                  }
+                }
+              }
+            }
+            for (let ui = 0; ui < cSorted.length; ui++) {
+              const u = cSorted[ui];
+              for (let k = 0; k < 3; k++) {
+                if (pinRootsAll.has(rootOf[u * 3 + k])) {
+                  const p0 = vPreAll[u][k];
+                  const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
+                  if (!seenS.has(sk)) {
+                    seenS.add(sk);
+                    outS.push([p0[0], p0[1], p0[0], p0[1]]);
+                    addPt(p0);
+                  }
+                }
+              }
+            }
+            for (let nid = 0; nid < numNodes; nid++) {
+              const node = nodesList[nid];
+              if (node.isPinned && croots.has(node.vkey[0])) {
+                const staysUnshifted = isLift
+                  ? !node.entries.every((ent) => passSide[ent.tid] > 0)
+                  : !node.entries.every((ent) => passSide[ent.tid] < 0);
+                if (staysUnshifted) {
+                  const ent0 = node.entries[0];
+                  const p0 = vPreAll[ent0.tid][ent0.k];
+                  const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
+                  if (!seenS.has(sk)) {
+                    seenS.add(sk);
+                    outS.push([p0[0], p0[1], p0[0], p0[1]]);
+                    addPt(p0);
+                  }
+                }
+              }
+            }
+            for (let fi = 0; fi < fpCornerPairsCp.length; fi++) {
+              const [r1, r2, pr1, pr2] = fpCornerPairsCp[fi];
+              const in1 = croots.has(r1);
+              const in2 = croots.has(r2);
+              if (in1 !== in2) {
+                const p0 = in1 ? pr1 : pr2;
+                const sk = `${p0[0]},${p0[1]}-${p0[0]},${p0[1]}`;
+                if (!seenS.has(sk)) {
+                  seenS.add(sk);
+                  outS.push([p0[0], p0[1], p0[0], p0[1]]);
+                  addPt(p0);
+                }
+              }
+            }
+            for (let ui = 0; ui < cSorted.length; ui++) {
+              const vsU = vPreAll[cSorted[ui]];
+              for (let k = 0; k < 3; k++) {
+                const p0 = vsU[k];
+                const p1 = vsU[(k + 1) % 3];
+                if (realPtsMap.has(`${p0[0]},${p0[1]}`) && realPtsMap.has(`${p1[0]},${p1[1]}`)) {
+                  const le = p0[0] < p1[0] || (p0[0] === p1[0] && p0[1] <= p1[1]);
+                  const qa = le ? p0 : p1;
+                  const qb = le ? p1 : p0;
+                  const sk = `${qa[0]},${qa[1]}-${qb[0]},${qb[1]}`;
+                  if (!seenS.has(sk)) {
+                    seenS.add(sk);
+                    outS.push([p0[0], p0[1], p1[0], p1[1]]);
+                  }
+                }
+              }
+            }
+
+            let hl = null;
+            if (realPtsMap.size >= 2) {
+              const ptsL = Array.from(realPtsMap.values()).sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+              const p0 = ptsL[0];
+              const p1 = ptsL[ptsL.length - 1];
+              const L = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+              if (L > 1e-6) {
+                const nx = -(p1[1] - p0[1]) / L;
+                const ny = (p1[0] - p0[0]) / L;
+                if (ptsL.every((p) => Math.abs((p[0] - p0[0]) * nx + (p[1] - p0[1]) * ny) < 1e-6)) {
+                  let mn = Infinity;
+                  let mx = -Infinity;
+                  for (let ui = 0; ui < cSorted.length; ui++) {
+                    const u = cSorted[ui];
+                    for (let k = 0; k < 3; k++) {
+                      const [vx, vy] = vPreAll[u][k];
+                      const sd = (vx - p0[0]) * nx + (vy - p0[1]) * ny;
+                      if (sd < mn) mn = sd;
+                      if (sd > mx) mx = sd;
+                    }
+                  }
+                  if (mn >= -1e-6 && mx > 1e-6) hl = [p0[0], p0[1], nx, ny];
+                  else if (mx <= 1e-6 && mn < -1e-6) hl = [p0[0], p0[1], -nx, -ny];
+                }
+              }
+            }
+            compSegs.push(outS);
+            compHinges.push(hl);
+          }
+
+          const rootToCid = new Map();
+          rootComps.forEach((cids, r) => {
+            if (cids.size === 1) rootToCid.set(r, cids.values().next().value);
+          });
+          return [compOfTri, compSegs, compHinges, rootToCid];
+        };
+
+        if (mcLiftedSet.size > 0) {
+          [cpLiftComp, cpLiftSegs, cpLiftHinges, cpLiftRootCid] = buildCpPocketComponents(mcLiftedSet, true);
+        }
+        if (mcLoweredSet.size > 0) {
+          [cpLowComp, cpLowSegs, cpLowHinges, cpLowRootCid] = buildCpPocketComponents(mcLoweredSet, false);
         }
       }
     }
@@ -1968,6 +2250,14 @@
       loweredRoots,
       hasPinFpLift,
       hasPinFpLow,
+      cpLiftComp,
+      cpLowComp,
+      cpLiftSegs,
+      cpLowSegs,
+      cpLiftHinges,
+      cpLowHinges,
+      cpLiftRootCid,
+      cpLowRootCid,
       movStatAboveFixed,
       movStatBelowFixed,
       movStatAboveLifted,
@@ -2349,6 +2639,13 @@
     lateSlack = 0.0,
     xyAlignW = 0.0,
     zGsIters = MC_MOV_MOV_Z_GS_ITERS,
+    vLiftedCapCids = null,
+    vLiftedFlrCids = null,
+    vLoweredFlrCids = null,
+    vLoweredCapCids = null,
+    liftDzCompFn = null,
+    lowDzCompFn = null,
+    pocketLateWeight = null,
   } = {}) {
     const liftedCapDz = new Float64Array(vLiftedLateCapBase ? vLiftedLateCapBase.length : 0);
     const liftedFlrDz = new Float64Array(vLiftedAlwaysFloorBase ? vLiftedAlwaysFloorBase.length : 0);
@@ -2413,32 +2710,48 @@
 
     const applyZClamps = (refreshPeel, wLate) => {
       if (refreshPeel) {
-        if (liftDzFn !== null) {
-          if (vLiftedLateCapBase) {
-            for (let li = 0; li < vLiftedLateCapBase.length; li++) {
-              const nid = vLiftedLateCapBase[li][0];
-              liftedCapDz[li] = liftDzFn(pos[nid][0], pos[nid][1]);
-            }
+        if (liftDzCompFn !== null && vLiftedCapCids !== null && vLiftedLateCapBase) {
+          for (let li = 0; li < vLiftedLateCapBase.length; li++) {
+            const nid = vLiftedLateCapBase[li][0];
+            liftedCapDz[li] = liftDzCompFn(vLiftedCapCids[li], pos[nid][0], pos[nid][1]);
           }
-          if (vLiftedAlwaysFloorBase) {
-            for (let li = 0; li < vLiftedAlwaysFloorBase.length; li++) {
-              const nid = vLiftedAlwaysFloorBase[li][0];
-              liftedFlrDz[li] = liftDzFn(pos[nid][0], pos[nid][1]);
-            }
+        } else if (liftDzFn !== null && vLiftedLateCapBase) {
+          for (let li = 0; li < vLiftedLateCapBase.length; li++) {
+            const nid = vLiftedLateCapBase[li][0];
+            liftedCapDz[li] = liftDzFn(pos[nid][0], pos[nid][1]);
           }
         }
-        if (lowDzFn !== null) {
-          if (vLoweredLateFloorBase) {
-            for (let li = 0; li < vLoweredLateFloorBase.length; li++) {
-              const nid = vLoweredLateFloorBase[li][0];
-              loweredFlrDz[li] = lowDzFn(pos[nid][0], pos[nid][1]);
-            }
+        if (liftDzCompFn !== null && vLiftedFlrCids !== null && vLiftedAlwaysFloorBase) {
+          for (let li = 0; li < vLiftedAlwaysFloorBase.length; li++) {
+            const nid = vLiftedAlwaysFloorBase[li][0];
+            liftedFlrDz[li] = liftDzCompFn(vLiftedFlrCids[li], pos[nid][0], pos[nid][1]);
           }
-          if (vLoweredAlwaysCapBase) {
-            for (let li = 0; li < vLoweredAlwaysCapBase.length; li++) {
-              const nid = vLoweredAlwaysCapBase[li][0];
-              loweredCapDz[li] = lowDzFn(pos[nid][0], pos[nid][1]);
-            }
+        } else if (liftDzFn !== null && vLiftedAlwaysFloorBase) {
+          for (let li = 0; li < vLiftedAlwaysFloorBase.length; li++) {
+            const nid = vLiftedAlwaysFloorBase[li][0];
+            liftedFlrDz[li] = liftDzFn(pos[nid][0], pos[nid][1]);
+          }
+        }
+        if (lowDzCompFn !== null && vLoweredFlrCids !== null && vLoweredLateFloorBase) {
+          for (let li = 0; li < vLoweredLateFloorBase.length; li++) {
+            const nid = vLoweredLateFloorBase[li][0];
+            loweredFlrDz[li] = lowDzCompFn(vLoweredFlrCids[li], pos[nid][0], pos[nid][1]);
+          }
+        } else if (lowDzFn !== null && vLoweredLateFloorBase) {
+          for (let li = 0; li < vLoweredLateFloorBase.length; li++) {
+            const nid = vLoweredLateFloorBase[li][0];
+            loweredFlrDz[li] = lowDzFn(pos[nid][0], pos[nid][1]);
+          }
+        }
+        if (lowDzCompFn !== null && vLoweredCapCids !== null && vLoweredAlwaysCapBase) {
+          for (let li = 0; li < vLoweredAlwaysCapBase.length; li++) {
+            const nid = vLoweredAlwaysCapBase[li][0];
+            loweredCapDz[li] = lowDzCompFn(vLoweredCapCids[li], pos[nid][0], pos[nid][1]);
+          }
+        } else if (lowDzFn !== null && vLoweredAlwaysCapBase) {
+          for (let li = 0; li < vLoweredAlwaysCapBase.length; li++) {
+            const nid = vLoweredAlwaysCapBase[li][0];
+            loweredCapDz[li] = lowDzFn(pos[nid][0], pos[nid][1]);
           }
         }
       }
@@ -2455,18 +2768,42 @@
           if (pos[nid][2] > zc) pos[nid][2] = zc;
         }
       }
-      if (vLiftedAlwaysFloorBase && liftDzFn !== null) {
+      if (vLiftedAlwaysFloorBase && (liftDzFn !== null || (liftDzCompFn !== null && vLiftedFlrCids !== null))) {
         for (let li = 0; li < vLiftedAlwaysFloorBase.length; li++) {
           const [nid, zb] = vLiftedAlwaysFloorBase[li];
           const zf = zb + liftedFlrDz[li];
           if (pos[nid][2] < zf) pos[nid][2] = zf;
         }
       }
-      if (vLoweredAlwaysCapBase && lowDzFn !== null) {
+      if (vLoweredAlwaysCapBase && (lowDzFn !== null || (lowDzCompFn !== null && vLoweredCapCids !== null))) {
         for (let li = 0; li < vLoweredAlwaysCapBase.length; li++) {
           const [nid, zb] = vLoweredAlwaysCapBase[li];
           const zc = zb - loweredCapDz[li];
           if (pos[nid][2] > zc) pos[nid][2] = zc;
+        }
+      }
+
+      const wPkt = pocketLateWeight === null ? wLate : pocketLateWeight;
+      const hasLiftCap = Boolean(
+        vLiftedLateCapBase && (liftDzFn !== null || (liftDzCompFn !== null && vLiftedCapCids !== null))
+      );
+      const hasLowFlr = Boolean(
+        vLoweredLateFloorBase && (lowDzFn !== null || (lowDzCompFn !== null && vLoweredFlrCids !== null))
+      );
+      if (wLate <= 0.0 && wPkt > 0.0) {
+        if (hasLiftCap) {
+          for (let li = 0; li < vLiftedLateCapBase.length; li++) {
+            const [nid, zb] = vLiftedLateCapBase[li];
+            const zcEff = zb + liftedCapDz[li] + lateSlack;
+            if (pos[nid][2] > zcEff) pos[nid][2] += wPkt * (zcEff - pos[nid][2]);
+          }
+        }
+        if (hasLowFlr) {
+          for (let li = 0; li < vLoweredLateFloorBase.length; li++) {
+            const [nid, zb] = vLoweredLateFloorBase[li];
+            const zfEff = zb - loweredFlrDz[li] - lateSlack;
+            if (pos[nid][2] < zfEff) pos[nid][2] += wPkt * (zfEff - pos[nid][2]);
+          }
         }
       }
 
@@ -2485,18 +2822,18 @@
             if (pos[nid][2] > zcEff) pos[nid][2] += wLate * (zcEff - pos[nid][2]);
           }
         }
-        if (vLiftedLateCapBase && liftDzFn !== null) {
+        if (wPkt > 0.0 && hasLiftCap) {
           for (let li = 0; li < vLiftedLateCapBase.length; li++) {
             const [nid, zb] = vLiftedLateCapBase[li];
             const zcEff = zb + liftedCapDz[li] + lateSlack;
-            if (pos[nid][2] > zcEff) pos[nid][2] += wLate * (zcEff - pos[nid][2]);
+            if (pos[nid][2] > zcEff) pos[nid][2] += wPkt * (zcEff - pos[nid][2]);
           }
         }
-        if (vLoweredLateFloorBase && lowDzFn !== null) {
+        if (wPkt > 0.0 && hasLowFlr) {
           for (let li = 0; li < vLoweredLateFloorBase.length; li++) {
             const [nid, zb] = vLoweredLateFloorBase[li];
             const zfEff = zb - loweredFlrDz[li] - lateSlack;
-            if (pos[nid][2] < zfEff) pos[nid][2] += wLate * (zfEff - pos[nid][2]);
+            if (pos[nid][2] < zfEff) pos[nid][2] += wPkt * (zfEff - pos[nid][2]);
           }
         }
       }
@@ -2657,6 +2994,14 @@
       loweredRoots,
       hasPinFpLift,
       hasPinFpLow,
+      cpLiftComp,
+      cpLowComp,
+      cpLiftSegs,
+      cpLowSegs,
+      cpLiftHinges,
+      cpLowHinges,
+      cpLiftRootCid,
+      cpLowRootCid,
       movStatAboveFixed,
       movStatBelowFixed,
       movStatAboveLifted,
@@ -2786,6 +3131,47 @@
       return raw > maxLDn ? maxLDn : raw;
     };
 
+    const cpPeelSlope = MC_CP_POCKET_PEEL_SLOPE * sinT;
+    const cpAlpha = MC_CP_POCKET_HINGE_RAD * sinT;
+    const sinCpAlpha = Math.sin(cpAlpha);
+    const cosCpAlphaM1 = Math.cos(cpAlpha) - 1.0;
+    const tanCpAlpha = Math.tan(cpAlpha);
+    const cpLiftDzComp = (cid, px, py) => {
+      const hl = cpLiftHinges[cid];
+      if (hl !== null) {
+        const dV = (px - hl[0]) * hl[2] + (py - hl[1]) * hl[3];
+        return dV > 0.0 ? dV * tanCpAlpha : 0.0;
+      }
+      const segs = cpLiftSegs[cid];
+      return segs.length === 0 ? (MC_POCKET_FALLBACK_LIFT * sinT) : (cpPeelSlope * distPtToSegsJS(px, py, segs));
+    };
+    const cpLowDzComp = (cid, px, py) => {
+      const hl = cpLowHinges[cid];
+      if (hl !== null) {
+        const dV = (px - hl[0]) * hl[2] + (py - hl[1]) * hl[3];
+        return dV > 0.0 ? dV * tanCpAlpha : 0.0;
+      }
+      const segs = cpLowSegs[cid];
+      return segs.length === 0 ? (MC_POCKET_FALLBACK_LIFT * sinT) : (cpPeelSlope * distPtToSegsJS(px, py, segs));
+    };
+    const cpRigidPt = (cid, isLift, px, py, pz) => {
+      const hl = isLift ? cpLiftHinges[cid] : cpLowHinges[cid];
+      if (hl !== null) {
+        const dV = (px - hl[0]) * hl[2] + (py - hl[1]) * hl[3];
+        if (dV > 0.0) {
+          const signZ = isLift ? 1.0 : -1.0;
+          return [
+            px + dV * cosCpAlphaM1 * hl[2],
+            py + dV * cosCpAlphaM1 * hl[3],
+            pz + signZ * dV * sinCpAlpha,
+          ];
+        }
+        return [px, py, pz];
+      }
+      const dz = isLift ? cpLiftDzComp(cid, px, py) : cpLowDzComp(cid, px, py);
+      return [px, py, isLift ? (pz + dz) : (pz - dz)];
+    };
+
     let lateWeight = 1.0;
     if (t <= MC_POCKET_CAP_T_START) {
       lateWeight = 0.0;
@@ -2823,6 +3209,10 @@
     const vLiftedAlwaysFloorBase = [];
     const vLoweredLateFloorBase = [];
     const vLoweredAlwaysCapBase = [];
+    const vLiftedCapCids = [];
+    const vLiftedFlrCids = [];
+    const vLoweredFlrCids = [];
+    const vLoweredCapCids = [];
     const zSepPocket = MC_POCKET_Z_SEP_FRAC * layerStep;
     const hasZInfo = zPostFn !== null;
 
@@ -2830,16 +3220,24 @@
       const { vkey, isPinned, entries } = nodesList[nid];
       if (isPinned) {
         const e = entries[0];
-        const [px0, py0] = vPreAll[e.tid][e.k];
+        let [pxPin, pyPin] = vPreAll[e.tid][e.k];
         let zPin = zStatBaseOf[e.tid];
-        if (!isCpCollapse && hasZInfo) {
-          if (liftedRoots.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] > 0)) {
-            zPin += liftDz(px0, py0);
-          } else if (loweredRoots.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] < 0)) {
-            zPin -= lowDz(px0, py0);
+        if (hasZInfo) {
+          if (isCpCollapse) {
+            if (cpLiftRootCid.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] > 0)) {
+              [pxPin, pyPin, zPin] = cpRigidPt(cpLiftRootCid.get(vkey[0]), true, pxPin, pyPin, zPin);
+            } else if (cpLowRootCid.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] < 0)) {
+              [pxPin, pyPin, zPin] = cpRigidPt(cpLowRootCid.get(vkey[0]), false, pxPin, pyPin, zPin);
+            }
+          } else {
+            if (liftedRoots.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] > 0)) {
+              zPin += liftDz(pxPin, pyPin);
+            } else if (loweredRoots.has(vkey[0]) && entries.every((ent) => passSide[ent.tid] < 0)) {
+              zPin -= lowDz(pxPin, pyPin);
+            }
           }
         }
-        pos[nid] = [px0, py0, zPin];
+        pos[nid] = [pxPin, pyPin, zPin];
       } else {
         let sx = 0, sy = 0, sz = 0, cnt = 0;
         let hasPassNeg = false, hasPassPos = false;
@@ -2863,6 +3261,10 @@
           let maxLFlr = -Infinity;
           let maxLwFloor = -Infinity;
           let minLwCap = Infinity;
+          const lcapsC = isCpCollapse ? new Map() : null;
+          const lflrsC = isCpCollapse ? new Map() : null;
+          const lwflrsC = isCpCollapse ? new Map() : null;
+          const lwcapsC = isCpCollapse ? new Map() : null;
           for (let j = 0; j < entries.length; j++) {
             const tid = entries[j].tid;
             const offTid = cornerZOff(tid, nid);
@@ -2876,25 +3278,60 @@
               const v = zStatBaseOf[bf[bi]] + zSepPocket - offTid;
               if (v > maxFloor) maxFloor = v;
             }
-            const al = movStatAboveLifted[tid];
-            for (let ai = 0; ai < al.length; ai++) {
-              const v = zStatBaseOf[al[ai]] - zSepPocket - offTid;
-              if (v < minLCap) minLCap = v;
-            }
-            const blf = movStatBelowLifted[tid];
-            for (let bi = 0; bi < blf.length; bi++) {
-              const v = zStatBaseOf[blf[bi]] + zSepPocket - offTid;
-              if (v > maxLFlr) maxLFlr = v;
-            }
-            const blw = movStatBelowLowered[tid];
-            for (let bi = 0; bi < blw.length; bi++) {
-              const v = zStatBaseOf[blw[bi]] + zSepPocket - offTid;
-              if (v > maxLwFloor) maxLwFloor = v;
-            }
-            const alw = movStatAboveLowered[tid];
-            for (let ai = 0; ai < alw.length; ai++) {
-              const v = zStatBaseOf[alw[ai]] - zSepPocket - offTid;
-              if (v < minLwCap) minLwCap = v;
+            if (isCpCollapse) {
+              const al = movStatAboveLifted[tid];
+              for (let ai = 0; ai < al.length; ai++) {
+                const o = al[ai];
+                const cid = cpLiftComp.get(o);
+                const v = zStatBaseOf[o] - zSepPocket - offTid;
+                const prev = lcapsC.get(cid);
+                if (prev === undefined || v < prev) lcapsC.set(cid, v);
+              }
+              const blf = movStatBelowLifted[tid];
+              for (let bi = 0; bi < blf.length; bi++) {
+                const o = blf[bi];
+                const cid = cpLiftComp.get(o);
+                const v = zStatBaseOf[o] + zSepPocket - offTid;
+                const prev = lflrsC.get(cid);
+                if (prev === undefined || v > prev) lflrsC.set(cid, v);
+              }
+              const blw = movStatBelowLowered[tid];
+              for (let bi = 0; bi < blw.length; bi++) {
+                const o = blw[bi];
+                const cid = cpLowComp.get(o);
+                const v = zStatBaseOf[o] + zSepPocket - offTid;
+                const prev = lwflrsC.get(cid);
+                if (prev === undefined || v > prev) lwflrsC.set(cid, v);
+              }
+              const alw = movStatAboveLowered[tid];
+              for (let ai = 0; ai < alw.length; ai++) {
+                const o = alw[ai];
+                const cid = cpLowComp.get(o);
+                const v = zStatBaseOf[o] - zSepPocket - offTid;
+                const prev = lwcapsC.get(cid);
+                if (prev === undefined || v < prev) lwcapsC.set(cid, v);
+              }
+            } else {
+              const al = movStatAboveLifted[tid];
+              for (let ai = 0; ai < al.length; ai++) {
+                const v = zStatBaseOf[al[ai]] - zSepPocket - offTid;
+                if (v < minLCap) minLCap = v;
+              }
+              const blf = movStatBelowLifted[tid];
+              for (let bi = 0; bi < blf.length; bi++) {
+                const v = zStatBaseOf[blf[bi]] + zSepPocket - offTid;
+                if (v > maxLFlr) maxLFlr = v;
+              }
+              const blw = movStatBelowLowered[tid];
+              for (let bi = 0; bi < blw.length; bi++) {
+                const v = zStatBaseOf[blw[bi]] + zSepPocket - offTid;
+                if (v > maxLwFloor) maxLwFloor = v;
+              }
+              const alw = movStatAboveLowered[tid];
+              for (let ai = 0; ai < alw.length; ai++) {
+                const v = zStatBaseOf[alw[ai]] - zSepPocket - offTid;
+                if (v < minLwCap) minLwCap = v;
+              }
             }
           }
           if (hasPassNeg && hasPassPos) {
@@ -2973,10 +3410,29 @@
               vAlwaysFloor.push([nid, maxFloor]);
             }
           }
-          if (minLCap < Infinity) vLiftedLateCapBase.push([nid, minLCap]);
-          if (maxLFlr > -Infinity) vLiftedAlwaysFloorBase.push([nid, maxLFlr]);
-          if (maxLwFloor > -Infinity) vLoweredLateFloorBase.push([nid, maxLwFloor]);
-          if (minLwCap < Infinity) vLoweredAlwaysCapBase.push([nid, minLwCap]);
+          if (isCpCollapse) {
+            Array.from(lcapsC.keys()).sort((a, b) => a - b).forEach((cid) => {
+              vLiftedLateCapBase.push([nid, lcapsC.get(cid)]);
+              vLiftedCapCids.push(cid);
+            });
+            Array.from(lflrsC.keys()).sort((a, b) => a - b).forEach((cid) => {
+              vLiftedAlwaysFloorBase.push([nid, lflrsC.get(cid)]);
+              vLiftedFlrCids.push(cid);
+            });
+            Array.from(lwflrsC.keys()).sort((a, b) => a - b).forEach((cid) => {
+              vLoweredLateFloorBase.push([nid, lwflrsC.get(cid)]);
+              vLoweredFlrCids.push(cid);
+            });
+            Array.from(lwcapsC.keys()).sort((a, b) => a - b).forEach((cid) => {
+              vLoweredAlwaysCapBase.push([nid, lwcapsC.get(cid)]);
+              vLoweredCapCids.push(cid);
+            });
+          } else {
+            if (minLCap < Infinity) vLiftedLateCapBase.push([nid, minLCap]);
+            if (maxLFlr > -Infinity) vLiftedAlwaysFloorBase.push([nid, maxLFlr]);
+            if (maxLwFloor > -Infinity) vLoweredLateFloorBase.push([nid, maxLwFloor]);
+            if (minLwCap < Infinity) vLoweredAlwaysCapBase.push([nid, minLwCap]);
+          }
         } else if (!hasBelowBase) {
           vAlwaysFloor.push([nid, baseHover - minOffVk]);
         } else {
@@ -3044,6 +3500,13 @@
       lateWeight,
       xyAlignW,
       zGsIters: MC_MOV_MOV_Z_GS_ITERS,
+      vLiftedCapCids: isCpCollapse ? vLiftedCapCids : null,
+      vLiftedFlrCids: isCpCollapse ? vLiftedFlrCids : null,
+      vLoweredFlrCids: isCpCollapse ? vLoweredFlrCids : null,
+      vLoweredCapCids: isCpCollapse ? vLoweredCapCids : null,
+      liftDzCompFn: isCpCollapse ? cpLiftDzComp : null,
+      lowDzCompFn: isCpCollapse ? cpLowDzComp : null,
+      pocketLateWeight: isCpCollapse ? 1.0 : null,
     });
 
     const rawMovVerts = new Array(numTris);
@@ -3059,7 +3522,7 @@
     }
 
     let zLift = 0.0;
-    if (hasBelowBase || (!isCpCollapse && mcLoweredIds.length > 0)) {
+    if (hasBelowBase || mcLoweredIds.length > 0) {
       let minZ = baseHover;
       for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
         const ptsM = rawMovVerts[movingIds[mIdx]];
@@ -3067,14 +3530,22 @@
           if (ptsM[k][2] < minZ) minZ = ptsM[k][2];
         }
       }
-      if (!isCpCollapse && mcLoweredIds.length > 0) {
+      if (mcLoweredIds.length > 0) {
         for (let idx = 0; idx < mcLoweredIds.length; idx++) {
           const tid = mcLoweredIds[idx];
           const zb = zStatBaseOf[tid];
           const v0 = vPreAll[tid];
-          for (let k = 0; k < 3; k++) {
-            const zv = zb - lowDz(v0[k][0], v0[k][1]);
-            if (zv < minZ) minZ = zv;
+          if (isCpCollapse) {
+            const cid = cpLowComp.get(tid);
+            for (let k = 0; k < 3; k++) {
+              const zv = cpRigidPt(cid, false, v0[k][0], v0[k][1], zb)[2];
+              if (zv < minZ) minZ = zv;
+            }
+          } else {
+            for (let k = 0; k < 3; k++) {
+              const zv = zb - lowDz(v0[k][0], v0[k][1]);
+              if (zv < minZ) minZ = zv;
+            }
           }
         }
       }
@@ -3092,15 +3563,19 @@
       const zEff = (1.0 - s) * hPre[tid] + s * hPost[tid];
       if (!movingSet.has(tid)) {
         const zStat = zStatBaseOf[tid] + zLift;
-        if (!isCpCollapse && hasZInfo && mcLiftedSet.has(tid)) {
-          outVerts[tid] = vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat + liftDz(px0, py0)]);
+        if (hasZInfo && mcLiftedSet.has(tid)) {
+          outVerts[tid] = isCpCollapse
+            ? vPreAll[tid].map(([px0, py0]) => cpRigidPt(cpLiftComp.get(tid), true, px0, py0, zStat))
+            : vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat + liftDz(px0, py0)]);
           outPasses[tid] = 4;
           outRanks[tid] = zEff;
           outNormals[tid] = null;
           outPlaneOffsets[tid] = null;
           outPocketSide[tid] = 1;
-        } else if (!isCpCollapse && hasZInfo && mcLoweredSet.has(tid)) {
-          outVerts[tid] = vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat - lowDz(px0, py0)]);
+        } else if (hasZInfo && mcLoweredSet.has(tid)) {
+          outVerts[tid] = isCpCollapse
+            ? vPreAll[tid].map(([px0, py0]) => cpRigidPt(cpLowComp.get(tid), false, px0, py0, zStat))
+            : vPreAll[tid].map(([px0, py0]) => [px0, py0, zStat - lowDz(px0, py0)]);
           outPasses[tid] = -1;
           outRanks[tid] = zEff;
           outNormals[tid] = null;

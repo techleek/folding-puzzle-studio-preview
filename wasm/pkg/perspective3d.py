@@ -79,6 +79,8 @@ _UNDERSIDE_MC_FOLD_TYPES = frozenset(("miter_squash", "squash", "swivel", "water
 _MC_POCKET_PBD_ITERATIONS = 60  # Extra PBD iterations when pocket caps/floors or local seams engage
 _MC_POCKET_FP_STIFFNESS = 0.85  # Stiffer fold-pair pull to hold Z thickness against pocket clamps
 _MC_POCKET_PEEL_SLOPE = 0.65  # Vertical peel height gradient per unit distance from pocket hinge
+_MC_CP_POCKET_PEEL_SLOPE = 0.80  # Vertical peel slope for non-hinged CP collapse pockets
+_MC_CP_POCKET_HINGE_RAD = math.radians(48.0)  # Rigid hinged pocket opening angle for CP collapses
 _MC_POCKET_MAX_PEEL = 0.18  # Max pocket lift/drop when a moving crease pins one side of the flap
 _MC_POCKET_FALLBACK_LIFT = 0.35  # Uniform pocket offset when a pocket flap has no stationary boundary
 _MC_POCKET_Z_SEP_FRAC = 0.30  # Fraction of layer_step clearing moving tris from adjacent stationary faces
@@ -1581,6 +1583,13 @@ def _relax_mc_vertices_pbd(
     late_slack: float = 0.0,
     xy_align_w: float = 0.0,
     z_gs_iters: int = _MC_MOV_MOV_Z_GS_ITERS,
+    v_lifted_cap_cids: Optional[Sequence[int]] = None,
+    v_lifted_flr_cids: Optional[Sequence[int]] = None,
+    v_lowered_flr_cids: Optional[Sequence[int]] = None,
+    v_lowered_cap_cids: Optional[Sequence[int]] = None,
+    lift_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None,
+    low_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None,
+    pocket_late_weight: Optional[float] = None,
 ) -> None:
     """Relax unpinned multi-crease vertices via PBD edge-length, fold-pair, per-corner mov-mov Z/XY, and final Z clamps.
 
@@ -1721,20 +1730,30 @@ def _relax_mc_vertices_pbd(
 
     def _apply_z_clamps(refresh_peel: bool, w_late: float) -> None:
         if refresh_peel:
-            if lift_dz_fn is not None:
-                if v_lifted_late_cap_base:
-                    for idx_c, (vk, _) in enumerate(v_lifted_late_cap_base):
-                        lifted_cap_dz[idx_c] = lift_dz_fn(pos[vk][0], pos[vk][1])
-                if v_lifted_always_floor_base:
-                    for idx_c, (vk, _) in enumerate(v_lifted_always_floor_base):
-                        lifted_flr_dz[idx_c] = lift_dz_fn(pos[vk][0], pos[vk][1])
-            if low_dz_fn is not None:
-                if v_lowered_late_floor_base:
-                    for idx_c, (vk, _) in enumerate(v_lowered_late_floor_base):
-                        lowered_flr_dz[idx_c] = low_dz_fn(pos[vk][0], pos[vk][1])
-                if v_lowered_always_cap_base:
-                    for idx_c, (vk, _) in enumerate(v_lowered_always_cap_base):
-                        lowered_cap_dz[idx_c] = low_dz_fn(pos[vk][0], pos[vk][1])
+            if lift_dz_comp_fn is not None and v_lifted_cap_cids is not None and v_lifted_late_cap_base:
+                for idx_c, (vk, _) in enumerate(v_lifted_late_cap_base):
+                    lifted_cap_dz[idx_c] = lift_dz_comp_fn(v_lifted_cap_cids[idx_c], pos[vk][0], pos[vk][1])
+            elif lift_dz_fn is not None and v_lifted_late_cap_base:
+                for idx_c, (vk, _) in enumerate(v_lifted_late_cap_base):
+                    lifted_cap_dz[idx_c] = lift_dz_fn(pos[vk][0], pos[vk][1])
+            if lift_dz_comp_fn is not None and v_lifted_flr_cids is not None and v_lifted_always_floor_base:
+                for idx_c, (vk, _) in enumerate(v_lifted_always_floor_base):
+                    lifted_flr_dz[idx_c] = lift_dz_comp_fn(v_lifted_flr_cids[idx_c], pos[vk][0], pos[vk][1])
+            elif lift_dz_fn is not None and v_lifted_always_floor_base:
+                for idx_c, (vk, _) in enumerate(v_lifted_always_floor_base):
+                    lifted_flr_dz[idx_c] = lift_dz_fn(pos[vk][0], pos[vk][1])
+            if low_dz_comp_fn is not None and v_lowered_flr_cids is not None and v_lowered_late_floor_base:
+                for idx_c, (vk, _) in enumerate(v_lowered_late_floor_base):
+                    lowered_flr_dz[idx_c] = low_dz_comp_fn(v_lowered_flr_cids[idx_c], pos[vk][0], pos[vk][1])
+            elif low_dz_fn is not None and v_lowered_late_floor_base:
+                for idx_c, (vk, _) in enumerate(v_lowered_late_floor_base):
+                    lowered_flr_dz[idx_c] = low_dz_fn(pos[vk][0], pos[vk][1])
+            if low_dz_comp_fn is not None and v_lowered_cap_cids is not None and v_lowered_always_cap_base:
+                for idx_c, (vk, _) in enumerate(v_lowered_always_cap_base):
+                    lowered_cap_dz[idx_c] = low_dz_comp_fn(v_lowered_cap_cids[idx_c], pos[vk][0], pos[vk][1])
+            elif low_dz_fn is not None and v_lowered_always_cap_base:
+                for idx_c, (vk, _) in enumerate(v_lowered_always_cap_base):
+                    lowered_cap_dz[idx_c] = low_dz_fn(pos[vk][0], pos[vk][1])
 
         if v_always_floor:
             for vk, zf in v_always_floor:
@@ -1744,16 +1763,41 @@ def _relax_mc_vertices_pbd(
             for vk, zc in v_always_cap:
                 if pos[vk][2] > zc:
                     pos[vk][2] = zc
-        if v_lifted_always_floor_base and lift_dz_fn is not None:
+        if v_lifted_always_floor_base and (
+            lift_dz_fn is not None or (lift_dz_comp_fn is not None and v_lifted_flr_cids is not None)
+        ):
             for idx_c, (vk, zb) in enumerate(v_lifted_always_floor_base):
                 zf = zb + lifted_flr_dz[idx_c]
                 if pos[vk][2] < zf:
                     pos[vk][2] = zf
-        if v_lowered_always_cap_base and low_dz_fn is not None:
+        if v_lowered_always_cap_base and (
+            low_dz_fn is not None or (low_dz_comp_fn is not None and v_lowered_cap_cids is not None)
+        ):
             for idx_c, (vk, zb) in enumerate(v_lowered_always_cap_base):
                 zc = zb - lowered_cap_dz[idx_c]
                 if pos[vk][2] > zc:
                     pos[vk][2] = zc
+
+        w_pkt = w_late if pocket_late_weight is None else pocket_late_weight
+        has_lift_cap = bool(
+            v_lifted_late_cap_base
+            and (lift_dz_fn is not None or (lift_dz_comp_fn is not None and v_lifted_cap_cids is not None))
+        )
+        has_low_flr = bool(
+            v_lowered_late_floor_base
+            and (low_dz_fn is not None or (low_dz_comp_fn is not None and v_lowered_flr_cids is not None))
+        )
+        if w_late <= 0.0 and w_pkt > 0.0:
+            if has_lift_cap:
+                for idx_c, (vk, zb) in enumerate(v_lifted_late_cap_base):
+                    zc_eff = zb + lifted_cap_dz[idx_c] + late_slack
+                    if pos[vk][2] > zc_eff:
+                        pos[vk][2] += w_pkt * (zc_eff - pos[vk][2])
+            if has_low_flr:
+                for idx_c, (vk, zb) in enumerate(v_lowered_late_floor_base):
+                    zf_eff = zb - lowered_flr_dz[idx_c] - late_slack
+                    if pos[vk][2] < zf_eff:
+                        pos[vk][2] += w_pkt * (zf_eff - pos[vk][2])
 
         if w_late > 0.0:
             if v_late_floor:
@@ -1766,16 +1810,16 @@ def _relax_mc_vertices_pbd(
                     zc_eff = zc + late_slack
                     if pos[vk][2] > zc_eff:
                         pos[vk][2] += w_late * (zc_eff - pos[vk][2])
-            if v_lifted_late_cap_base and lift_dz_fn is not None:
+            if w_pkt > 0.0 and has_lift_cap:
                 for idx_c, (vk, zb) in enumerate(v_lifted_late_cap_base):
                     zc_eff = zb + lifted_cap_dz[idx_c] + late_slack
                     if pos[vk][2] > zc_eff:
-                        pos[vk][2] += w_late * (zc_eff - pos[vk][2])
-            if v_lowered_late_floor_base and low_dz_fn is not None:
+                        pos[vk][2] += w_pkt * (zc_eff - pos[vk][2])
+            if w_pkt > 0.0 and has_low_flr:
                 for idx_c, (vk, zb) in enumerate(v_lowered_late_floor_base):
                     zf_eff = zb - lowered_flr_dz[idx_c] - late_slack
                     if pos[vk][2] < zf_eff:
-                        pos[vk][2] += w_late * (zf_eff - pos[vk][2])
+                        pos[vk][2] += w_pkt * (zf_eff - pos[vk][2])
 
     for it in range(iterations):
         _project_edges(_MC_EDGE_STIFFNESS, 1.0, 1.0)
@@ -2316,6 +2360,15 @@ def _solve_multi_crease_3d(
         base_stat_set = set(base_stat_ids)
         has_below_base = bool(below_base_tids)
         pass_side: List[int] = [-1 if (has_below_base and tid in below_base_tids) else 1 for tid in range(num_tris)]
+        if is_cp_collapse and has_below_base:
+            cp_groups_init: List[List[int]] = []
+            _compute_mc_stack_meta(
+                moving_ids, pre_state, motions, h_pre, h_post, 0.5, 1.0, 0.0, out_groups=cp_groups_init
+            )
+            for grp in cp_groups_init:
+                if any(tid not in below_base_tids for tid in grp):
+                    for tid in grp:
+                        pass_side[tid] = 1
 
         mc_lifted_set: Set[int] = set()
         mc_lowered_set: Set[int] = set()
@@ -2325,6 +2378,14 @@ def _solve_multi_crease_3d(
         lowered_roots: Set[int] = set()
         has_pin_fp_lift = False
         has_pin_fp_low = False
+        cp_lift_comp: Dict[int, int] = {}
+        cp_low_comp: Dict[int, int] = {}
+        cp_lift_segs: List[List[Tuple[float, float, float, float]]] = []
+        cp_low_segs: List[List[Tuple[float, float, float, float]]] = []
+        cp_lift_hinges: List[Optional[Tuple[float, float, float, float]]] = []
+        cp_low_hinges: List[Optional[Tuple[float, float, float, float]]] = []
+        cp_lift_root_cid: Dict[int, int] = {}
+        cp_low_root_cid: Dict[int, int] = {}
         covered_above_stat: Set[int] = set()
         covered_below_stat: Set[int] = set()
         mov_stat_above_fixed: Dict[int, List[int]] = defaultdict(list)
@@ -2339,20 +2400,21 @@ def _solve_multi_crease_3d(
             over_up_seeds: Set[int] = set()
             under_dn_seeds: Set[int] = set()
             for m in moving_ids:
+                is_below_m = (pass_side[m] < 0) if is_cp_collapse else (m in below_base_tids)
                 zm = z_post_fn(post_state[m])
                 for o in post_by_pos[post_state[m].pos_4x]:
                     if o.tri_id in stat_set:
                         zo = z_post_fn(o)
                         if zo < zm:
                             covered_above_stat.add(o.tri_id)
-                            if (not is_cp_collapse) and base_z_post is not None and m in below_base_tids:
+                            if base_z_post is not None and is_below_m:
                                 under_dn_seeds.add(o.tri_id)
                         elif zo > zm:
                             covered_below_stat.add(o.tri_id)
-                            if (not is_cp_collapse) and base_z_post is not None and m not in below_base_tids:
+                            if base_z_post is not None and not is_below_m:
                                 over_up_seeds.add(o.tri_id)
 
-            if (not is_cp_collapse) and base_z_post is not None:
+            if base_z_post is not None:
                 if over_up_seeds:
                     over_up_seeds -= covered_above_stat
                 if under_dn_seeds:
@@ -2384,68 +2446,233 @@ def _solve_multi_crease_3d(
                 lifted_roots = {root_of[u * 3 + k] for u in mc_lifted_set for k in range(3)}
                 lowered_roots = {root_of[u * 3 + k] for u in mc_lowered_set for k in range(3)}
 
-                def _pocket_anchor_segs(pset: Set[int], proots: Set[int], is_lift: bool) -> List[Tuple[float, float, float, float]]:
-                    seen_s: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
-                    out_s: List[Tuple[float, float, float, float]] = []
-                    for u in sorted(pset):
-                        for nb, _ in topo.adj[u]:
-                            if nb in stat_set and nb not in pset:
-                                u_v, n_v = unfolded_all[u], unfolded_all[nb]
-                                sh = [k for k in range(3) if u_v[k] in n_v]
-                                if len(sh) == 2:
-                                    p0, p1 = v_pre_all[u][sh[0]], v_pre_all[u][sh[1]]
-                                    sk = (p0, p1) if p0 <= p1 else (p1, p0)
+                if not is_cp_collapse:
+                    def _pocket_anchor_segs(pset: Set[int], proots: Set[int], is_lift: bool) -> List[Tuple[float, float, float, float]]:
+                        seen_s: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
+                        out_s: List[Tuple[float, float, float, float]] = []
+                        for u in sorted(pset):
+                            for nb, _ in topo.adj[u]:
+                                if nb in stat_set and nb not in pset:
+                                    u_v, n_v = unfolded_all[u], unfolded_all[nb]
+                                    sh = [k for k in range(3) if u_v[k] in n_v]
+                                    if len(sh) == 2:
+                                        p0, p1 = v_pre_all[u][sh[0]], v_pre_all[u][sh[1]]
+                                        sk = (p0, p1) if p0 <= p1 else (p1, p0)
+                                        if sk not in seen_s:
+                                            seen_s.add(sk)
+                                            out_s.append((p0[0], p0[1], p1[0], p1[1]))
+                        # Pin shared same-layer corner vertices joining pocket and un-pocketed stationary tris
+                        other_stat_roots = {
+                            root_of[u * 3 + k] for u in sorted(stat_set - pset) for k in range(3)
+                        }
+                        for u in sorted(pset):
+                            for k in range(3):
+                                if root_of[u * 3 + k] in other_stat_roots:
+                                    p0 = v_pre_all[u][k]
+                                    sk = (p0, p0)
                                     if sk not in seen_s:
                                         seen_s.add(sk)
-                                        out_s.append((p0[0], p0[1], p1[0], p1[1]))
-                    # Pin shared same-layer corner vertices joining pocket and un-pocketed stationary tris
-                    other_stat_roots = {
-                        root_of[u * 3 + k] for u in sorted(stat_set - pset) for k in range(3)
-                    }
-                    for u in sorted(pset):
-                        for k in range(3):
-                            if root_of[u * 3 + k] in other_stat_roots:
-                                p0 = v_pre_all[u][k]
-                                sk = (p0, p0)
-                                if sk not in seen_s:
-                                    seen_s.add(sk)
-                                    out_s.append((p0[0], p0[1], p0[0], p0[1]))
-                    # Pin crease vertices in pocket roots where moving side mixes/crosses away from pocket side
-                    for vk in sorted_v_keys:
-                        if vk[1] >= 0 and vk[0] in proots:
-                            lst_vk = v_tris[vk]
-                            stays_unshifted = (
-                                not all(pass_side[tid] > 0 for tid, _ in lst_vk)
-                                if is_lift
-                                else not all(pass_side[tid] < 0 for tid, _ in lst_vk)
-                            )
-                            if stays_unshifted:
-                                t0_vk, k0_vk = lst_vk[0]
-                                p0 = v_pre_all[t0_vk][k0_vk]
-                                sk = (p0, p0)
-                                if sk not in seen_s:
-                                    seen_s.add(sk)
-                                    out_s.append((p0[0], p0[1], p0[0], p0[1]))
-                    return out_s
+                                        out_s.append((p0[0], p0[1], p0[0], p0[1]))
+                        # Pin crease vertices in pocket roots where moving side mixes/crosses away from pocket side
+                        for vk in sorted_v_keys:
+                            if vk[1] >= 0 and vk[0] in proots:
+                                lst_vk = v_tris[vk]
+                                stays_unshifted = (
+                                    not all(pass_side[tid] > 0 for tid, _ in lst_vk)
+                                    if is_lift
+                                    else not all(pass_side[tid] < 0 for tid, _ in lst_vk)
+                                )
+                                if stays_unshifted:
+                                    t0_vk, k0_vk = lst_vk[0]
+                                    p0 = v_pre_all[t0_vk][k0_vk]
+                                    sk = (p0, p0)
+                                    if sk not in seen_s:
+                                        seen_s.add(sk)
+                                        out_s.append((p0[0], p0[1], p0[0], p0[1]))
+                        return out_s
 
-                if mc_lifted_set:
-                    lift_segs = _pocket_anchor_segs(mc_lifted_set, lifted_roots, True)
-                if mc_lowered_set:
-                    low_segs = _pocket_anchor_segs(mc_lowered_set, lowered_roots, False)
+                    if mc_lifted_set:
+                        lift_segs = _pocket_anchor_segs(mc_lifted_set, lifted_roots, True)
+                    if mc_lowered_set:
+                        low_segs = _pocket_anchor_segs(mc_lowered_set, lowered_roots, False)
 
-                if lifted_roots or lowered_roots:
-                    for t1, t2 in sorted_topo_edges:
-                        if pre_state[t1].z != pre_state[t2].z and t1 in moving_set and t2 in moving_set:
-                            u1, u2 = unfolded_all[t1], unfolded_all[t2]
-                            for k1 in range(3):
-                                for k2 in range(3):
-                                    if u1[k1] == u2[k2]:
-                                        r1, r2 = root_of[t1 * 3 + k1], root_of[t2 * 3 + k2]
-                                        if (r1 in stat_roots) and (r2 in stat_roots):
-                                            if (r1 in lifted_roots) != (r2 in lifted_roots):
-                                                has_pin_fp_lift = True
-                                            if (r1 in lowered_roots) != (r2 in lowered_roots):
-                                                has_pin_fp_low = True
+                    if lifted_roots or lowered_roots:
+                        for t1, t2 in sorted_topo_edges:
+                            if pre_state[t1].z != pre_state[t2].z and t1 in moving_set and t2 in moving_set:
+                                u1, u2 = unfolded_all[t1], unfolded_all[t2]
+                                for k1 in range(3):
+                                    for k2 in range(3):
+                                        if u1[k1] == u2[k2]:
+                                            r1, r2 = root_of[t1 * 3 + k1], root_of[t2 * 3 + k2]
+                                            if (r1 in stat_roots) and (r2 in stat_roots):
+                                                if (r1 in lifted_roots) != (r2 in lifted_roots):
+                                                    has_pin_fp_lift = True
+                                                if (r1 in lowered_roots) != (r2 in lowered_roots):
+                                                    has_pin_fp_low = True
+                else:
+                    fp_corner_pairs_cp: List[Tuple[int, int, Tuple[float, float], Tuple[float, float]]] = []
+                    if lifted_roots or lowered_roots:
+                        for t1, t2 in sorted_topo_edges:
+                            if pre_state[t1].z != pre_state[t2].z and t1 in moving_set and t2 in moving_set:
+                                u1, u2 = unfolded_all[t1], unfolded_all[t2]
+                                for k1 in range(3):
+                                    for k2 in range(3):
+                                        if u1[k1] == u2[k2]:
+                                            r1, r2 = root_of[t1 * 3 + k1], root_of[t2 * 3 + k2]
+                                            if (r1 in stat_roots) and (r2 in stat_roots):
+                                                fp_corner_pairs_cp.append((r1, r2, v_pre_all[t1][k1], v_pre_all[t2][k2]))
+
+                    def _build_cp_pocket_components(
+                        pset: Set[int], is_lift: bool
+                    ) -> Tuple[
+                        Dict[int, int],
+                        List[List[Tuple[float, float, float, float]]],
+                        List[Optional[Tuple[float, float, float, float]]],
+                        Dict[int, int],
+                    ]:
+                        if not pset:
+                            return {}, [], [], {}
+                        other_stat_roots = {
+                            root_of[u * 3 + k] for u in sorted(stat_set - pset) for k in range(3)
+                        }
+                        comp_of_tri: Dict[int, int] = {}
+                        comps: List[Set[int]] = []
+                        for seed_u in sorted(pset):
+                            if seed_u in comp_of_tri:
+                                continue
+                            cid = len(comps)
+                            cset: Set[int] = {seed_u}
+                            comp_of_tri[seed_u] = cid
+                            q = [seed_u]
+                            qi = 0
+                            while qi < len(q):
+                                u = q[qi]
+                                qi += 1
+                                zu = z_pre_eff(pre_state[u])
+                                for nb, _ in topo.adj[u]:
+                                    if nb in pset and nb not in cset and z_pre_eff(pre_state[nb]) == zu:
+                                        cset.add(nb)
+                                        comp_of_tri[nb] = cid
+                                        q.append(nb)
+                                for o in pre_by_pos[pre_state[u].pos_4x]:
+                                    nb = o.tri_id
+                                    if nb in pset and nb not in cset:
+                                        cset.add(nb)
+                                        comp_of_tri[nb] = cid
+                                        q.append(nb)
+                            comps.append(cset)
+
+                        root_comps: Dict[int, Set[int]] = defaultdict(set)
+                        for cid, cset in enumerate(comps):
+                            for u in cset:
+                                for k in range(3):
+                                    root_comps[root_of[u * 3 + k]].add(cid)
+                        shared_comp_roots = {r for r, cids in root_comps.items() if len(cids) >= 2}
+                        pin_roots_all = other_stat_roots | shared_comp_roots
+
+                        comp_segs: List[List[Tuple[float, float, float, float]]] = []
+                        comp_hinges: List[Optional[Tuple[float, float, float, float]]] = []
+                        for cset in comps:
+                            croots = {root_of[u * 3 + k] for u in cset for k in range(3)}
+                            seen_s: Set[Tuple[Tuple[float, float], Tuple[float, float]]] = set()
+                            out_s: List[Tuple[float, float, float, float]] = []
+                            real_pts: Set[Tuple[float, float]] = set()
+                            for u in sorted(cset):
+                                for nb, _ in topo.adj[u]:
+                                    if nb in stat_set and nb not in cset:
+                                        u_v, n_v = unfolded_all[u], unfolded_all[nb]
+                                        sh = [k for k in range(3) if u_v[k] in n_v]
+                                        if len(sh) == 2:
+                                            p0, p1 = v_pre_all[u][sh[0]], v_pre_all[u][sh[1]]
+                                            sk = (p0, p1) if p0 <= p1 else (p1, p0)
+                                            if sk not in seen_s:
+                                                seen_s.add(sk)
+                                                out_s.append((p0[0], p0[1], p1[0], p1[1]))
+                                                real_pts.add(p0)
+                                                real_pts.add(p1)
+                            for u in sorted(cset):
+                                for k in range(3):
+                                    if root_of[u * 3 + k] in pin_roots_all:
+                                        p0 = v_pre_all[u][k]
+                                        sk = (p0, p0)
+                                        if sk not in seen_s:
+                                            seen_s.add(sk)
+                                            out_s.append((p0[0], p0[1], p0[0], p0[1]))
+                                            real_pts.add(p0)
+                            for vk in sorted_v_keys:
+                                if vk[1] >= 0 and vk[0] in croots:
+                                    lst_vk = v_tris[vk]
+                                    stays_unshifted = (
+                                        not all(pass_side[tid] > 0 for tid, _ in lst_vk)
+                                        if is_lift
+                                        else not all(pass_side[tid] < 0 for tid, _ in lst_vk)
+                                    )
+                                    if stays_unshifted:
+                                        t0_vk, k0_vk = lst_vk[0]
+                                        p0 = v_pre_all[t0_vk][k0_vk]
+                                        sk = (p0, p0)
+                                        if sk not in seen_s:
+                                            seen_s.add(sk)
+                                            out_s.append((p0[0], p0[1], p0[0], p0[1]))
+                                            real_pts.add(p0)
+                            for r1, r2, p_r1, p_r2 in fp_corner_pairs_cp:
+                                if (r1 in croots) != (r2 in croots):
+                                    p0 = p_r1 if r1 in croots else p_r2
+                                    sk = (p0, p0)
+                                    if sk not in seen_s:
+                                        seen_s.add(sk)
+                                        out_s.append((p0[0], p0[1], p0[0], p0[1]))
+                                        real_pts.add(p0)
+                            for u in sorted(cset):
+                                vs_u = v_pre_all[u]
+                                for k in range(3):
+                                    p0, p1 = vs_u[k], vs_u[(k + 1) % 3]
+                                    if p0 in real_pts and p1 in real_pts:
+                                        sk = (p0, p1) if p0 <= p1 else (p1, p0)
+                                        if sk not in seen_s:
+                                            seen_s.add(sk)
+                                            out_s.append((p0[0], p0[1], p1[0], p1[1]))
+
+                            hl: Optional[Tuple[float, float, float, float]] = None
+                            if len(real_pts) >= 2:
+                                pts_l = sorted(real_pts)
+                                p0, p1 = pts_l[0], pts_l[-1]
+                                L = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                                if L > 1e-6:
+                                    nx = -(p1[1] - p0[1]) / L
+                                    ny = (p1[0] - p0[0]) / L
+                                    if all(abs((p[0] - p0[0]) * nx + (p[1] - p0[1]) * ny) < 1e-6 for p in pts_l):
+                                        mn = math.inf
+                                        mx = -math.inf
+                                        for u in cset:
+                                            for vx, vy in v_pre_all[u]:
+                                                sd = (vx - p0[0]) * nx + (vy - p0[1]) * ny
+                                                if sd < mn:
+                                                    mn = sd
+                                                if sd > mx:
+                                                    mx = sd
+                                        if mn >= -1e-6 and mx > 1e-6:
+                                            hl = (p0[0], p0[1], nx, ny)
+                                        elif mx <= 1e-6 and mn < -1e-6:
+                                            hl = (p0[0], p0[1], -nx, -ny)
+                            comp_segs.append(out_s)
+                            comp_hinges.append(hl)
+
+                        root_to_cid: Dict[int, int] = {
+                            r: next(iter(cids))
+                            for r, cids in root_comps.items()
+                            if len(cids) == 1
+                        }
+                        return comp_of_tri, comp_segs, comp_hinges, root_to_cid
+
+                    if mc_lifted_set:
+                        cp_lift_comp, cp_lift_segs, cp_lift_hinges, cp_lift_root_cid = _build_cp_pocket_components(
+                            mc_lifted_set, True
+                        )
+                    if mc_lowered_set:
+                        cp_low_comp, cp_low_segs, cp_low_hinges, cp_low_root_cid = _build_cp_pocket_components(
+                            mc_lowered_set, False
+                        )
 
             seen_mm: Set[Tuple[int, int]] = set()
             for m in moving_ids:
@@ -2506,6 +2733,14 @@ def _solve_multi_crease_3d(
             "lowered_roots": lowered_roots,
             "has_pin_fp_lift": has_pin_fp_lift,
             "has_pin_fp_low": has_pin_fp_low,
+            "cp_lift_comp": cp_lift_comp,
+            "cp_low_comp": cp_low_comp,
+            "cp_lift_segs": cp_lift_segs,
+            "cp_low_segs": cp_low_segs,
+            "cp_lift_hinges": cp_lift_hinges,
+            "cp_low_hinges": cp_low_hinges,
+            "cp_lift_root_cid": cp_lift_root_cid,
+            "cp_low_root_cid": cp_low_root_cid,
             "mov_stat_above_fixed": mov_stat_above_fixed,
             "mov_stat_below_fixed": mov_stat_below_fixed,
             "mov_stat_above_lifted": mov_stat_above_lifted,
@@ -2538,6 +2773,14 @@ def _solve_multi_crease_3d(
     lowered_roots = step_cache["lowered_roots"]
     has_pin_fp_lift = step_cache["has_pin_fp_lift"]
     has_pin_fp_low = step_cache["has_pin_fp_low"]
+    cp_lift_comp = step_cache["cp_lift_comp"]
+    cp_low_comp = step_cache["cp_low_comp"]
+    cp_lift_segs = step_cache["cp_lift_segs"]
+    cp_low_segs = step_cache["cp_low_segs"]
+    cp_lift_hinges = step_cache["cp_lift_hinges"]
+    cp_low_hinges = step_cache["cp_low_hinges"]
+    cp_lift_root_cid = step_cache["cp_lift_root_cid"]
+    cp_low_root_cid = step_cache["cp_low_root_cid"]
     mov_stat_above_fixed = step_cache["mov_stat_above_fixed"]
     mov_stat_below_fixed = step_cache["mov_stat_below_fixed"]
     mov_stat_above_lifted = step_cache["mov_stat_above_lifted"]
@@ -2598,6 +2841,47 @@ def _solve_multi_crease_3d(
         raw = (_MC_POCKET_FALLBACK_LIFT * sin_progress) if not low_segs else peel_slope * _dist_pt_to_segs(px, py, low_segs)
         return max_l_dn if raw > max_l_dn else raw
 
+    cp_peel_slope = _MC_CP_POCKET_PEEL_SLOPE * sin_progress
+    cp_alpha = _MC_CP_POCKET_HINGE_RAD * sin_progress
+    sin_cp_alpha = math.sin(cp_alpha)
+    cos_cp_alpha_m1 = math.cos(cp_alpha) - 1.0
+    tan_cp_alpha = math.tan(cp_alpha)
+
+    def _cp_lift_dz_comp(cid: int, px: float, py: float) -> float:
+        hl = cp_lift_hinges[cid]
+        if hl is not None:
+            ax, ay, nx, ny = hl
+            d_v = (px - ax) * nx + (py - ay) * ny
+            return d_v * tan_cp_alpha if d_v > 0.0 else 0.0
+        segs = cp_lift_segs[cid]
+        return (_MC_POCKET_FALLBACK_LIFT * sin_progress) if not segs else (cp_peel_slope * _dist_pt_to_segs(px, py, segs))
+
+    def _cp_low_dz_comp(cid: int, px: float, py: float) -> float:
+        hl = cp_low_hinges[cid]
+        if hl is not None:
+            ax, ay, nx, ny = hl
+            d_v = (px - ax) * nx + (py - ay) * ny
+            return d_v * tan_cp_alpha if d_v > 0.0 else 0.0
+        segs = cp_low_segs[cid]
+        return (_MC_POCKET_FALLBACK_LIFT * sin_progress) if not segs else (cp_peel_slope * _dist_pt_to_segs(px, py, segs))
+
+    def _cp_rigid_pt(cid: int, is_lift: bool, px: float, py: float, pz: float) -> Vec3:
+        hinges = cp_lift_hinges if is_lift else cp_low_hinges
+        hl = hinges[cid]
+        if hl is not None:
+            ax, ay, nx, ny = hl
+            d_v = (px - ax) * nx + (py - ay) * ny
+            if d_v > 0.0:
+                sign_z = 1.0 if is_lift else -1.0
+                return (
+                    px + d_v * cos_cp_alpha_m1 * nx,
+                    py + d_v * cos_cp_alpha_m1 * ny,
+                    pz + sign_z * d_v * sin_cp_alpha,
+                )
+            return (px, py, pz)
+        dz = _cp_lift_dz_comp(cid, px, py) if is_lift else _cp_low_dz_comp(cid, px, py)
+        return (px, py, pz + dz if is_lift else pz - dz)
+
     if progress_t <= _MC_POCKET_CAP_T_START:
         late_weight = 0.0
     elif progress_t >= _MC_POCKET_CAP_T_END:
@@ -2631,6 +2915,10 @@ def _solve_multi_crease_3d(
     v_lifted_always_floor_base: List[Tuple[_MCVKey, float]] = []
     v_lowered_late_floor_base: List[Tuple[_MCVKey, float]] = []
     v_lowered_always_cap_base: List[Tuple[_MCVKey, float]] = []
+    v_lifted_cap_cids: List[int] = []
+    v_lifted_flr_cids: List[int] = []
+    v_lowered_flr_cids: List[int] = []
+    v_lowered_cap_cids: List[int] = []
     z_sep_pocket = _MC_POCKET_Z_SEP_FRAC * layer_step
     has_z_info = z_post_fn is not None
 
@@ -2640,11 +2928,17 @@ def _solve_multi_crease_3d(
             t0, k0 = lst[0]
             px0, py0 = v_pre_all[t0][k0]
             z0 = z_stat_base_of[t0]
-            if not is_cp_collapse and has_z_info:
-                if vk[0] in lifted_roots and all(pass_side[tid] > 0 for tid, _ in lst):
-                    z0 += _lift_dz(px0, py0)
-                elif vk[0] in lowered_roots and all(pass_side[tid] < 0 for tid, _ in lst):
-                    z0 -= _low_dz(px0, py0)
+            if has_z_info:
+                if is_cp_collapse:
+                    if vk[0] in cp_lift_root_cid and all(pass_side[tid] > 0 for tid, _ in lst):
+                        px0, py0, z0 = _cp_rigid_pt(cp_lift_root_cid[vk[0]], True, px0, py0, z0)
+                    elif vk[0] in cp_low_root_cid and all(pass_side[tid] < 0 for tid, _ in lst):
+                        px0, py0, z0 = _cp_rigid_pt(cp_low_root_cid[vk[0]], False, px0, py0, z0)
+                else:
+                    if vk[0] in lifted_roots and all(pass_side[tid] > 0 for tid, _ in lst):
+                        z0 += _lift_dz(px0, py0)
+                    elif vk[0] in lowered_roots and all(pass_side[tid] < 0 for tid, _ in lst):
+                        z0 -= _low_dz(px0, py0)
             pos[vk] = [px0, py0, z0]
         else:
             mov_pts_v: List[Vec3] = []
@@ -2680,26 +2974,54 @@ def _solve_multi_crease_3d(
                     for tid, _ in lst
                     for o in mov_stat_below_fixed[tid]
                 ]
-                lcaps = [
-                    z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
-                    for tid, _ in lst
-                    for o in mov_stat_above_lifted[tid]
-                ]
-                lflrs = [
-                    z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
-                    for tid, _ in lst
-                    for o in mov_stat_below_lifted[tid]
-                ]
-                lwflrs = [
-                    z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
-                    for tid, _ in lst
-                    for o in mov_stat_below_lowered[tid]
-                ]
-                lwcaps = [
-                    z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
-                    for tid, _ in lst
-                    for o in mov_stat_above_lowered[tid]
-                ]
+                if is_cp_collapse:
+                    lcaps_c: Dict[int, float] = {}
+                    lflrs_c: Dict[int, float] = {}
+                    lwflrs_c: Dict[int, float] = {}
+                    lwcaps_c: Dict[int, float] = {}
+                    for tid, _ in lst:
+                        off_tk = _corner_z_off(tid, vk)
+                        for o in mov_stat_above_lifted[tid]:
+                            cid = cp_lift_comp[o]
+                            val = z_stat_base_of[o] - z_sep_pocket - off_tk
+                            if cid not in lcaps_c or val < lcaps_c[cid]:
+                                lcaps_c[cid] = val
+                        for o in mov_stat_below_lifted[tid]:
+                            cid = cp_lift_comp[o]
+                            val = z_stat_base_of[o] + z_sep_pocket - off_tk
+                            if cid not in lflrs_c or val > lflrs_c[cid]:
+                                lflrs_c[cid] = val
+                        for o in mov_stat_below_lowered[tid]:
+                            cid = cp_low_comp[o]
+                            val = z_stat_base_of[o] + z_sep_pocket - off_tk
+                            if cid not in lwflrs_c or val > lwflrs_c[cid]:
+                                lwflrs_c[cid] = val
+                        for o in mov_stat_above_lowered[tid]:
+                            cid = cp_low_comp[o]
+                            val = z_stat_base_of[o] - z_sep_pocket - off_tk
+                            if cid not in lwcaps_c or val < lwcaps_c[cid]:
+                                lwcaps_c[cid] = val
+                else:
+                    lcaps = [
+                        z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
+                        for tid, _ in lst
+                        for o in mov_stat_above_lifted[tid]
+                    ]
+                    lflrs = [
+                        z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
+                        for tid, _ in lst
+                        for o in mov_stat_below_lifted[tid]
+                    ]
+                    lwflrs = [
+                        z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
+                        for tid, _ in lst
+                        for o in mov_stat_below_lowered[tid]
+                    ]
+                    lwcaps = [
+                        z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
+                        for tid, _ in lst
+                        for o in mov_stat_above_lowered[tid]
+                    ]
 
                 if has_neg and has_pos:
                     if caps and floors:
@@ -2786,14 +3108,28 @@ def _solve_multi_crease_3d(
                     else:
                         v_always_floor.append((vk, max_f))
 
-                if lcaps:
-                    v_lifted_late_cap_base.append((vk, min(lcaps)))
-                if lflrs:
-                    v_lifted_always_floor_base.append((vk, max(lflrs)))
-                if lwflrs:
-                    v_lowered_late_floor_base.append((vk, max(lwflrs)))
-                if lwcaps:
-                    v_lowered_always_cap_base.append((vk, min(lwcaps)))
+                if is_cp_collapse:
+                    for cid in sorted(lcaps_c):
+                        v_lifted_late_cap_base.append((vk, lcaps_c[cid]))
+                        v_lifted_cap_cids.append(cid)
+                    for cid in sorted(lflrs_c):
+                        v_lifted_always_floor_base.append((vk, lflrs_c[cid]))
+                        v_lifted_flr_cids.append(cid)
+                    for cid in sorted(lwflrs_c):
+                        v_lowered_late_floor_base.append((vk, lwflrs_c[cid]))
+                        v_lowered_flr_cids.append(cid)
+                    for cid in sorted(lwcaps_c):
+                        v_lowered_always_cap_base.append((vk, lwcaps_c[cid]))
+                        v_lowered_cap_cids.append(cid)
+                else:
+                    if lcaps:
+                        v_lifted_late_cap_base.append((vk, min(lcaps)))
+                    if lflrs:
+                        v_lifted_always_floor_base.append((vk, max(lflrs)))
+                    if lwflrs:
+                        v_lowered_late_floor_base.append((vk, max(lwflrs)))
+                    if lwcaps:
+                        v_lowered_always_cap_base.append((vk, min(lwcaps)))
             elif not has_below_base:
                 v_always_floor.append((vk, base_hover - min_off_vk))
             else:
@@ -2859,6 +3195,13 @@ def _solve_multi_crease_3d(
         late_weight=late_weight,
         xy_align_w=xy_align_w,
         z_gs_iters=_MC_MOV_MOV_Z_GS_ITERS,
+        v_lifted_cap_cids=v_lifted_cap_cids if is_cp_collapse else None,
+        v_lifted_flr_cids=v_lifted_flr_cids if is_cp_collapse else None,
+        v_lowered_flr_cids=v_lowered_flr_cids if is_cp_collapse else None,
+        v_lowered_cap_cids=v_lowered_cap_cids if is_cp_collapse else None,
+        lift_dz_comp_fn=_cp_lift_dz_comp if is_cp_collapse else None,
+        low_dz_comp_fn=_cp_low_dz_comp if is_cp_collapse else None,
+        pocket_late_weight=1.0 if is_cp_collapse else None,
     )
 
     raw_mov_verts: Dict[int, List[Vec3]] = {}
@@ -2871,19 +3214,26 @@ def _solve_multi_crease_3d(
         raw_mov_verts[tid] = pts_m
 
     z_lift = 0.0
-    if has_below_base or (not is_cp_collapse and mc_lowered_set):
+    if has_below_base or mc_lowered_set:
         min_z = base_hover
         for pts_m in raw_mov_verts.values():
             for _, _, pz in pts_m:
                 if pz < min_z:
                     min_z = pz
-        if (not is_cp_collapse) and mc_lowered_set:
+        if mc_lowered_set:
             for tid in mc_lowered_set:
                 zb = z_stat_base_of[tid]
-                for px0, py0 in v_pre_all[tid]:
-                    zv = zb - _low_dz(px0, py0)
-                    if zv < min_z:
-                        min_z = zv
+                if is_cp_collapse:
+                    cid = cp_low_comp[tid]
+                    for px0, py0 in v_pre_all[tid]:
+                        _, _, zv = _cp_rigid_pt(cid, False, px0, py0, zb)
+                        if zv < min_z:
+                            min_z = zv
+                else:
+                    for px0, py0 in v_pre_all[tid]:
+                        zv = zb - _low_dz(px0, py0)
+                        if zv < min_z:
+                            min_z = zv
         if min_z < base_hover:
             z_lift = base_hover - min_z
 
@@ -2893,8 +3243,12 @@ def _solve_multi_crease_3d(
         z_eff = (1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]
         if tid not in moving_set:
             z_stat = z_stat_base_of[tid] + z_lift
-            if (not is_cp_collapse) and has_z_info and tid in mc_lifted_set:
-                pts_s = [(px0, py0, z_stat + _lift_dz(px0, py0)) for px0, py0 in v_pre_all[tid]]
+            if has_z_info and tid in mc_lifted_set:
+                if is_cp_collapse:
+                    cid = cp_lift_comp[tid]
+                    pts_s = [_cp_rigid_pt(cid, True, px0, py0, z_stat) for px0, py0 in v_pre_all[tid]]
+                else:
+                    pts_s = [(px0, py0, z_stat + _lift_dz(px0, py0)) for px0, py0 in v_pre_all[tid]]
                 out_tris.append(
                     MultiCreaseTriResult(
                         verts_3d=(pts_s[0], pts_s[1], pts_s[2]),
@@ -2906,8 +3260,12 @@ def _solve_multi_crease_3d(
                         pocket_side=1,
                     )
                 )
-            elif (not is_cp_collapse) and has_z_info and tid in mc_lowered_set:
-                pts_s = [(px0, py0, z_stat - _low_dz(px0, py0)) for px0, py0 in v_pre_all[tid]]
+            elif has_z_info and tid in mc_lowered_set:
+                if is_cp_collapse:
+                    cid = cp_low_comp[tid]
+                    pts_s = [_cp_rigid_pt(cid, False, px0, py0, z_stat) for px0, py0 in v_pre_all[tid]]
+                else:
+                    pts_s = [(px0, py0, z_stat - _low_dz(px0, py0)) for px0, py0 in v_pre_all[tid]]
                 out_tris.append(
                     MultiCreaseTriResult(
                         verts_3d=(pts_s[0], pts_s[1], pts_s[2]),
