@@ -155,7 +155,7 @@
   const MC_POCKET_FP_STIFFNESS = 0.85;
   const MC_POCKET_PEEL_SLOPE = 0.65;
   const MC_CP_POCKET_PEEL_SLOPE = 0.80;
-  const MC_CP_POCKET_HINGE_RAD = (48.0 * Math.PI) / 180.0;
+  const MC_CP_POCKET_HINGE_RAD = (40.0 * Math.PI) / 180.0;
   const MC_POCKET_MAX_PEEL = 0.18;
   const MC_POCKET_FALLBACK_LIFT = 0.35;
   const MC_POCKET_Z_SEP_FRAC = 0.30;
@@ -1373,6 +1373,129 @@
     return best;
   }
 
+  function ptInTriBary2dJS(px, py, t2, eps = 1e-6) {
+    const x0 = t2[0][0], y0 = t2[0][1];
+    const x1 = t2[1][0], y1 = t2[1][1];
+    const x2 = t2[2][0], y2 = t2[2][1];
+    const den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    if (Math.abs(den) < 1e-12) return null;
+    const l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / den;
+    const l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / den;
+    const l2 = 1.0 - l0 - l1;
+    if (l0 >= -eps && l1 >= -eps && l2 >= -eps) return [l0, l1, l2];
+    return null;
+  }
+
+  function closestPtTri2dJS(px, py, t2) {
+    const b = ptInTriBary2dJS(px, py, t2, 0.0);
+    if (b !== null) return [0.0, b];
+    let bestD2 = Infinity;
+    let bestX = px;
+    let bestY = py;
+    for (let k = 0; k < 3; k++) {
+      const k1 = (k + 1) % 3;
+      const ax = t2[k][0], ay = t2[k][1];
+      const bx = t2[k1][0], by = t2[k1][1];
+      const dx = bx - ax, dy = by - ay;
+      const l2 = dx * dx + dy * dy;
+      let qx, qy;
+      if (l2 < 1e-12) {
+        qx = ax;
+        qy = ay;
+      } else {
+        let u = ((px - ax) * dx + (py - ay) * dy) / l2;
+        if (u < 0.0) u = 0.0;
+        else if (u > 1.0) u = 1.0;
+        qx = ax + u * dx;
+        qy = ay + u * dy;
+      }
+      const d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestX = qx;
+        bestY = qy;
+      }
+    }
+    const x0 = t2[0][0], y0 = t2[0][1];
+    const x1 = t2[1][0], y1 = t2[1][1];
+    const x2 = t2[2][0], y2 = t2[2][1];
+    const den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    if (Math.abs(den) < 1e-12) return [bestD2, [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]];
+    const l0 = ((y1 - y2) * (bestX - x2) + (x2 - x1) * (bestY - y2)) / den;
+    const l1 = ((y2 - y0) * (bestX - x2) + (x0 - x2) * (bestY - y2)) / den;
+    return [bestD2, [l0, l1, 1.0 - l0 - l1]];
+  }
+
+  function segSegIntersect2dJS(a0, a1, b0, b1) {
+    const dx1 = a1[0] - a0[0], dy1 = a1[1] - a0[1];
+    const dx2 = b1[0] - b0[0], dy2 = b1[1] - b0[1];
+    const den = dx1 * dy2 - dy1 * dx2;
+    if (Math.abs(den) < 1e-9) return null;
+    const rx = b0[0] - a0[0], ry = b0[1] - a0[1];
+    const u = (rx * dy2 - ry * dx2) / den;
+    const v = (rx * dy1 - ry * dx1) / den;
+    if (u > 1e-4 && u < 1.0 - 1e-4 && v > 1e-4 && v < 1.0 - 1e-4) {
+      return [u, v];
+    }
+    return null;
+  }
+
+  function computeCpMonotoneRanksJS(preState, postState, zPreFn, zPostFn, hPre, hPost, topo) {
+    const numTris = preState.length;
+    const zsPreSet = new Set();
+    const zsPostSet = new Set();
+    for (let i = 0; i < numTris; i++) {
+      zsPreSet.add(zPreFn(preState[i]));
+      zsPostSet.add(zPostFn(postState[i]));
+    }
+    const zsPre = Array.from(zsPreSet).sort((a, b) => a - b);
+    const zsPost = Array.from(zsPostSet).sort((a, b) => a - b);
+    const ziPre = new Map();
+    const ziPost = new Map();
+    for (let i = 0; i < zsPre.length; i++) ziPre.set(zsPre[i], i);
+    for (let i = 0; i < zsPost.length; i++) ziPost.set(zsPost[i], i);
+
+    let maxHp = 0;
+    let maxHq = 0;
+    for (let i = 0; i < numTris; i++) {
+      if (hPre[i] > maxHp) maxHp = hPre[i];
+      if (hPost[i] > maxHq) maxHq = hPost[i];
+    }
+    if (numTris === 0) { maxHp = 1; maxHq = 1; }
+    const sPreNaive = zsPre.length > 1 ? maxHp / Math.max(1, zsPre.length - 1) : 0.0;
+    const sPostNaive = zsPost.length > 1 ? maxHq / Math.max(1, zsPost.length - 1) : 0.0;
+
+    const ziPreOf = new Int32Array(numTris);
+    const ziPostOf = new Int32Array(numTris);
+    for (let i = 0; i < numTris; i++) {
+      ziPreOf[i] = ziPre.get(zPreFn(preState[i]));
+      ziPostOf[i] = ziPost.get(zPostFn(postState[i]));
+    }
+
+    let c = 1.0;
+    for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
+      const [t1, t2] = topo.edges[eIdx];
+      if (preState[t1].z !== preState[t2].z) continue;
+      const allow = Math.max(Math.abs(hPre[t1] - hPre[t2]), Math.abs(hPost[t1] - hPost[t2]));
+      const dzQ = Math.abs(ziPostOf[t1] - ziPostOf[t2]);
+      if (dzQ > 0 && sPostNaive > 0.0 && allow > 0) {
+        const cand = allow / (dzQ * sPostNaive);
+        if (cand < c) c = cand;
+      }
+    }
+
+    const sPost = sPostNaive * c;
+    const sPre = sPost > 0.0 ? Math.min(sPreNaive * c, sPost) : (sPreNaive * c);
+    const hpEff = new Float64Array(numTris);
+    const hqEff = new Float64Array(numTris);
+    for (let i = 0; i < numTris; i++) {
+      hpEff[i] = ziPreOf[i] * sPre;
+      hqEff[i] = ziPostOf[i] * sPost;
+    }
+    const cpStepScale = sPost > 0.0 ? Math.min(sPost, 1.0) : 1.0;
+    return { hpEff, hqEff, ziPreOf, ziPostOf, cpStepScale };
+  }
+
   function floodMcPocketLayerJS(seedTids, statIds, statSet, baseStatSet, blockedStatSet, zPreFn, preState, topo, preByPos, up) {
     const numTris = preState.length;
     const compOf = new Int32Array(numTris).fill(-1);
@@ -1616,14 +1739,20 @@
       for (let k = 0; k < 3; k++) statRoots.add(rootOf[tid * 3 + k]);
     }
 
-    // Split pinned crease vertices by local (hPre, hPost) and assign dense IDs sorted by (vr, hp, hq)
+    const { hpEff, hqEff, ziPreOf, ziPostOf, cpStepScale } = isCpCollapse
+      ? computeCpMonotoneRanksJS(preState, postState, zPreFn, zPostFn, hPre, hPost, topo)
+      : { hpEff: hPre, hqEff: hPost, ziPreOf: null, ziPostOf: null, cpStepScale: 1.0 };
+
+    // Split pinned crease vertices by integer pre/post rank key and assign dense IDs sorted by (vr, kp, kq)
     const vTrisByTuple = new Map();
     for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
       const tid = movingIds[mIdx];
+      const hpKey = isCpCollapse ? ziPreOf[tid] : hPre[tid];
+      const hqKey = isCpCollapse ? ziPostOf[tid] : hPost[tid];
       for (let k = 0; k < 3; k++) {
         const vr = rootOf[tid * 3 + k];
-        const hp = statRoots.has(vr) ? hPre[tid] : -1;
-        const hq = statRoots.has(vr) ? hPost[tid] : -1;
+        const hp = statRoots.has(vr) ? hpKey : -1;
+        const hq = statRoots.has(vr) ? hqKey : -1;
         const pk = `${vr},${hp},${hq}`;
         let entry = vTrisByTuple.get(pk);
         if (!entry) {
@@ -1649,10 +1778,12 @@
     const nodeIdOf = new Int32Array(totalCorners).fill(-1);
     for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
       const tid = movingIds[mIdx];
+      const hpKey = isCpCollapse ? ziPreOf[tid] : hPre[tid];
+      const hqKey = isCpCollapse ? ziPostOf[tid] : hPost[tid];
       for (let k = 0; k < 3; k++) {
         const vr = rootOf[tid * 3 + k];
-        const hp = statRoots.has(vr) ? hPre[tid] : -1;
-        const hq = statRoots.has(vr) ? hPost[tid] : -1;
+        const hp = statRoots.has(vr) ? hpKey : -1;
+        const hq = statRoots.has(vr) ? hqKey : -1;
         nodeIdOf[tid * 3 + k] = nodeIdByTuple.get(`${vr},${hp},${hq}`);
       }
     }
@@ -1673,12 +1804,12 @@
         if (grp.length < 2) return;
         let mzp = 0, mzq = 0;
         for (let j = 0; j < grp.length; j++) {
-          mzp += hPre[grp[j]];
-          mzq += hPost[grp[j]];
+          mzp += hpEff[grp[j]];
+          mzq += hqEff[grp[j]];
         }
         mzp /= grp.length;
         mzq /= grp.length;
-        if (grp.every((i) => (hPre[i] - mzp) * (mzq - hPost[i]) >= -1e-9)) {
+        if (grp.every((i) => (hpEff[i] - mzp) * (mzq - hqEff[i]) >= -1e-9)) {
           if (grp.some((tid) => !isBelowBase[tid])) {
             for (let j = 0; j < grp.length; j++) passSide[grp[j]] = 1;
           }
@@ -2116,7 +2247,7 @@
           const mmKey = m * numTris + ot;
           if (zm < zm2 && !seenMm.has(mmKey)) {
             seenMm.add(mmKey);
-            const dh = Math.max(1, hPost[ot] - hPost[m]);
+            const dh = isCpCollapse ? Math.max(cpStepScale, hqEff[ot] - hqEff[m]) : Math.max(1, hPost[ot] - hPost[m]);
             const v1p = postState[m].verts_2x;
             const v2p = postState[ot].verts_2x;
             for (let k1 = 0; k1 < 3; k1++) {
@@ -2158,12 +2289,12 @@
       if (grp.length < 2) return;
       let mzp = 0, mzq = 0;
       for (let j = 0; j < grp.length; j++) {
-        mzp += hPre[grp[j]];
-        mzq += hPost[grp[j]];
+        mzp += hpEff[grp[j]];
+        mzq += hqEff[grp[j]];
       }
       mzp /= grp.length;
       mzq /= grp.length;
-      if (grp.every((i) => (hPre[i] - mzp) * (mzq - hPost[i]) >= -1e-9)) {
+      if (grp.every((i) => (hpEff[i] - mzp) * (mzq - hqEff[i]) >= -1e-9)) {
         mcStackGroups.push({ tids: grp, mzp, mzq });
       }
     });
@@ -2211,7 +2342,7 @@
                   item = { a: lo, b: hi, pairs: [] };
                   fpMap.set(ek, item);
                 }
-                item.pairs.push([hPre[t1], hPost[t1], hPre[t2], hPost[t2]]);
+                item.pairs.push([hpEff[t1], hqEff[t1], hpEff[t2], hqEff[t2]]);
               }
             }
           }
@@ -2229,6 +2360,9 @@
       numTris,
       isCpCollapse,
       vPreAll,
+      hpEff,
+      hqEff,
+      cpStepScale,
       mot,
       nodeIdOf,
       mcStackGroups,
@@ -2646,6 +2780,7 @@
     liftDzCompFn = null,
     lowDzCompFn = null,
     pocketLateWeight = null,
+    statProjFn = null,
   } = {}) {
     const liftedCapDz = new Float64Array(vLiftedLateCapBase ? vLiftedLateCapBase.length : 0);
     const liftedFlrDz = new Float64Array(vLiftedAlwaysFloorBase ? vLiftedAlwaysFloorBase.length : 0);
@@ -2903,12 +3038,23 @@
       projectMmZ(true, wLate);
       const refreshPeel = (iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === iterations - 1);
       applyZClamps(refreshPeel, wLate);
+      if (statProjFn !== null && (((iter + 1) % 10 === 0) || (iter === iterations - 1))) {
+        statProjFn(0.5);
+      }
     }
 
-    const gsEdgeStiff = iterations > 0 && wLate > 0.0 ? MC_GS_EDGE_STIFFNESS * lwClamped : 0.0;
+    let gsEdgeStiff = 0.0;
+    if (iterations > 0) {
+      if (statProjFn !== null) gsEdgeStiff = Math.max(0.45, MC_GS_EDGE_STIFFNESS * lwClamped);
+      else if (wLate > 0.0) gsEdgeStiff = MC_GS_EDGE_STIFFNESS * lwClamped;
+    }
     for (let gIt = 0; gIt < zGsIters; gIt++) {
       if (gsEdgeStiff > 0.0) {
         projectEdges(gsEdgeStiff, MC_GS_EDGE_STRAIN_MIN, MC_GS_EDGE_STRAIN_MAX);
+      }
+      if (statProjFn !== null) {
+        const wS = gIt >= zGsIters - 2 ? 1.0 : 0.8;
+        statProjFn(wS);
       }
       projectMmZ(false, wLate);
       const refreshGs =
@@ -2975,6 +3121,9 @@
     const {
       isCpCollapse,
       vPreAll,
+      hpEff,
+      hqEff,
+      cpStepScale,
       mot,
       nodeIdOf,
       mcStackGroups,
@@ -3018,7 +3167,7 @@
       const zMid = baseHover + ((1.0 - s) * mzp + s * mzq) * layerStep;
       for (let j = 0; j < tids.length; j++) {
         const i = tids[j];
-        const dt = (1.0 - s) * (hPre[i] - mzp) + s * (mzq - hPost[i]);
+        const dt = (1.0 - s) * (hpEff[i] - mzp) + s * (mzq - hqEff[i]);
         mcMeta[i] = [zMid, dt];
       }
     }
@@ -3096,7 +3245,7 @@
 
     const zStatBaseOf = new Float64Array(numTris);
     for (let tid = 0; tid < numTris; tid++) {
-      zStatBaseOf[tid] = baseHover + ((1.0 - s) * hPre[tid] + s * hPost[tid]) * layerStep;
+      zStatBaseOf[tid] = baseHover + ((1.0 - s) * hpEff[tid] + s * hqEff[tid]) * layerStep;
     }
     const archSignByTid = new Float64Array(numTris);
     if (isCpCollapse) {
@@ -3215,6 +3364,13 @@
     const vLoweredCapCids = [];
     const zSepPocket = MC_POCKET_Z_SEP_FRAC * layerStep;
     const hasZInfo = zPostFn !== null;
+    const zSepPair = (mId, sId) => {
+      if (!isCpCollapse) return zSepPocket;
+      let dh = Math.abs(hqEff[mId] - hqEff[sId]);
+      if (dh > 1.0) dh = 1.0;
+      else if (dh < cpStepScale) dh = cpStepScale;
+      return MC_POCKET_Z_SEP_FRAC * dh * layerStep;
+    };
 
     for (let nid = 0; nid < numNodes; nid++) {
       const { vkey, isPinned, entries } = nodesList[nid];
@@ -3270,12 +3426,14 @@
             const offTid = cornerZOff(tid, nid);
             const af = movStatAboveFixed[tid];
             for (let ai = 0; ai < af.length; ai++) {
-              const v = zStatBaseOf[af[ai]] - zSepPocket - offTid;
+              const o = af[ai];
+              const v = zStatBaseOf[o] - zSepPair(tid, o) - offTid;
               if (v < minCap) minCap = v;
             }
             const bf = movStatBelowFixed[tid];
             for (let bi = 0; bi < bf.length; bi++) {
-              const v = zStatBaseOf[bf[bi]] + zSepPocket - offTid;
+              const o = bf[bi];
+              const v = zStatBaseOf[o] + zSepPair(tid, o) - offTid;
               if (v > maxFloor) maxFloor = v;
             }
             if (isCpCollapse) {
@@ -3283,7 +3441,7 @@
               for (let ai = 0; ai < al.length; ai++) {
                 const o = al[ai];
                 const cid = cpLiftComp.get(o);
-                const v = zStatBaseOf[o] - zSepPocket - offTid;
+                const v = zStatBaseOf[o] - zSepPair(tid, o) - offTid;
                 const prev = lcapsC.get(cid);
                 if (prev === undefined || v < prev) lcapsC.set(cid, v);
               }
@@ -3291,7 +3449,7 @@
               for (let bi = 0; bi < blf.length; bi++) {
                 const o = blf[bi];
                 const cid = cpLiftComp.get(o);
-                const v = zStatBaseOf[o] + zSepPocket - offTid;
+                const v = zStatBaseOf[o] + zSepPair(tid, o) - offTid;
                 const prev = lflrsC.get(cid);
                 if (prev === undefined || v > prev) lflrsC.set(cid, v);
               }
@@ -3299,7 +3457,7 @@
               for (let bi = 0; bi < blw.length; bi++) {
                 const o = blw[bi];
                 const cid = cpLowComp.get(o);
-                const v = zStatBaseOf[o] + zSepPocket - offTid;
+                const v = zStatBaseOf[o] + zSepPair(tid, o) - offTid;
                 const prev = lwflrsC.get(cid);
                 if (prev === undefined || v > prev) lwflrsC.set(cid, v);
               }
@@ -3307,7 +3465,7 @@
               for (let ai = 0; ai < alw.length; ai++) {
                 const o = alw[ai];
                 const cid = cpLowComp.get(o);
-                const v = zStatBaseOf[o] - zSepPocket - offTid;
+                const v = zStatBaseOf[o] - zSepPair(tid, o) - offTid;
                 const prev = lwcapsC.get(cid);
                 if (prev === undefined || v < prev) lwcapsC.set(cid, v);
               }
@@ -3481,6 +3639,291 @@
       xyAlignW = MC_MOV_MOV_XY_STIFFNESS * uXy * uXy * (3.0 - 2.0 * uXy);
     }
 
+    let cpLiftDzCompFn = null;
+    let cpLowDzCompFn = null;
+    let cpStatProjFn = null;
+    if (isCpCollapse) {
+      const statTris = [];
+      const statGrid = new Map();
+      const compTrisLift = new Map();
+      const compTrisLow = new Map();
+      for (let tid = 0; tid < numTris; tid++) {
+        if (movingSet.has(tid)) continue;
+        const zb = zStatBaseOf[tid];
+        let ptsS;
+        let isPkt = 0;
+        if (mcLiftedSet.has(tid)) {
+          const cid = cpLiftComp.get(tid);
+          ptsS = vPreAll[tid].map(([px0, py0]) => cpRigidPt(cid, true, px0, py0, zb));
+          isPkt = 1;
+          if (cpLiftHinges[cid] === null) {
+            let lst = compTrisLift.get(cid);
+            if (!lst) { lst = []; compTrisLift.set(cid, lst); }
+            lst.push({
+              t2: [[ptsS[0][0], ptsS[0][1]], [ptsS[1][0], ptsS[1][1]], [ptsS[2][0], ptsS[2][1]]],
+              dzv: [ptsS[0][2] - zb, ptsS[1][2] - zb, ptsS[2][2] - zb],
+            });
+          }
+        } else if (mcLoweredSet.has(tid)) {
+          const cid = cpLowComp.get(tid);
+          ptsS = vPreAll[tid].map(([px0, py0]) => cpRigidPt(cid, false, px0, py0, zb));
+          isPkt = -1;
+          if (cpLowHinges[cid] === null) {
+            let lst = compTrisLow.get(cid);
+            if (!lst) { lst = []; compTrisLow.set(cid, lst); }
+            lst.push({
+              t2: [[ptsS[0][0], ptsS[0][1]], [ptsS[1][0], ptsS[1][1]], [ptsS[2][0], ptsS[2][1]]],
+              dzv: [zb - ptsS[0][2], zb - ptsS[1][2], zb - ptsS[2][2]],
+            });
+          }
+        } else {
+          ptsS = vPreAll[tid].map(([px0, py0]) => [px0, py0, zb]);
+          isPkt = 0;
+        }
+        const bx0 = Math.min(ptsS[0][0], ptsS[1][0], ptsS[2][0]);
+        const bx1 = Math.max(ptsS[0][0], ptsS[1][0], ptsS[2][0]);
+        const by0 = Math.min(ptsS[0][1], ptsS[1][1], ptsS[2][1]);
+        const by1 = Math.max(ptsS[0][1], ptsS[1][1], ptsS[2][1]);
+        const idxS = statTris.length;
+        statTris.push({
+          sid: tid,
+          szp: zPostFn(postState[tid]),
+          isPkt,
+          bx0,
+          bx1,
+          by0,
+          by1,
+          s2: [[ptsS[0][0], ptsS[0][1]], [ptsS[1][0], ptsS[1][1]], [ptsS[2][0], ptsS[2][1]]],
+          szv: [ptsS[0][2], ptsS[1][2], ptsS[2][2]],
+        });
+        const gxMin = Math.floor(bx0), gxMax = Math.floor(bx1);
+        const gyMin = Math.floor(by0), gyMax = Math.floor(by1);
+        for (let gxI = gxMin; gxI <= gxMax; gxI++) {
+          for (let gyI = gyMin; gyI <= gyMax; gyI++) {
+            const gk = `${gxI},${gyI}`;
+            let cell = statGrid.get(gk);
+            if (!cell) { cell = []; statGrid.set(gk, cell); }
+            cell.push(idxS);
+          }
+        }
+      }
+
+      cpLiftDzCompFn = (cid, px, py) => {
+        if (cpLiftHinges[cid] !== null) return cpLiftDzComp(cid, px, py);
+        const ctris = compTrisLift.get(cid);
+        if (!ctris || ctris.length === 0) return cpLiftDzComp(cid, px, py);
+        let bestD2 = Infinity;
+        let bestDz = 0.0;
+        for (let i = 0; i < ctris.length; i++) {
+          const { t2, dzv } = ctris[i];
+          const [d2, [l0, l1, l2]] = closestPtTri2dJS(px, py, t2);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestDz = l0 * dzv[0] + l1 * dzv[1] + l2 * dzv[2];
+            if (d2 === 0.0) break;
+          }
+        }
+        return bestDz > 0.0 ? bestDz : 0.0;
+      };
+
+      cpLowDzCompFn = (cid, px, py) => {
+        if (cpLowHinges[cid] !== null) return cpLowDzComp(cid, px, py);
+        const ctris = compTrisLow.get(cid);
+        if (!ctris || ctris.length === 0) return cpLowDzComp(cid, px, py);
+        let bestD2 = Infinity;
+        let bestDz = 0.0;
+        for (let i = 0; i < ctris.length; i++) {
+          const { t2, dzv } = ctris[i];
+          const [d2, [l0, l1, l2]] = closestPtTri2dJS(px, py, t2);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestDz = l0 * dzv[0] + l1 * dzv[1] + l2 * dzv[2];
+            if (d2 === 0.0) break;
+          }
+        }
+        return bestDz > 0.0 ? bestDz : 0.0;
+      };
+
+      const movTriVks = movingIds.map((m) => {
+        const vk0 = nodeIdOf[m * 3];
+        const vk1 = nodeIdOf[m * 3 + 1];
+        const vk2 = nodeIdOf[m * 3 + 2];
+        return {
+          m,
+          mvks: [vk0, vk1, vk2],
+          mzp: zPostFn(postState[m]),
+          moffs: [cornerZOff(m, vk0), cornerZOff(m, vk1), cornerZOff(m, vk2)],
+        };
+      });
+      const reqFloor = new Float64Array(numNodes);
+      const reqCap = new Float64Array(numNodes);
+      const hardCapSnap = new Float64Array(numNodes);
+      const hardFlrSnap = new Float64Array(numNodes);
+
+      cpStatProjFn = (wProj) => {
+        if (statTris.length === 0) return;
+        reqFloor.fill(-Infinity);
+        reqCap.fill(Infinity);
+        const ovPairs = [];
+        for (let mi = 0; mi < movTriVks.length; mi++) {
+          const { m, mvks, mzp, moffs } = movTriVks[mi];
+          const vk0 = mvks[0], vk1 = mvks[1], vk2 = mvks[2];
+          const p0 = pos[vk0], p1 = pos[vk1], p2 = pos[vk2];
+          const mfree0 = !nodePinned[vk0];
+          const mfree1 = !nodePinned[vk1];
+          const mfree2 = !nodePinned[vk2];
+          if (!(mfree0 || mfree1 || mfree2)) continue;
+          const mfree = [mfree0, mfree1, mfree2];
+          const mx0 = Math.min(p0[0], p1[0], p2[0]);
+          const mx1 = Math.max(p0[0], p1[0], p2[0]);
+          const my0 = Math.min(p0[1], p1[1], p2[1]);
+          const my1 = Math.max(p0[1], p1[1], p2[1]);
+          const m2 = [[p0[0], p0[1]], [p1[0], p1[1]], [p2[0], p2[1]]];
+          const seenS = new Set();
+          const gxMin = Math.floor(mx0), gxMax = Math.floor(mx1);
+          const gyMin = Math.floor(my0), gyMax = Math.floor(my1);
+          for (let gxI = gxMin; gxI <= gxMax; gxI++) {
+            for (let gyI = gyMin; gyI <= gyMax; gyI++) {
+              const cell = statGrid.get(`${gxI},${gyI}`);
+              if (!cell) continue;
+              for (let cIdx = 0; cIdx < cell.length; cIdx++) {
+                const idxS = cell[cIdx];
+                if (seenS.has(idxS)) continue;
+                seenS.add(idxS);
+                const { sid, szp, bx0, bx1, by0, by1, s2: s2T, szv } = statTris[idxS];
+                if (szp === mzp) continue;
+                if (mx1 < bx0 - 1e-6 || mx0 > bx1 + 1e-6 || my1 < by0 - 1e-6 || my0 > by1 + 1e-6) continue;
+                const needAbove = mzp > szp;
+                const zsPair = zSepPair(m, sid);
+                ovPairs.push({ m, mvks, mfree, m2, moffs, needAbove, zsPair, s2T, szv });
+                for (let ci = 0; ci < 3; ci++) {
+                  if (!mfree[ci]) continue;
+                  const b = ptInTriBary2dJS(m2[ci][0], m2[ci][1], s2T, 1e-6);
+                  if (b === null) continue;
+                  const zs = b[0] * szv[0] + b[1] * szv[1] + b[2] * szv[2];
+                  if (needAbove) {
+                    const tv = zs + zsPair - moffs[ci];
+                    if (tv > reqFloor[mvks[ci]]) reqFloor[mvks[ci]] = tv;
+                  } else {
+                    const tv = zs - zsPair - moffs[ci];
+                    if (tv < reqCap[mvks[ci]]) reqCap[mvks[ci]] = tv;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        hardCapSnap.set(reqCap);
+        hardFlrSnap.set(reqFloor);
+
+        for (let oi = 0; oi < ovPairs.length; oi++) {
+          const { mvks, mfree, m2, moffs, needAbove, zsPair, s2T, szv } = ovPairs[oi];
+          const vk0 = mvks[0], vk1 = mvks[1], vk2 = mvks[2];
+          const p0 = pos[vk0], p1 = pos[vk1], p2 = pos[vk2];
+          const o0 = moffs[0], o1 = moffs[1], o2 = moffs[2];
+          const cm0 = needAbove
+            ? (mfree[0] && (hardCapSnap[vk0] === Infinity || p0[2] < hardCapSnap[vk0] - 1e-4))
+            : (mfree[0] && (hardFlrSnap[vk0] === -Infinity || p0[2] > hardFlrSnap[vk0] + 1e-4));
+          const cm1 = needAbove
+            ? (mfree[1] && (hardCapSnap[vk1] === Infinity || p1[2] < hardCapSnap[vk1] - 1e-4))
+            : (mfree[1] && (hardFlrSnap[vk1] === -Infinity || p1[2] > hardFlrSnap[vk1] + 1e-4));
+          const cm2 = needAbove
+            ? (mfree[2] && (hardCapSnap[vk2] === Infinity || p2[2] < hardCapSnap[vk2] - 1e-4))
+            : (mfree[2] && (hardFlrSnap[vk2] === -Infinity || p2[2] > hardFlrSnap[vk2] + 1e-4));
+          const cm = [cm0, cm1, cm2];
+          for (let sj = 0; sj < 3; sj++) {
+            const b = ptInTriBary2dJS(s2T[sj][0], s2T[sj][1], m2, 1e-6);
+            if (b === null) continue;
+            let w0 = cm0 && b[0] > 0.0 ? b[0] : 0.0;
+            let w1 = cm1 && b[1] > 0.0 ? b[1] : 0.0;
+            let w2 = cm2 && b[2] > 0.0 ? b[2] : 0.0;
+            let freeB = w0 + w1 + w2;
+            if (freeB < 0.05) {
+              w0 = mfree[0] && b[0] > 0.0 ? b[0] : 0.0;
+              w1 = mfree[1] && b[1] > 0.0 ? b[1] : 0.0;
+              w2 = mfree[2] && b[2] > 0.0 ? b[2] : 0.0;
+              freeB = w0 + w1 + w2;
+              if (freeB < 0.05) continue;
+            }
+            const zs = szv[sj];
+            const zm = b[0] * (p0[2] + o0) + b[1] * (p1[2] + o1) + b[2] * (p2[2] + o2);
+            const reqS = zsPair * freeB;
+            const err = needAbove ? ((zs + reqS) - zm) : ((zs - reqS) - zm);
+            if ((needAbove && err > 1e-12) || (!needAbove && err < -1e-12)) {
+              const wsumEff = Math.max(w0 * w0 + w1 * w1 + w2 * w2, 0.04);
+              if (w0 > 0.0) {
+                const tval = pos[vk0][2] + err * (w0 / wsumEff);
+                if (needAbove) { if (tval > reqFloor[vk0]) reqFloor[vk0] = tval; }
+                else if (tval < reqCap[vk0]) reqCap[vk0] = tval;
+              }
+              if (w1 > 0.0) {
+                const tval = pos[vk1][2] + err * (w1 / wsumEff);
+                if (needAbove) { if (tval > reqFloor[vk1]) reqFloor[vk1] = tval; }
+                else if (tval < reqCap[vk1]) reqCap[vk1] = tval;
+              }
+              if (w2 > 0.0) {
+                const tval = pos[vk2][2] + err * (w2 / wsumEff);
+                if (needAbove) { if (tval > reqFloor[vk2]) reqFloor[vk2] = tval; }
+                else if (tval < reqCap[vk2]) reqCap[vk2] = tval;
+              }
+            }
+          }
+          for (let ei = 0; ei < 3; ei++) {
+            const ia = ei, ib = (ei + 1) % 3;
+            if (!(mfree[ia] || mfree[ib])) continue;
+            for (let ej = 0; ej < 3; ej++) {
+              const ja = ej, jb = (ej + 1) % 3;
+              const uv = segSegIntersect2dJS(m2[ia], m2[ib], s2T[ja], s2T[jb]);
+              if (uv === null) continue;
+              const u = uv[0], v = uv[1];
+              let wa = cm[ia] ? (1.0 - u) : 0.0;
+              let wb = cm[ib] ? u : 0.0;
+              let freeW = wa + wb;
+              if (freeW < 0.05) {
+                wa = mfree[ia] ? (1.0 - u) : 0.0;
+                wb = mfree[ib] ? u : 0.0;
+                freeW = wa + wb;
+                if (freeW < 0.05) continue;
+              }
+              const zs = (1.0 - v) * szv[ja] + v * szv[jb];
+              const zm = (1.0 - u) * (pos[mvks[ia]][2] + moffs[ia]) + u * (pos[mvks[ib]][2] + moffs[ib]);
+              const reqS = zsPair * freeW;
+              const err = needAbove ? ((zs + reqS) - zm) : ((zs - reqS) - zm);
+              if ((needAbove && err > 1e-12) || (!needAbove && err < -1e-12)) {
+                const wsumEff = Math.max(wa * wa + wb * wb, 0.04);
+                if (wa > 0.0) {
+                  const tval = pos[mvks[ia]][2] + err * (wa / wsumEff);
+                  if (needAbove) { if (tval > reqFloor[mvks[ia]]) reqFloor[mvks[ia]] = tval; }
+                  else if (tval < reqCap[mvks[ia]]) reqCap[mvks[ia]] = tval;
+                }
+                if (wb > 0.0) {
+                  const tval = pos[mvks[ib]][2] + err * (wb / wsumEff);
+                  if (needAbove) { if (tval > reqFloor[mvks[ib]]) reqFloor[mvks[ib]] = tval; }
+                  else if (tval < reqCap[mvks[ib]]) reqCap[mvks[ib]] = tval;
+                }
+              }
+            }
+          }
+        }
+        for (let nid = 0; nid < numNodes; nid++) {
+          const flr = reqFloor[nid];
+          const cap = reqCap[nid];
+          const hasFlr = flr > -Infinity;
+          const hasCap = cap < Infinity;
+          if (!hasFlr && !hasCap) continue;
+          let cur = pos[nid][2];
+          if (hasFlr && hasCap && flr > cap) {
+            pos[nid][2] = cur + wProj * (0.5 * (flr + cap) - cur);
+          } else {
+            if (hasFlr && cur < flr) cur = cur + wProj * (flr - cur);
+            if (hasCap && cur > cap) cur = cur + wProj * (cap - cur);
+            pos[nid][2] = cur;
+          }
+        }
+      };
+    }
+
     const hasAnyPocket = hasBelowBase || mcLiftedSet.size > 0 || mcLoweredSet.size > 0;
     relaxMcVerticesPbdJS(pos, nodePinned, edgeList, fpList, fpDMax, {
       iterations: hasAnyPocket ? MC_POCKET_PBD_ITERATIONS : MC_PBD_ITERATIONS,
@@ -3504,9 +3947,10 @@
       vLiftedFlrCids: isCpCollapse ? vLiftedFlrCids : null,
       vLoweredFlrCids: isCpCollapse ? vLoweredFlrCids : null,
       vLoweredCapCids: isCpCollapse ? vLoweredCapCids : null,
-      liftDzCompFn: isCpCollapse ? cpLiftDzComp : null,
-      lowDzCompFn: isCpCollapse ? cpLowDzComp : null,
+      liftDzCompFn: cpLiftDzCompFn,
+      lowDzCompFn: cpLowDzCompFn,
       pocketLateWeight: isCpCollapse ? 1.0 : null,
+      statProjFn: cpStatProjFn,
     });
 
     const rawMovVerts = new Array(numTris);
@@ -3560,7 +4004,7 @@
     const outPocketSide = new Int8Array(numTris);
     const movPts = [];
     for (let tid = 0; tid < numTris; tid++) {
-      const zEff = (1.0 - s) * hPre[tid] + s * hPost[tid];
+      const zEff = (1.0 - s) * hpEff[tid] + s * hqEff[tid];
       if (!movingSet.has(tid)) {
         const zStat = zStatBaseOf[tid] + zLift;
         if (hasZInfo && mcLiftedSet.has(tid)) {

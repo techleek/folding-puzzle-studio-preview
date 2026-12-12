@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import heapq
 import math
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from PIL import Image, ImageDraw
 
@@ -80,7 +80,7 @@ _MC_POCKET_PBD_ITERATIONS = 60  # Extra PBD iterations when pocket caps/floors o
 _MC_POCKET_FP_STIFFNESS = 0.85  # Stiffer fold-pair pull to hold Z thickness against pocket clamps
 _MC_POCKET_PEEL_SLOPE = 0.65  # Vertical peel height gradient per unit distance from pocket hinge
 _MC_CP_POCKET_PEEL_SLOPE = 0.80  # Vertical peel slope for non-hinged CP collapse pockets
-_MC_CP_POCKET_HINGE_RAD = math.radians(48.0)  # Rigid hinged pocket opening angle for CP collapses
+_MC_CP_POCKET_HINGE_RAD = math.radians(40.0)  # Rigid hinged pocket opening angle for CP collapses
 _MC_POCKET_MAX_PEEL = 0.18  # Max pocket lift/drop when a moving crease pins one side of the flap
 _MC_POCKET_FALLBACK_LIFT = 0.35  # Uniform pocket offset when a pocket flap has no stationary boundary
 _MC_POCKET_Z_SEP_FRAC = 0.30  # Fraction of layer_step clearing moving tris from adjacent stationary faces
@@ -1369,8 +1369,8 @@ def _compute_mc_stack_meta(
     moving_ids: Sequence[int],
     pre_state: Sequence[TriangleState],
     motions: Sequence[_MCMotion],
-    h_pre: Dict[int, int],
-    h_post: Dict[int, int],
+    h_pre: Mapping[int, float],
+    h_post: Mapping[int, float],
     ease_s: float,
     layer_step: float,
     base_hover: float,
@@ -1494,6 +1494,122 @@ def _dist_pt_to_segs(
     return best
 
 
+def _pt_in_tri_bary_2d(
+    px: float,
+    py: float,
+    t2: Sequence[Vec2],
+    eps: float = 1e-6,
+) -> Optional[Tuple[float, float, float]]:
+    """Return 2D barycentric weights `(l0, l1, l2)` if `(px, py)` lies in/on triangle `t2`, else `None`."""
+    (x0, y0), (x1, y1), (x2, y2) = t2
+    den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if abs(den) < 1e-12:
+        return None
+    l0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) / den
+    l1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) / den
+    l2 = 1.0 - l0 - l1
+    if l0 >= -eps and l1 >= -eps and l2 >= -eps:
+        return (l0, l1, l2)
+    return None
+
+
+def _closest_pt_tri_2d(
+    px: float,
+    py: float,
+    t2: Sequence[Vec2],
+) -> Tuple[float, Tuple[float, float, float]]:
+    """Return `(dist_sq, bary)` of closest point on triangle `t2` to `(px, py)` (0 dist_sq if inside)."""
+    b = _pt_in_tri_bary_2d(px, py, t2, eps=0.0)
+    if b is not None:
+        return (0.0, b)
+    best_d2 = math.inf
+    best_x, best_y = px, py
+    for k in range(3):
+        ax, ay = t2[k]
+        bx, by = t2[(k + 1) % 3]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-12:
+            qx, qy = ax, ay
+        else:
+            u = ((px - ax) * dx + (py - ay) * dy) / l2
+            if u < 0.0:
+                u = 0.0
+            elif u > 1.0:
+                u = 1.0
+            qx, qy = ax + u * dx, ay + u * dy
+        d2 = (px - qx) ** 2 + (py - qy) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_x, best_y = qx, qy
+    (x0, y0), (x1, y1), (x2, y2) = t2
+    den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    if abs(den) < 1e-12:
+        return (best_d2, (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))
+    l0 = ((y1 - y2) * (best_x - x2) + (x2 - x1) * (best_y - y2)) / den
+    l1 = ((y2 - y0) * (best_x - x2) + (x0 - x2) * (best_y - y2)) / den
+    return (best_d2, (l0, l1, 1.0 - l0 - l1))
+
+
+def _seg_seg_intersect_2d(
+    a0: Vec2,
+    a1: Vec2,
+    b0: Vec2,
+    b1: Vec2,
+) -> Optional[Tuple[float, float]]:
+    """Return interior intersection `(u, v)` in `(1e-4, 1 - 1e-4)` of two 2D segments, else `None`."""
+    dx1, dy1 = a1[0] - a0[0], a1[1] - a0[1]
+    dx2, dy2 = b1[0] - b0[0], b1[1] - b0[1]
+    den = dx1 * dy2 - dy1 * dx2
+    if abs(den) < 1e-9:
+        return None
+    rx, ry = b0[0] - a0[0], b0[1] - a0[1]
+    u = (rx * dy2 - ry * dx2) / den
+    v = (rx * dy1 - ry * dx1) / den
+    if 1e-4 < u < 1.0 - 1e-4 and 1e-4 < v < 1.0 - 1e-4:
+        return (u, v)
+    return None
+
+
+def _cp_monotone_ranks(
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    z_pre_fn: Callable[[TriangleState], int],
+    z_post_fn: Callable[[TriangleState], int],
+    h_pre: Mapping[int, int],
+    h_post: Mapping[int, int],
+    topo: SheetTopology,
+) -> Tuple[Dict[int, float], Dict[int, float], List[int], List[int], float]:
+    """Compute seam-safe globally monotone sheet heights so flat sheets never step across local cell ranks."""
+    zs_pre = sorted({z_pre_fn(ts) for ts in pre_state})
+    zs_post = sorted({z_post_fn(ts) for ts in post_state})
+    zi_pre = {z: i for i, z in enumerate(zs_pre)}
+    zi_post = {z: i for i, z in enumerate(zs_post)}
+    s_pre_naive = (max(h_pre.values(), default=1) / max(1, len(zs_pre) - 1)) if len(zs_pre) > 1 else 0.0
+    s_post_naive = (max(h_post.values(), default=1) / max(1, len(zs_post) - 1)) if len(zs_post) > 1 else 0.0
+    c = 1.0
+    for tid in range(len(pre_state)):
+        zp_t = pre_state[tid].z
+        zq_i = zi_post[z_post_fn(post_state[tid])]
+        for nb, _ in topo.adj[tid]:
+            if nb <= tid or pre_state[nb].z != zp_t:
+                continue
+            allow = max(abs(h_pre[tid] - h_pre[nb]), abs(h_post[tid] - h_post[nb]))
+            dz_q = abs(zq_i - zi_post[z_post_fn(post_state[nb])])
+            if dz_q > 0 and s_post_naive > 0.0 and allow > 0:
+                cand = allow / (dz_q * s_post_naive)
+                if cand < c:
+                    c = cand
+    s_post = s_post_naive * c
+    s_pre = min(s_pre_naive * c, s_post) if s_post > 0.0 else (s_pre_naive * c)
+    zi_pre_of = [zi_pre[z_pre_fn(ts)] for ts in pre_state]
+    zi_post_of = [zi_post[z_post_fn(ts)] for ts in post_state]
+    hp_m = {tid: zi_pre_of[tid] * s_pre for tid in range(len(pre_state))}
+    hq_m = {tid: zi_post_of[tid] * s_post for tid in range(len(post_state))}
+    step_scale = min(s_post, 1.0) if s_post > 0.0 else 1.0
+    return (hp_m, hq_m, zi_pre_of, zi_post_of, step_scale)
+
+
 def _flood_mc_pocket_layer(
     seed_tids: Set[int],
     stat_set: Set[int],
@@ -1590,6 +1706,7 @@ def _relax_mc_vertices_pbd(
     lift_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None,
     low_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None,
     pocket_late_weight: Optional[float] = None,
+    stat_proj_fn: Optional[Callable[[float], None]] = None,
 ) -> None:
     """Relax unpinned multi-crease vertices via PBD edge-length, fold-pair, per-corner mov-mov Z/XY, and final Z clamps.
 
@@ -1827,11 +1944,24 @@ def _relax_mc_vertices_pbd(
         _project_mm_z(True, w_late)
         refresh_peel = (it % _MC_PEEL_REFRESH_STRIDE == 0) or (it == iterations - 1)
         _apply_z_clamps(refresh_peel, w_late)
+        if stat_proj_fn is not None and (((it + 1) % 10 == 0) or (it == iterations - 1)):
+            stat_proj_fn(0.5)
 
-    gs_edge_stiff = (_MC_GS_EDGE_STIFFNESS * lw_clamped) if (iterations > 0 and w_late > 0.0) else 0.0
+    if iterations > 0:
+        if stat_proj_fn is not None:
+            gs_edge_stiff = max(0.45, _MC_GS_EDGE_STIFFNESS * lw_clamped)
+        elif w_late > 0.0:
+            gs_edge_stiff = _MC_GS_EDGE_STIFFNESS * lw_clamped
+        else:
+            gs_edge_stiff = 0.0
+    else:
+        gs_edge_stiff = 0.0
     for g_it in range(z_gs_iters):
         if gs_edge_stiff > 0.0:
             _project_edges(gs_edge_stiff, _MC_GS_EDGE_STRAIN_MIN, _MC_GS_EDGE_STRAIN_MAX)
+        if stat_proj_fn is not None:
+            w_s = 1.0 if g_it >= z_gs_iters - 2 else 0.8
+            stat_proj_fn(w_s)
         _project_mm_z(False, w_late)
         refresh_gs = (
             (g_it == 0 and iterations <= 0)
@@ -2267,6 +2397,7 @@ def _solve_multi_crease_3d(
         if z_post_fn is not None
         else None,
     )
+    use_cp_monotone = is_cp_collapse and (z_post_fn is not None)
     step_cache = _MC_STEP_CACHE.get(mc_key)
     if step_cache is not None:
         _MC_STEP_CACHE.move_to_end(mc_key)
@@ -2275,6 +2406,18 @@ def _solve_multi_crease_3d(
         sorted_topo_edges = sorted((min(t1, t2), max(t1, t2)) for t1, t2 in topo.edges)
         v_pre_all = [[(gx_fn(vx), gy_fn(vy)) for vx, vy in ts.verts_2x] for ts in pre_state]
         unfolded_all = [design.unfolded_verts_2x(tid) for tid in range(num_tris)]
+
+        if use_cp_monotone:
+            assert z_post_fn is not None
+            hp_eff, hq_eff, zi_pre_of, zi_post_of, cp_step_scale = _cp_monotone_ranks(
+                pre_state, post_state, z_pre_eff, z_post_fn, h_pre, h_post, topo
+            )
+        else:
+            hp_eff: Mapping[int, float] = h_pre
+            hq_eff: Mapping[int, float] = h_post
+            zi_pre_of = []
+            zi_post_of = []
+            cp_step_scale = 1.0
 
         motions = _compute_tri_rigid_motions(pre_state, post_state, v_pre_all, gx_fn, gy_fn)
         root_of = _build_same_layer_vertex_roots(num_tris, pre_state, unfolded_all, sorted_topo_edges)
@@ -2285,7 +2428,8 @@ def _solve_multi_crease_3d(
 
         vkey_of: List[_MCVKey] = []
         for tid in range(num_tris):
-            hp_t, hq_t = h_pre[tid], h_post[tid]
+            hp_t = zi_pre_of[tid] if use_cp_monotone else h_pre[tid]
+            hq_t = zi_post_of[tid] if use_cp_monotone else h_post[tid]
             base_r = tid * 3
             for k in range(3):
                 vr = root_of[base_r + k]
@@ -2363,7 +2507,7 @@ def _solve_multi_crease_3d(
         if is_cp_collapse and has_below_base:
             cp_groups_init: List[List[int]] = []
             _compute_mc_stack_meta(
-                moving_ids, pre_state, motions, h_pre, h_post, 0.5, 1.0, 0.0, out_groups=cp_groups_init
+                moving_ids, pre_state, motions, hp_eff, hq_eff, 0.5, 1.0, 0.0, out_groups=cp_groups_init
             )
             for grp in cp_groups_init:
                 if any(tid not in below_base_tids for tid in grp):
@@ -2699,7 +2843,11 @@ def _solve_multi_crease_3d(
                         zm2 = z_post_fn(o)
                         if zm < zm2 and (m, ot) not in seen_mm:
                             seen_mm.add((m, ot))
-                            dh = float(max(1, h_post[ot] - h_post[m]))
+                            dh = (
+                                max(cp_step_scale, hq_eff[ot] - hq_eff[m])
+                                if use_cp_monotone
+                                else float(max(1, h_post[ot] - h_post[m]))
+                            )
                             v1p = post_state[m].verts_2x
                             v2p = post_state[ot].verts_2x
                             for k1 in range(3):
@@ -2715,6 +2863,9 @@ def _solve_multi_crease_3d(
 
         step_cache = {
             "v_pre_all": v_pre_all,
+            "hp_eff": hp_eff,
+            "hq_eff": hq_eff,
+            "cp_step_scale": cp_step_scale,
             "motions": motions,
             "vkey_of": vkey_of,
             "v_tris": v_tris,
@@ -2755,6 +2906,9 @@ def _solve_multi_crease_3d(
             _MC_STEP_CACHE.popitem(last=False)
 
     v_pre_all = step_cache["v_pre_all"]
+    hp_eff = step_cache["hp_eff"]
+    hq_eff = step_cache["hq_eff"]
+    cp_step_scale = step_cache["cp_step_scale"]
     motions = step_cache["motions"]
     vkey_of = step_cache["vkey_of"]
     v_tris = step_cache["v_tris"]
@@ -2795,7 +2949,7 @@ def _solve_multi_crease_3d(
     mc_stack_groups: List[List[int]] = []
     if is_cp_collapse or not has_below_base:
         mc_stack_meta = _compute_mc_stack_meta(
-            moving_ids, pre_state, motions, h_pre, h_post, ease_s, layer_step, base_hover, out_groups=mc_stack_groups
+            moving_ids, pre_state, motions, hp_eff, hq_eff, ease_s, layer_step, base_hover, out_groups=mc_stack_groups
         )
     else:
         pos_ids = [tid for tid in moving_ids if pass_side[tid] > 0]
@@ -2803,15 +2957,15 @@ def _solve_multi_crease_3d(
         mc_stack_meta = {}
         if pos_ids:
             mc_stack_meta.update(
-                _compute_mc_stack_meta(pos_ids, pre_state, motions, h_pre, h_post, ease_s, layer_step, base_hover)
+                _compute_mc_stack_meta(pos_ids, pre_state, motions, hp_eff, hq_eff, ease_s, layer_step, base_hover)
             )
         if neg_ids:
             mc_stack_meta.update(
-                _compute_mc_stack_meta(neg_ids, pre_state, motions, h_pre, h_post, ease_s, layer_step, base_hover)
+                _compute_mc_stack_meta(neg_ids, pre_state, motions, hp_eff, hq_eff, ease_s, layer_step, base_hover)
             )
 
     z_stat_base_of = [
-        base_hover + ((1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]) * layer_step
+        base_hover + ((1.0 - ease_s) * hp_eff[tid] + ease_s * hq_eff[tid]) * layer_step
         for tid in range(num_tris)
     ]
 
@@ -2922,6 +3076,16 @@ def _solve_multi_crease_3d(
     z_sep_pocket = _MC_POCKET_Z_SEP_FRAC * layer_step
     has_z_info = z_post_fn is not None
 
+    def _z_sep_pair(m_id: int, s_id: int) -> float:
+        if not use_cp_monotone:
+            return z_sep_pocket
+        dh = abs(hq_eff[m_id] - hq_eff[s_id])
+        if dh > 1.0:
+            dh = 1.0
+        elif dh < cp_step_scale:
+            dh = cp_step_scale
+        return _MC_POCKET_Z_SEP_FRAC * dh * layer_step
+
     for vk in sorted_v_keys:
         lst = v_tris[vk]
         if vk[1] >= 0:
@@ -2965,12 +3129,12 @@ def _solve_multi_crease_3d(
                 has_neg = any(pass_side[tid] < 0 for tid, _ in lst)
                 has_pos = any(pass_side[tid] > 0 for tid, _ in lst)
                 caps = [
-                    z_stat_base_of[o] - z_sep_pocket - _corner_z_off(tid, vk)
+                    z_stat_base_of[o] - _z_sep_pair(tid, o) - _corner_z_off(tid, vk)
                     for tid, _ in lst
                     for o in mov_stat_above_fixed[tid]
                 ]
                 floors = [
-                    z_stat_base_of[o] + z_sep_pocket - _corner_z_off(tid, vk)
+                    z_stat_base_of[o] + _z_sep_pair(tid, o) - _corner_z_off(tid, vk)
                     for tid, _ in lst
                     for o in mov_stat_below_fixed[tid]
                 ]
@@ -2983,22 +3147,22 @@ def _solve_multi_crease_3d(
                         off_tk = _corner_z_off(tid, vk)
                         for o in mov_stat_above_lifted[tid]:
                             cid = cp_lift_comp[o]
-                            val = z_stat_base_of[o] - z_sep_pocket - off_tk
+                            val = z_stat_base_of[o] - _z_sep_pair(tid, o) - off_tk
                             if cid not in lcaps_c or val < lcaps_c[cid]:
                                 lcaps_c[cid] = val
                         for o in mov_stat_below_lifted[tid]:
                             cid = cp_lift_comp[o]
-                            val = z_stat_base_of[o] + z_sep_pocket - off_tk
+                            val = z_stat_base_of[o] + _z_sep_pair(tid, o) - off_tk
                             if cid not in lflrs_c or val > lflrs_c[cid]:
                                 lflrs_c[cid] = val
                         for o in mov_stat_below_lowered[tid]:
                             cid = cp_low_comp[o]
-                            val = z_stat_base_of[o] + z_sep_pocket - off_tk
+                            val = z_stat_base_of[o] + _z_sep_pair(tid, o) - off_tk
                             if cid not in lwflrs_c or val > lwflrs_c[cid]:
                                 lwflrs_c[cid] = val
                         for o in mov_stat_above_lowered[tid]:
                             cid = cp_low_comp[o]
-                            val = z_stat_base_of[o] - z_sep_pocket - off_tk
+                            val = z_stat_base_of[o] - _z_sep_pair(tid, o) - off_tk
                             if cid not in lwcaps_c or val < lwcaps_c[cid]:
                                 lwcaps_c[cid] = val
                 else:
@@ -3140,8 +3304,8 @@ def _solve_multi_crease_3d(
     min_fp_dist = layer_step * 0.8
     for ek, t1, t2 in raw_fp:
         target_d = abs(
-            ((1.0 - ease_s) * h_pre[t1] + ease_s * h_post[t1])
-            - ((1.0 - ease_s) * h_pre[t2] + ease_s * h_post[t2])
+            ((1.0 - ease_s) * hp_eff[t1] + ease_s * hq_eff[t1])
+            - ((1.0 - ease_s) * hp_eff[t2] + ease_s * hq_eff[t2])
         ) * layer_step
         d_req = min_fp_dist if min_fp_dist > target_d else target_d
         if ek not in fold_pairs:
@@ -3172,6 +3336,267 @@ def _solve_multi_crease_3d(
         u_xy = min(1.0, (progress_t - _MC_MOV_MOV_XY_T_START) / (1.0 - _MC_MOV_MOV_XY_T_START))
         xy_align_w = _MC_MOV_MOV_XY_STIFFNESS * u_xy * u_xy * (3.0 - 2.0 * u_xy)
 
+    cp_lift_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None
+    cp_low_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None
+    cp_stat_proj_fn: Optional[Callable[[float], None]] = None
+    if use_cp_monotone:
+        assert z_post_fn is not None
+        stat_tris: List[Tuple[int, int, int, Tuple[float, float, float, float], List[Vec2], List[float]]] = []
+        stat_grid: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        comp_tris_lift: Dict[int, List[Tuple[List[Vec2], List[float]]]] = defaultdict(list)
+        comp_tris_low: Dict[int, List[Tuple[List[Vec2], List[float]]]] = defaultdict(list)
+        for tid in range(num_tris):
+            if tid in moving_set:
+                continue
+            zb = z_stat_base_of[tid]
+            if tid in mc_lifted_set:
+                cid = cp_lift_comp[tid]
+                pts_s = [_cp_rigid_pt(cid, True, px0, py0, zb) for px0, py0 in v_pre_all[tid]]
+                is_pkt = 1
+                if cp_lift_hinges[cid] is None:
+                    comp_tris_lift[cid].append(([(p[0], p[1]) for p in pts_s], [p[2] - zb for p in pts_s]))
+            elif tid in mc_lowered_set:
+                cid = cp_low_comp[tid]
+                pts_s = [_cp_rigid_pt(cid, False, px0, py0, zb) for px0, py0 in v_pre_all[tid]]
+                is_pkt = -1
+                if cp_low_hinges[cid] is None:
+                    comp_tris_low[cid].append(([(p[0], p[1]) for p in pts_s], [zb - p[2] for p in pts_s]))
+            else:
+                pts_s = [(px0, py0, zb) for px0, py0 in v_pre_all[tid]]
+                is_pkt = 0
+            xs = (pts_s[0][0], pts_s[1][0], pts_s[2][0])
+            ys = (pts_s[0][1], pts_s[1][1], pts_s[2][1])
+            bx0, bx1, by0, by1 = min(xs), max(xs), min(ys), max(ys)
+            idx_s = len(stat_tris)
+            stat_tris.append((
+                tid,
+                z_post_fn(post_state[tid]),
+                is_pkt,
+                (bx0, bx1, by0, by1),
+                [(p[0], p[1]) for p in pts_s],
+                [p[2] for p in pts_s],
+            ))
+            for gx_i in range(math.floor(bx0), math.floor(bx1) + 1):
+                for gy_i in range(math.floor(by0), math.floor(by1) + 1):
+                    stat_grid[(gx_i, gy_i)].append(idx_s)
+
+        def _cp_lift_dz_comp_clamped(cid: int, px: float, py: float) -> float:
+            if cp_lift_hinges[cid] is not None:
+                return _cp_lift_dz_comp(cid, px, py)
+            ctris = comp_tris_lift.get(cid)
+            if not ctris:
+                return _cp_lift_dz_comp(cid, px, py)
+            best_d2 = math.inf
+            best_dz = 0.0
+            for t2, dzv in ctris:
+                d2, (l0, l1, l2) = _closest_pt_tri_2d(px, py, t2)
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_dz = l0 * dzv[0] + l1 * dzv[1] + l2 * dzv[2]
+                    if d2 == 0.0:
+                        break
+            return best_dz if best_dz > 0.0 else 0.0
+
+        def _cp_low_dz_comp_clamped(cid: int, px: float, py: float) -> float:
+            if cp_low_hinges[cid] is not None:
+                return _cp_low_dz_comp(cid, px, py)
+            ctris = comp_tris_low.get(cid)
+            if not ctris:
+                return _cp_low_dz_comp(cid, px, py)
+            best_d2 = math.inf
+            best_dz = 0.0
+            for t2, dzv in ctris:
+                d2, (l0, l1, l2) = _closest_pt_tri_2d(px, py, t2)
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_dz = l0 * dzv[0] + l1 * dzv[1] + l2 * dzv[2]
+                    if d2 == 0.0:
+                        break
+            return best_dz if best_dz > 0.0 else 0.0
+
+        cp_lift_dz_comp_fn = _cp_lift_dz_comp_clamped
+        cp_low_dz_comp_fn = _cp_low_dz_comp_clamped
+
+        mov_tri_vks = [
+            (
+                m,
+                (_vkey(m, 0), _vkey(m, 1), _vkey(m, 2)),
+                z_post_fn(post_state[m]),
+                (
+                    _corner_z_off(m, _vkey(m, 0)),
+                    _corner_z_off(m, _vkey(m, 1)),
+                    _corner_z_off(m, _vkey(m, 2)),
+                ),
+            )
+            for m in moving_ids
+        ]
+
+        def _cp_stat_proj_fn(w_proj: float) -> None:
+            if not stat_tris:
+                return
+            req_floor: Dict[_MCVKey, float] = {}
+            req_cap: Dict[_MCVKey, float] = {}
+
+            def _add_flr(vk: _MCVKey, val: float) -> None:
+                if vk not in req_floor or val > req_floor[vk]:
+                    req_floor[vk] = val
+
+            def _add_cap(vk: _MCVKey, val: float) -> None:
+                if vk not in req_cap or val < req_cap[vk]:
+                    req_cap[vk] = val
+
+            ov_pairs: List[
+                Tuple[
+                    int,
+                    Tuple[_MCVKey, _MCVKey, _MCVKey],
+                    Tuple[bool, bool, bool],
+                    Tuple[Vec2, Vec2, Vec2],
+                    Tuple[float, float, float],
+                    bool,
+                    float,
+                    List[Vec2],
+                    List[float],
+                ]
+            ] = []
+            for m, mvks, mzp, moffs in mov_tri_vks:
+                vk0, vk1, vk2 = mvks
+                p0, p1, p2 = pos[vk0], pos[vk1], pos[vk2]
+                mfree = (vk0 not in pinned, vk1 not in pinned, vk2 not in pinned)
+                if not (mfree[0] or mfree[1] or mfree[2]):
+                    continue
+                mx0 = min(p0[0], p1[0], p2[0])
+                mx1 = max(p0[0], p1[0], p2[0])
+                my0 = min(p0[1], p1[1], p2[1])
+                my1 = max(p0[1], p1[1], p2[1])
+                m2 = ((p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1]))
+                seen_s: Set[int] = set()
+                for gx_i in range(math.floor(mx0), math.floor(mx1) + 1):
+                    for gy_i in range(math.floor(my0), math.floor(my1) + 1):
+                        for idx_s in stat_grid.get((gx_i, gy_i), ()):
+                            if idx_s in seen_s:
+                                continue
+                            seen_s.add(idx_s)
+                            sid, szp, _is_pkt, (sx0, sx1, sy0, sy1), s2_t, szv = stat_tris[idx_s]
+                            if szp == mzp:
+                                continue
+                            if mx1 < sx0 - 1e-6 or mx0 > sx1 + 1e-6 or my1 < sy0 - 1e-6 or my0 > sy1 + 1e-6:
+                                continue
+                            need_above = mzp > szp
+                            zs_pair = _z_sep_pair(m, sid)
+                            ov_pairs.append((m, mvks, mfree, m2, moffs, need_above, zs_pair, s2_t, szv))
+                            for ci in range(3):
+                                if not mfree[ci]:
+                                    continue
+                                b = _pt_in_tri_bary_2d(m2[ci][0], m2[ci][1], s2_t, eps=1e-6)
+                                if b is None:
+                                    continue
+                                zs = b[0] * szv[0] + b[1] * szv[1] + b[2] * szv[2]
+                                if need_above:
+                                    _add_flr(mvks[ci], zs + zs_pair - moffs[ci])
+                                else:
+                                    _add_cap(mvks[ci], zs - zs_pair - moffs[ci])
+
+            hard_cap_snap = dict(req_cap)
+            hard_flr_snap = dict(req_floor)
+
+            for m, mvks, mfree, m2, moffs, need_above, zs_pair, s2_t, szv in ov_pairs:
+                vk0, vk1, vk2 = mvks
+                p0, p1, p2 = pos[vk0], pos[vk1], pos[vk2]
+                o0, o1, o2 = moffs
+                if need_above:
+                    cm0 = mfree[0] and (vk0 not in hard_cap_snap or p0[2] < hard_cap_snap[vk0] - 1e-4)
+                    cm1 = mfree[1] and (vk1 not in hard_cap_snap or p1[2] < hard_cap_snap[vk1] - 1e-4)
+                    cm2 = mfree[2] and (vk2 not in hard_cap_snap or p2[2] < hard_cap_snap[vk2] - 1e-4)
+                else:
+                    cm0 = mfree[0] and (vk0 not in hard_flr_snap or p0[2] > hard_flr_snap[vk0] + 1e-4)
+                    cm1 = mfree[1] and (vk1 not in hard_flr_snap or p1[2] > hard_flr_snap[vk1] + 1e-4)
+                    cm2 = mfree[2] and (vk2 not in hard_flr_snap or p2[2] > hard_flr_snap[vk2] + 1e-4)
+                cm = (cm0, cm1, cm2)
+                for sj in range(3):
+                    b = _pt_in_tri_bary_2d(s2_t[sj][0], s2_t[sj][1], m2, eps=1e-6)
+                    if b is None:
+                        continue
+                    w0 = (b[0] if b[0] > 0.0 else 0.0) if cm[0] else 0.0
+                    w1 = (b[1] if b[1] > 0.0 else 0.0) if cm[1] else 0.0
+                    w2 = (b[2] if b[2] > 0.0 else 0.0) if cm[2] else 0.0
+                    free_b = w0 + w1 + w2
+                    if free_b < 0.05:
+                        w0 = (b[0] if b[0] > 0.0 else 0.0) if mfree[0] else 0.0
+                        w1 = (b[1] if b[1] > 0.0 else 0.0) if mfree[1] else 0.0
+                        w2 = (b[2] if b[2] > 0.0 else 0.0) if mfree[2] else 0.0
+                        free_b = w0 + w1 + w2
+                        if free_b < 0.05:
+                            continue
+                    zs = szv[sj]
+                    zm = b[0] * (p0[2] + o0) + b[1] * (p1[2] + o1) + b[2] * (p2[2] + o2)
+                    req_s = zs_pair * free_b
+                    err = ((zs + req_s) - zm) if need_above else ((zs - req_s) - zm)
+                    if (need_above and err > 1e-12) or ((not need_above) and err < -1e-12):
+                        wsum_eff = max(w0 * w0 + w1 * w1 + w2 * w2, 0.04)
+                        for k_w, wk in ((0, w0), (1, w1), (2, w2)):
+                            if wk > 0.0:
+                                tval = pos[mvks[k_w]][2] + err * (wk / wsum_eff)
+                                if need_above:
+                                    _add_flr(mvks[k_w], tval)
+                                else:
+                                    _add_cap(mvks[k_w], tval)
+                for ei in range(3):
+                    ia, ib = ei, (ei + 1) % 3
+                    if not (mfree[ia] or mfree[ib]):
+                        continue
+                    for ej in range(3):
+                        ja, jb = ej, (ej + 1) % 3
+                        uv = _seg_seg_intersect_2d(m2[ia], m2[ib], s2_t[ja], s2_t[jb])
+                        if uv is None:
+                            continue
+                        u, v = uv
+                        wa = (1.0 - u) if cm[ia] else 0.0
+                        wb = u if cm[ib] else 0.0
+                        free_w = wa + wb
+                        if free_w < 0.05:
+                            wa = (1.0 - u) if mfree[ia] else 0.0
+                            wb = u if mfree[ib] else 0.0
+                            free_w = wa + wb
+                            if free_w < 0.05:
+                                continue
+                        zs = (1.0 - v) * szv[ja] + v * szv[jb]
+                        zm = (1.0 - u) * (pos[mvks[ia]][2] + moffs[ia]) + u * (
+                            pos[mvks[ib]][2] + moffs[ib]
+                        )
+                        req_s = zs_pair * free_w
+                        err = ((zs + req_s) - zm) if need_above else ((zs - req_s) - zm)
+                        if (need_above and err > 1e-12) or ((not need_above) and err < -1e-12):
+                            wsum_eff = max(wa * wa + wb * wb, 0.04)
+                            if wa > 0.0:
+                                tval = pos[mvks[ia]][2] + err * (wa / wsum_eff)
+                                if need_above:
+                                    _add_flr(mvks[ia], tval)
+                                else:
+                                    _add_cap(mvks[ia], tval)
+                            if wb > 0.0:
+                                tval = pos[mvks[ib]][2] + err * (wb / wsum_eff)
+                                if need_above:
+                                    _add_flr(mvks[ib], tval)
+                                else:
+                                    _add_cap(mvks[ib], tval)
+            for vk in sorted(set(req_floor.keys()) | set(req_cap.keys())):
+                flr = req_floor.get(vk)
+                cap = req_cap.get(vk)
+                cur = pos[vk][2]
+                if flr is not None and cap is not None and flr > cap:
+                    pos[vk][2] = cur + w_proj * (0.5 * (flr + cap) - cur)
+                else:
+                    if flr is not None and cur < flr:
+                        cur = cur + w_proj * (flr - cur)
+                    if cap is not None and cur > cap:
+                        cur = cur + w_proj * (cap - cur)
+                    pos[vk][2] = cur
+
+        cp_stat_proj_fn = _cp_stat_proj_fn
+    elif is_cp_collapse:
+        cp_lift_dz_comp_fn = _cp_lift_dz_comp
+        cp_low_dz_comp_fn = _cp_low_dz_comp
+
     has_any_pocket = has_below_base or bool(mc_lifted_set) or bool(mc_lowered_set)
     _relax_mc_vertices_pbd(
         pos,
@@ -3199,9 +3624,10 @@ def _solve_multi_crease_3d(
         v_lifted_flr_cids=v_lifted_flr_cids if is_cp_collapse else None,
         v_lowered_flr_cids=v_lowered_flr_cids if is_cp_collapse else None,
         v_lowered_cap_cids=v_lowered_cap_cids if is_cp_collapse else None,
-        lift_dz_comp_fn=_cp_lift_dz_comp if is_cp_collapse else None,
-        low_dz_comp_fn=_cp_low_dz_comp if is_cp_collapse else None,
+        lift_dz_comp_fn=cp_lift_dz_comp_fn,
+        low_dz_comp_fn=cp_low_dz_comp_fn,
         pocket_late_weight=1.0 if is_cp_collapse else None,
+        stat_proj_fn=cp_stat_proj_fn,
     )
 
     raw_mov_verts: Dict[int, List[Vec3]] = {}
@@ -3240,7 +3666,7 @@ def _solve_multi_crease_3d(
     out_tris = []
     mov_pts = []
     for tid in range(num_tris):
-        z_eff = (1.0 - ease_s) * h_pre[tid] + ease_s * h_post[tid]
+        z_eff = (1.0 - ease_s) * hp_eff[tid] + ease_s * hq_eff[tid]
         if tid not in moving_set:
             z_stat = z_stat_base_of[tid] + z_lift
             if has_z_info and tid in mc_lifted_set:
