@@ -143,6 +143,7 @@
 
   const LAYER_STEP_3D = 0.038;
   const BASE_HOVER_3D = 0.05;
+  const HEAVY_MESH_TRI_LIMIT = 384;
   const MC_PBD_ITERATIONS = 22;
   const MC_EDGE_STIFFNESS = 0.68;
   const MC_FOLD_PAIR_STIFFNESS = 0.50;
@@ -1982,42 +1983,45 @@
     // During [0, SQUASH_T_OPEN_3D], B swings clear to SQUASH_OPEN_RAD_3D; afterwards SQUASH_ARC_RAD_3D
     // maintains tan(alpha) > sin(theta) so B stays clear while eDe solves spherical intersection.
     const invS2 = 1.0 / Math.sqrt(2.0);
-    let theta, alpha, eDe;
+    let theta, alpha;
     if (isFlat) {
       theta = usePost ? Math.PI : 0.0;
       alpha = 0.0;
-      eDe = usePost ? [1.0, 0.0, 0.0] : [0.0, -1.0, 0.0];
     } else if (t <= SQUASH_T_OPEN_3D) {
       const u = t / SQUASH_T_OPEN_3D;
       const su = u * u * (3.0 - 2.0 * u);
       theta = 0.0;
       alpha = SQUASH_OPEN_RAD_3D * su;
-      eDe = [0.0, -1.0, 0.0];
     } else {
       const u = (t - SQUASH_T_OPEN_3D) / (1.0 - SQUASH_T_OPEN_3D);
       const su = 0.5 * (1.0 - Math.cos(Math.PI * u));
       theta = Math.PI * su;
       alpha = SQUASH_OPEN_RAD_3D * (1.0 - su) + SQUASH_ARC_RAD_3D * Math.sin(Math.PI * su);
-      const eCdTmp = [invS2, -Math.cos(theta) * invS2, Math.sin(theta) * invS2];
-      const eBeTmp = [Math.cos(alpha) * invS2, -invS2, Math.sin(alpha) * invS2];
-      const dotCb = eCdTmp[0] * eBeTmp[0] + eCdTmp[1] * eBeTmp[1] + eCdTmp[2] * eBeTmp[2];
+    }
+    const eCd = [invS2, -Math.cos(theta) * invS2, Math.sin(theta) * invS2];
+    const eBe = [Math.cos(alpha) * invS2, -invS2, Math.sin(alpha) * invS2];
+    let eDe;
+    if (isFlat) {
+      eDe = usePost ? [1.0, 0.0, 0.0] : [0.0, -1.0, 0.0];
+    } else if (t <= SQUASH_T_OPEN_3D) {
+      eDe = [0.0, -1.0, 0.0];
+    } else {
+      const dotCb = eCd[0] * eBe[0] + eCd[1] * eBe[1] + eCd[2] * eBe[2];
       const crossCb = [
-        eCdTmp[1] * eBeTmp[2] - eCdTmp[2] * eBeTmp[1],
-        eCdTmp[2] * eBeTmp[0] - eCdTmp[0] * eBeTmp[2],
-        eCdTmp[0] * eBeTmp[1] - eCdTmp[1] * eBeTmp[0],
+        eCd[1] * eBe[2] - eCd[2] * eBe[1],
+        eCd[2] * eBe[0] - eCd[0] * eBe[2],
+        eCd[0] * eBe[1] - eCd[1] * eBe[0],
       ];
       const crossSq = crossCb[0] * crossCb[0] + crossCb[1] * crossCb[1] + crossCb[2] * crossCb[2];
       const symCoeff = invS2 / Math.max(1e-9, 1.0 + dotCb);
       const perpSq = Math.max(0.0, 1.0 - symCoeff * symCoeff * (2.0 + 2.0 * dotCb));
       const perpCoeff = crossSq > 1e-12 ? Math.sqrt(perpSq / crossSq) : 0.0;
       eDe = [
-        symCoeff * (eCdTmp[0] + eBeTmp[0]) + perpCoeff * crossCb[0],
-        symCoeff * (eCdTmp[1] + eBeTmp[1]) + perpCoeff * crossCb[1],
-        symCoeff * (eCdTmp[2] + eBeTmp[2]) + perpCoeff * crossCb[2],
+        symCoeff * (eCd[0] + eBe[0]) + perpCoeff * crossCb[0],
+        symCoeff * (eCd[1] + eBe[1]) + perpCoeff * crossCb[1],
+        symCoeff * (eCd[2] + eBe[2]) + perpCoeff * crossCb[2],
       ];
     }
-    const eCd = [invS2, -Math.cos(theta) * invS2, Math.sin(theta) * invS2];
-    const eBe = [Math.cos(alpha) * invS2, -invS2, Math.sin(alpha) * invS2];
     return [theta, alpha, eCd, eBe, eDe];
   }
 
@@ -7204,7 +7208,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     }
 
     // Cast drop shadows on tabletop Z=0 (batched single fill; skipped while scrubbing heavy meshes)
-    const skipHeavyShadow = (state.dragging3d || state.scrubbing3d) && scene.tris.length > 384;
+    const skipHeavyShadow = (state.dragging3d || state.scrubbing3d) && scene.tris.length > HEAVY_MESH_TRI_LIMIT;
     if (!skipHeavyShadow) {
       ctx.fillStyle = "rgba(15, 23, 42, 0.08)";
       ctx.beginPath();
@@ -8074,7 +8078,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       const pct = Number(range3dProgress.value);
       state.progress3d = pct / 100;
       if (lbl3dProgress) lbl3dProgress.textContent = `${pct}%`;
-      const isHeavy = Boolean(_cachedScene3D && _cachedScene3D.scene && _cachedScene3D.scene.tris.length > 384);
+      const isHeavy = Boolean(_cachedScene3D && _cachedScene3D.scene && _cachedScene3D.scene.tris.length > HEAVY_MESH_TRI_LIMIT);
       scheduleRenderSimulatorCanvas(isHeavy);
     });
     const endScrub3d = () => {
@@ -8118,7 +8122,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     state.userOrbited3d = true;
     state.camAz = Math.max(-175, Math.min(175, state.camAz - dx * 0.45));
     state.camEl = Math.max(12, Math.min(82, state.camEl + dy * 0.35));
-    const isHeavy = Boolean(_cachedScene3D && _cachedScene3D.scene && _cachedScene3D.scene.tris.length > 384);
+    const isHeavy = Boolean(_cachedScene3D && _cachedScene3D.scene && _cachedScene3D.scene.tris.length > HEAVY_MESH_TRI_LIMIT);
     scheduleRenderSimulatorCanvas(isHeavy);
   });
   const endDrag3d = () => {

@@ -43,6 +43,7 @@ from .engine import (
     min_complex_cp_stealth,
     reflect_2x,
     reflect_4x,
+    transform_design_d4,
     verify_puzzle,
 )
 
@@ -2057,8 +2058,6 @@ def generate_cp_candidates(
     elif allow_diagonal and subgrid == 1 and (sim_grid != sh or sim_target != sth):
         r_segs = _synthesize_rect_corridor_segs(sim_grid, sh, sim_target, sth, rng)
         if r_segs:
-            from .engine import transform_design_d4
-
             before_n = len(results)
             fe_canon = edges_from_segments(topo, r_segs)
             _try_solve_fe(

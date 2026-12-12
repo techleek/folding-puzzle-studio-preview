@@ -1778,7 +1778,7 @@ def _squash_kinematics_schedule(
     Local 5-face `(du, dv)` coordinate layout around canonical squash vertex `(vx, vy)`:
       - `A`: stationary lower layer (`du <= 0` or `dv >= 0`) resting in `lw = 0`.
       - `B`: stationary upper pocket flap hinged along `du = 0` that lifts by angle `alpha` (`e_be`).
-      - `C`: moving corner sector (`dv <= 0, du + dv >= 0`) folding by angle `theta` across crease `AC` (`du = 0` ray -> `e_cd`).
+      - `C`: moving corner sector (`dv <= 0, du + dv >= 0`) folding by angle `theta` across crease `AC` (`dv = 0` ray), with moving ridge `CD` along `e_cd`.
       - `D`, `E`: triangle gussets (`du >= 0, du + dv <= 0`) sharing the moving valley/mountain ridge `e_de`.
     During `[0, _SQUASH_T_OPEN]`, `B` swings clear to `_SQUASH_OPEN_RAD`; afterwards `theta` folds `0 -> pi`
     while `_SQUASH_ARC_RAD` holds `tan(alpha) > sin(theta)` until flat, keeping `B` clear of `C/D/E`.
@@ -1789,27 +1789,29 @@ def _squash_kinematics_schedule(
     if is_flat:
         theta = math.pi if use_post else 0.0
         alpha = 0.0
-        e_de: Vec3 = (1.0, 0.0, 0.0) if use_post else (0.0, -1.0, 0.0)
     elif t <= _SQUASH_T_OPEN:
         u = t / _SQUASH_T_OPEN
         su = u * u * (3.0 - 2.0 * u)
         theta = 0.0
         alpha = _SQUASH_OPEN_RAD * su
-        e_de = (0.0, -1.0, 0.0)
     else:
         u = (t - _SQUASH_T_OPEN) / (1.0 - _SQUASH_T_OPEN)
         su = 0.5 * (1.0 - math.cos(math.pi * u))
         theta = math.pi * su
         alpha = _SQUASH_OPEN_RAD * (1.0 - su) + _SQUASH_ARC_RAD * math.sin(math.pi * su)
-        e_cd_tmp = (inv_s2, -math.cos(theta) * inv_s2, math.sin(theta) * inv_s2)
-        e_be_tmp = (math.cos(alpha) * inv_s2, -inv_s2, math.sin(alpha) * inv_s2)
-        dot_cb = (
-            e_cd_tmp[0] * e_be_tmp[0] + e_cd_tmp[1] * e_be_tmp[1] + e_cd_tmp[2] * e_be_tmp[2]
-        )
+
+    e_cd: Vec3 = (inv_s2, -math.cos(theta) * inv_s2, math.sin(theta) * inv_s2)
+    e_be: Vec3 = (math.cos(alpha) * inv_s2, -inv_s2, math.sin(alpha) * inv_s2)
+    if is_flat:
+        e_de: Vec3 = (1.0, 0.0, 0.0) if use_post else (0.0, -1.0, 0.0)
+    elif t <= _SQUASH_T_OPEN:
+        e_de = (0.0, -1.0, 0.0)
+    else:
+        dot_cb = e_cd[0] * e_be[0] + e_cd[1] * e_be[1] + e_cd[2] * e_be[2]
         cross_cb = (
-            e_cd_tmp[1] * e_be_tmp[2] - e_cd_tmp[2] * e_be_tmp[1],
-            e_cd_tmp[2] * e_be_tmp[0] - e_cd_tmp[0] * e_be_tmp[2],
-            e_cd_tmp[0] * e_be_tmp[1] - e_cd_tmp[1] * e_be_tmp[0],
+            e_cd[1] * e_be[2] - e_cd[2] * e_be[1],
+            e_cd[2] * e_be[0] - e_cd[0] * e_be[2],
+            e_cd[0] * e_be[1] - e_cd[1] * e_be[0],
         )
         cross_sq = (
             cross_cb[0] * cross_cb[0] + cross_cb[1] * cross_cb[1] + cross_cb[2] * cross_cb[2]
@@ -1818,13 +1820,11 @@ def _squash_kinematics_schedule(
         perp_sq = max(0.0, 1.0 - sym_coeff * sym_coeff * (2.0 + 2.0 * dot_cb))
         perp_coeff = math.sqrt(perp_sq / cross_sq) if cross_sq > 1e-12 else 0.0
         e_de = (
-            sym_coeff * (e_cd_tmp[0] + e_be_tmp[0]) + perp_coeff * cross_cb[0],
-            sym_coeff * (e_cd_tmp[1] + e_be_tmp[1]) + perp_coeff * cross_cb[1],
-            sym_coeff * (e_cd_tmp[2] + e_be_tmp[2]) + perp_coeff * cross_cb[2],
+            sym_coeff * (e_cd[0] + e_be[0]) + perp_coeff * cross_cb[0],
+            sym_coeff * (e_cd[1] + e_be[1]) + perp_coeff * cross_cb[1],
+            sym_coeff * (e_cd[2] + e_be[2]) + perp_coeff * cross_cb[2],
         )
 
-    e_cd: Vec3 = (inv_s2, -math.cos(theta) * inv_s2, math.sin(theta) * inv_s2)
-    e_be: Vec3 = (math.cos(alpha) * inv_s2, -inv_s2, math.sin(alpha) * inv_s2)
     return (theta, alpha, e_cd, e_be, e_de)
 
 
@@ -5114,6 +5114,19 @@ def render_3d_step_diagram(
                     spine_draw.polygon(q_pts, fill=(216, 223, 232, 235))
 
     unfolded_rgb = unfolded_clean if unfolded_clean.mode == "RGB" else unfolded_clean.convert("RGB")
+    _MOVING_TINT_ALPHA = 38.0 / 255.0
+    _LIFTED_WHITE_ALPHA = 22.0 / 255.0
+
+    def _overlay_blend_params(overlay_mode: int) -> Tuple[float, Tuple[float, float, float]]:
+        if overlay_mode == 1:
+            alpha = _MOVING_TINT_ALPHA
+            return 1.0 - alpha, (tint_r * alpha, tint_g * alpha, tint_b * alpha)
+        if overlay_mode == 2:
+            alpha = _LIFTED_WHITE_ALPHA
+            ov_w = 255.0 * alpha
+            return 1.0 - alpha, (ov_w, ov_w, ov_w)
+        return 1.0, (0.0, 0.0, 0.0)
+
     lut_cache: Dict[Tuple[int, int], List[int]] = {}
 
     def _get_rgb_lut(shade_val: float, overlay_mode: int) -> List[int]:
@@ -5123,17 +5136,7 @@ def render_3d_step_diagram(
         if cached is not None:
             return cached
         s_eff = 1.0 if s_bucket == 100 else (s_bucket / 100.0)
-        if overlay_mode == 1:
-            alpha = 38.0 / 255.0
-            inv_a = 1.0 - alpha
-            ov = (tint_r * alpha, tint_g * alpha, tint_b * alpha)
-        elif overlay_mode == 2:
-            alpha = 22.0 / 255.0
-            inv_a = 1.0 - alpha
-            ov = (255.0 * alpha, 255.0 * alpha, 255.0 * alpha)
-        else:
-            inv_a = 1.0
-            ov = (0.0, 0.0, 0.0)
+        inv_a, ov = _overlay_blend_params(overlay_mode)
         lut: List[int] = []
         for ch in range(3):
             ov_c = ov[ch]
@@ -5210,22 +5213,13 @@ def render_3d_step_diagram(
                 patch = patch.point(_get_rgb_lut(shade, overlay_mode))
             canvas.paste(patch, (bx0, by0), mask)
         else:
-            r = min(255, int(round(242 * shade)))
-            g = min(255, int(round(246 * shade)))
-            b = min(255, int(round(251 * shade)))
-            if overlay_mode == 1:
-                alpha = 38.0 / 255.0
-                inv_a = 1.0 - alpha
-                r = min(255, max(0, int(round(r * inv_a + tint_r * alpha))))
-                g = min(255, max(0, int(round(g * inv_a + tint_g * alpha))))
-                b = min(255, max(0, int(round(b * inv_a + tint_b * alpha))))
-            elif overlay_mode == 2:
-                alpha = 22.0 / 255.0
-                inv_a = 1.0 - alpha
-                ov_w = 255.0 * alpha
-                r = min(255, max(0, int(round(r * inv_a + ov_w))))
-                g = min(255, max(0, int(round(g * inv_a + ov_w))))
-                b = min(255, max(0, int(round(b * inv_a + ov_w))))
+            r_base = min(255, int(round(242 * shade)))
+            g_base = min(255, int(round(246 * shade)))
+            b_base = min(255, int(round(251 * shade)))
+            inv_a, ov = _overlay_blend_params(overlay_mode)
+            r = min(255, max(0, int(round(r_base * inv_a + ov[0]))))
+            g = min(255, max(0, int(round(g_base * inv_a + ov[1]))))
+            b = min(255, max(0, int(round(b_base * inv_a + ov[2]))))
             edge_draw.polygon(spts, fill=(r, g, b, 255))
 
         for k in range(3):

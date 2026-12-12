@@ -783,6 +783,59 @@ def describe_fold(
     return f"{action}: fold {side_name} {flap_prefix} across {line_desc}."
 
 
+def _compute_fold_z_scaled(
+    cur_zs: Sequence[int],
+    moving_set: Set[int],
+    valley: bool,
+    fold_type: str = "simple",
+    tuck_after_z: Optional[int] = None,
+    *,
+    z_min: Optional[int] = None,
+    z_max: Optional[int] = None,
+) -> List[int]:
+    """Compute pre-compression z levels for a whole/subset/tuck/reverse/sink fold."""
+    lo = min(cur_zs) if z_min is None else z_min
+    hi = max(cur_zs) if z_max is None else z_max
+    if fold_type == "sink" and tuck_after_z is not None:
+        span = (hi - lo) + 4
+        below_count = (tuck_after_z - lo) + 1
+        base_sink = tuck_after_z * span
+        return [
+            (
+                base_sink
+                + (1 + (tuck_after_z - z) if z <= tuck_after_z else 1 + below_count + (hi - z))
+            )
+            if tid in moving_set
+            else z * span
+            for tid, z in enumerate(cur_zs)
+        ]
+    span = (hi - lo) + 2
+    if tuck_after_z is None:
+        base_m = (2 * hi + 1) if valley else (2 * lo - 1)
+        return [(base_m - z) * span if tid in moving_set else z * span for tid, z in enumerate(cur_zs)]
+    if fold_type == "inside_reverse":
+        # Inside-reverse preserves internal z ordering while inserting into the pocket
+        base_rev = tuck_after_z * span + 1 - lo
+        return [base_rev + z if tid in moving_set else z * span for tid, z in enumerate(cur_zs)]
+    # Pocket tuck swings the flap rigidly, inverting its internal z order
+    base_pt = tuck_after_z * span + 1 + hi
+    return [base_pt - z if tid in moving_set else z * span for tid, z in enumerate(cur_zs)]
+
+
+def _rank_compress_z_states(
+    verts_list: Sequence[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
+    pos4_list: Sequence[Tuple[int, int]],
+    z_scaled: Sequence[int],
+    nz_list: Sequence[int],
+) -> List[TriangleState]:
+    """Rank-compress scaled z levels to 0..K-1 and construct TriangleState entries."""
+    z_rank = {zv: idx for idx, zv in enumerate(sorted(set(z_scaled)))}
+    return [
+        TriangleState(tid, verts_list[tid], pos4_list[tid], z_rank[z_scaled[tid]], nz_list[tid])
+        for tid in range(len(z_scaled))
+    ]
+
+
 def apply_fold_to_subset(
     state: Sequence[TriangleState],
     moving_ids: Sequence[int] | Set[int],
@@ -792,42 +845,27 @@ def apply_fold_to_subset(
     fold_type: str = "simple",
     tuck_after_z: Optional[int] = None,
 ) -> List[TriangleState]:
-    if fold_type == "sink" and tuck_after_z is not None:
-        return apply_closed_sink(state, moving_ids, kind, param, tuck_after_z)
     moving_set = set(moving_ids)
-    z_vals = [ts.z for ts in state]
-    z_max, z_min = max(z_vals), min(z_vals)
-    span = (z_max - z_min) + 2
-    updated: List[TriangleState] = []
+    cur_zs = [ts.z for ts in state]
+    z_scaled = _compute_fold_z_scaled(cur_zs, moving_set, valley, fold_type, tuck_after_z)
+    verts_list: List[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]] = []
+    pos4_list: List[Tuple[int, int]] = []
+    nz_list: List[int] = []
     for ts in state:
         if ts.tri_id in moving_set:
             v0, v1, v2 = ts.verts_2x
-            nv = (
+            verts_list.append((
                 reflect_2x(kind, param, v0[0], v0[1]),
                 reflect_2x(kind, param, v1[0], v1[1]),
                 reflect_2x(kind, param, v2[0], v2[1]),
-            )
-            np4 = reflect_4x(kind, param, ts.pos_4x[0], ts.pos_4x[1])
-            if tuck_after_z is None:
-                nz_val = (z_max + 1 + (z_max - ts.z)) if valley else (z_min - 1 - (ts.z - z_min))
-                nz_scaled = nz_val * span
-            elif fold_type == "inside_reverse":
-                # Inside-reverse preserves internal z ordering while inserting into the pocket
-                nz_scaled = tuck_after_z * span + 1 + (ts.z - z_min)
-            else:
-                # Pocket tuck swings the flap rigidly, inverting its internal z order
-                nz_scaled = tuck_after_z * span + 1 + (z_max - ts.z)
-            updated.append(TriangleState(ts.tri_id, nv, np4, nz_scaled, -ts.nz))
+            ))
+            pos4_list.append(reflect_4x(kind, param, ts.pos_4x[0], ts.pos_4x[1]))
+            nz_list.append(-ts.nz)
         else:
-            updated.append(TriangleState(ts.tri_id, ts.verts_2x, ts.pos_4x, ts.z * span, ts.nz))
-
-    # Rank-compress z to 0..K-1
-    unique_z = sorted({ts.z for ts in updated})
-    z_rank = {zv: idx for idx, zv in enumerate(unique_z)}
-    return [
-        TriangleState(ts.tri_id, ts.verts_2x, ts.pos_4x, z_rank[ts.z], ts.nz)
-        for ts in updated
-    ]
+            verts_list.append(ts.verts_2x)
+            pos4_list.append(ts.pos_4x)
+            nz_list.append(ts.nz)
+    return _rank_compress_z_states(verts_list, pos4_list, z_scaled, nz_list)
 
 
 def _compute_subset_flap_candidates_for_valleys(
@@ -1111,32 +1149,15 @@ def apply_closed_sink(
     across `(kind, param)` and invert all layers around pocket gap `(split_z, split_z + 1)`
     so closed pyramid ridges turn inside out between surrounding layers.
     """
-    mset = set(moving_ids)
-    z_vals = [ts.z for ts in state]
-    z_min, z_max = min(z_vals), max(z_vals)
-    span = (z_max - z_min) + 4
-    below_count = (split_z - z_min) + 1
-    out: List[TriangleState] = []
-    for ts in state:
-        if ts.tri_id in mset:
-            v0, v1, v2 = ts.verts_2x
-            nv = (
-                reflect_2x(kind, param, v0[0], v0[1]),
-                reflect_2x(kind, param, v1[0], v1[1]),
-                reflect_2x(kind, param, v2[0], v2[1]),
-            )
-            np4 = reflect_4x(kind, param, ts.pos_4x[0], ts.pos_4x[1])
-            if ts.z <= split_z:
-                offset = 1 + (split_z - ts.z)
-            else:
-                offset = 1 + below_count + (z_max - ts.z)
-            out.append(TriangleState(ts.tri_id, nv, np4, split_z * span + offset, -ts.nz))
-        else:
-            out.append(TriangleState(ts.tri_id, ts.verts_2x, ts.pos_4x, ts.z * span, ts.nz))
-
-    uniq = sorted({t.z for t in out})
-    z_rank = {zv: idx for idx, zv in enumerate(uniq)}
-    return [TriangleState(t.tri_id, t.verts_2x, t.pos_4x, z_rank[t.z], t.nz) for t in out]
+    return apply_fold_to_subset(
+        state,
+        moving_ids,
+        kind,
+        param,
+        True,
+        fold_type="sink",
+        tuck_after_z=split_z,
+    )
 
 
 def verify_closed_sink(
@@ -3230,6 +3251,27 @@ def _curated_compound_sequences(
     return seqs
 
 
+def _target_window_extrema(
+    in_slots: Sequence[Tuple[int, Tuple[int, int], int, bool]],
+    z_vals: Sequence[int],
+) -> Tuple[int, int, int]:
+    """Return `(bad_top, bad_bot, moved_top)` for triangles inside the target window."""
+    in_top: Dict[Tuple[int, int], Tuple[int, int, bool]] = {}
+    in_bot: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for tid_s, pos_s, nz_s, moved_s in in_slots:
+        zv = z_vals[tid_s]
+        cur_top = in_top.get(pos_s)
+        if cur_top is None or zv > cur_top[0]:
+            in_top[pos_s] = (zv, nz_s, moved_s)
+        cur_bot = in_bot.get(pos_s)
+        if cur_bot is None or zv < cur_bot[0]:
+            in_bot[pos_s] = (zv, nz_s)
+    bad_top = sum(1 for _, nz_t, _ in in_top.values() if nz_t != 1)
+    bad_bot = sum(1 for _, nz_b in in_bot.values() if nz_b != -1)
+    moved_top = sum(1 for _, _, mv in in_top.values() if mv)
+    return bad_top, bad_bot, moved_top
+
+
 def _target_window_stats(
     state: Sequence[TriangleState],
     tx: int,
@@ -3242,25 +3284,20 @@ def _target_window_stats(
     th = target_size if target_h is None else target_h
     tx0, tx1 = 4 * tx, 4 * (tx + tw)
     ty0, ty1 = 4 * ty, 4 * (ty + th)
-    in_top: Dict[Tuple[int, int], Tuple[int, int, int]] = {}
-    in_bot: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    in_slots: List[Tuple[int, Tuple[int, int], int, bool]] = []
+    covered_in: Set[Tuple[int, int]] = set()
     outside_slots: Set[Tuple[int, int]] = set()
     for ts in state:
         px, py = ts.pos_4x
+        pos = (px, py)
         if tx0 <= px < tx1 and ty0 <= py < ty1:
-            cur_top = in_top.get((px, py))
-            if cur_top is None or ts.z > cur_top[0]:
-                in_top[(px, py)] = (ts.z, ts.nz, ts.tri_id)
-            cur_bot = in_bot.get((px, py))
-            if cur_bot is None or ts.z < cur_bot[0]:
-                in_bot[(px, py)] = (ts.z, ts.nz)
+            covered_in.add(pos)
+            in_slots.append((ts.tri_id, pos, ts.nz, pos != init_pos_4x[ts.tri_id]))
         else:
-            outside_slots.add((px, py))
+            outside_slots.add(pos)
 
-    uncovered = (4 * tw * th) - len(in_top)
-    bad_top = sum(1 for _, nz, _ in in_top.values() if nz != 1)
-    bad_bot = sum(1 for _, nz in in_bot.values() if nz != -1)
-    moved_top = sum(1 for _, _, tid in in_top.values() if state[tid].pos_4x != init_pos_4x[tid])
+    uncovered = (4 * tw * th) - len(covered_in)
+    bad_top, bad_bot, moved_top = _target_window_extrema(in_slots, [ts.z for ts in state])
     return len(outside_slots), uncovered, bad_top, bad_bot, moved_top
 
 
@@ -3457,8 +3494,6 @@ def _target_guided_beam_search(
                 cur_zs = [ts.z for ts in cur_state]
                 z_min = min(cur_zs)
                 z_max = max(cur_zs)
-                span_std = (z_max - z_min) + 2
-                span_sink = (z_max - z_min) + 4
                 unique_zs = sorted(set(cur_zs))
 
                 for li, (kind, param, ms) in enumerate(pick_lines):
@@ -3566,57 +3601,12 @@ def _target_guided_beam_search(
                         if rem == 0 and (out > 0 or unc > 0):
                             continue
 
-                        if ftype == "sink" and tz is not None:
-                            span = span_sink
-                            below_count = (tz - z_min) + 1
-                            base_sink = tz * span
-                            z_scaled = [
-                                (
-                                    base_sink
-                                    + (1 + (tz - z) if z <= tz else 1 + below_count + (z_max - z))
-                                )
-                                if idx_t in mset
-                                else z * span
-                                for idx_t, z in enumerate(cur_zs)
-                            ]
-                        elif tz is None:
-                            span = span_std
-                            base_m = (2 * z_max + 1) if val else (2 * z_min - 1)
-                            z_scaled = [
-                                ((base_m - z) * span) if idx_t in mset else (z * span)
-                                for idx_t, z in enumerate(cur_zs)
-                            ]
-                        elif ftype == "inside_reverse":
-                            span = span_std
-                            base_rev = tz * span + 1 - z_min
-                            z_scaled = [
-                                (base_rev + z) if idx_t in mset else (z * span)
-                                for idx_t, z in enumerate(cur_zs)
-                            ]
-                        else:
-                            span = span_std
-                            base_pt = tz * span + 1 + z_max
-                            z_scaled = [
-                                (base_pt - z) if idx_t in mset else (z * span)
-                                for idx_t, z in enumerate(cur_zs)
-                            ]
-
-                        in_top: Dict[Tuple[int, int], Tuple[int, int, bool]] = {}
-                        in_bot: Dict[Tuple[int, int], Tuple[int, int]] = {}
-                        for tid_s, pos_s, nz_s, moved_s in in_slots:
-                            zv = z_scaled[tid_s]
-                            cur_top = in_top.get(pos_s)
-                            if cur_top is None or zv > cur_top[0]:
-                                in_top[pos_s] = (zv, nz_s, moved_s)
-                            cur_bot = in_bot.get(pos_s)
-                            if cur_bot is None or zv < cur_bot[0]:
-                                in_bot[pos_s] = (zv, nz_s)
-
-                        bt = sum(1 for _, nz_t, _ in in_top.values() if nz_t != 1)
-                        bb = sum(1 for _, nz_b in in_bot.values() if nz_b != -1)
+                        z_scaled = _compute_fold_z_scaled(
+                            cur_zs, mset, val, ftype, tz, z_min=z_min, z_max=z_max
+                        )
+                        bt, bb, mtop = _target_window_extrema(in_slots, z_scaled)
                         if rem == 0 and (bt > 0 or bb > 0):
                             continue
-                        mtop = sum(1 for _, _, mv in in_top.values() if mv)
 
                         if verts_cache is None:
                             verts_cache = [
@@ -3630,17 +3620,9 @@ def _target_guided_beam_search(
                                 for ts in cur_state
                             ]
                             geom[5] = verts_cache
-                        z_rank = {zv: idx for idx, zv in enumerate(sorted(set(z_scaled)))}
-                        nxt = [
-                            TriangleState(
-                                tid_n,
-                                verts_cache[tid_n],
-                                pos4_list[tid_n],
-                                z_rank[z_scaled[tid_n]],
-                                nz_list[tid_n],
-                            )
-                            for tid_n in range(len(cur_state))
-                        ]
+                        nxt = _rank_compress_z_states(
+                            verts_cache, pos4_list, z_scaled, nz_list
+                        )
 
                         nhist = hist + [_BeamStep(kind, param, ms, val, is_sub, ftype, tz, mtup)]
                         if out == 0 and unc == 0 and bt == 0 and bb == 0 and len(nhist) >= min_steps:
@@ -4692,6 +4674,7 @@ def generate_puzzle(
 
         max_sim = max(sim_w, sim_h)
         sub_curated_count = sum(1 for c in candidates if c.subgrid == sub)
+        # subgrid > 1 sheets quadruple the triangle count; 4+ distinct curated motifs already fill the subgrid > 1 pool quota.
         if max_sim <= MAX_GRID_SIZE and not (sub > 1 and sub_curated_count >= 4):
             eval_budget = (
                 400
