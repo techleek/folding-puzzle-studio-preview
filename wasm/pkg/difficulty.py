@@ -36,14 +36,27 @@ if TYPE_CHECKING:
     from .engine import PuzzleDesign
 
 
+# Mid-Fiendish floor (Fiendish starts at 74.0, Grandmaster at 88.0) so Master
+# seeds reliably land in upper-Fiendish / Grandmaster whenever qualifying designs exist.
+MASTER_MIN_DEDUCTIVE_SCORE = 80.0
+
 # Single-source solver budget defaults and per-tier adversarial evaluation presets.
 # Keeping uniform (12, 8, 60) bounds across all five tiers guarantees that `hard`
 # never evaluates candidates with a narrower beam than default, preventing
 # shortcut-solvable layouts from being falsely scored as solver-defeating.
+# Keys:
+#   - pool_limit: max diverse candidates evaluated by the blind solver
+#   - pool_capture_band: raw structural score window below top_raw admitted to eval_pool
+#   - final_score_band: post-rerank final_score window below best allowed in top_tier
+#   - cp_target: reserved CP-collapse slots in eval_pool
+#   - max_subgrid2_eval (optional): cap on expensive subgrid=2 candidates in eval_pool
+#   - min_deductive_score (optional): deductive score floor before top_band slicing
 DEFAULT_SOLVER_BEAM_WIDTH = 12
 DEFAULT_SOLVER_MAX_DEPTH = 8
 DEFAULT_SOLVER_MAX_NODES = 60
 _INTACT_BACK_DEDUCTIVE_PENALTY = 3.0
+DEDUCTIVE_SINGLE_AXIS_SLAB_SLOPE = 45.0
+DEDUCTIVE_SINGLE_AXIS_SLAB_CAP = 8.0
 
 ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "easy": {
@@ -51,7 +64,8 @@ ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 14.0,
+        "pool_capture_band": 18.0,
+        "final_score_band": 14.0,
         "cp_target": 0,
     },
     "medium": {
@@ -59,7 +73,8 @@ ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 14.0,
+        "pool_capture_band": 18.0,
+        "final_score_band": 14.0,
         "cp_target": 0,
     },
     "hard": {
@@ -67,7 +82,8 @@ ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 20.0,
+        "pool_capture_band": 20.0,
+        "final_score_band": 20.0,
         "cp_target": 0,
     },
     "expert": {
@@ -75,16 +91,20 @@ ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 15.0,
+        "pool_capture_band": 18.0,
+        "final_score_band": 15.0,
         "cp_target": 4,
     },
     "master": {
-        "pool_limit": 8,
+        "pool_limit": 6,
         "beam_width": DEFAULT_SOLVER_BEAM_WIDTH,
         "max_depth": DEFAULT_SOLVER_MAX_DEPTH,
         "max_nodes": DEFAULT_SOLVER_MAX_NODES,
-        "score_band": 16.0,
+        "pool_capture_band": 18.0,
+        "final_score_band": 16.0,
         "cp_target": 3,
+        "max_subgrid2_eval": 4,
+        "min_deductive_score": MASTER_MIN_DEDUCTIVE_SCORE,
     },
 }
 
@@ -582,6 +602,51 @@ def _evaluate_solver_state_2d(
     return front_pos, back_pos
 
 
+def _build_exposure_reqs(
+    d4: Sequence[int],
+    front_pos: Dict[int, int],
+    back_pos: Dict[int, int],
+) -> Optional[Tuple[Dict[int, int], Dict[int, int]]]:
+    """Build required topmost (`nz == +1`) and bottommost (`nz == -1`) tri_id per 2D slot."""
+    d4_det = _D4_DET
+    req_top: Dict[int, int] = {}
+    req_bot: Dict[int, int] = {}
+    for pos, tid in front_pos.items():
+        if d4_det[d4[tid]] == 1:
+            req_top[pos] = tid
+        else:
+            req_bot[pos] = tid
+    for pos, tid in back_pos.items():
+        if d4_det[d4[tid]] == 1:
+            if pos in req_top:
+                return None
+            req_top[pos] = tid
+        else:
+            if pos in req_bot:
+                return None
+            req_bot[pos] = tid
+    return req_top, req_bot
+
+
+def _check_z_exposure(
+    pos_keys: Sequence[int],
+    zs: Sequence[int],
+    req_top: Dict[int, int],
+    req_bot: Dict[int, int],
+) -> bool:
+    """Return True iff every required front/back triangle sits strictly on its exposed extreme Z."""
+    get_top = req_top.get
+    get_bot = req_bot.get
+    for i, pos in enumerate(pos_keys):
+        top_tid = get_top(pos)
+        if top_tid is not None and i != top_tid and zs[i] >= zs[top_tid]:
+            return False
+        bot_tid = get_bot(pos)
+        if bot_tid is not None and i != bot_tid and zs[i] <= zs[bot_tid]:
+            return False
+    return True
+
+
 def _evaluate_solver_state_z(
     ctx: _GreedySolverContext,
     px: Tuple[int, ...],
@@ -592,37 +657,14 @@ def _evaluate_solver_state_z(
     back_pos: Dict[int, int],
 ) -> Optional[_SolverEval]:
     """Verify Side A/B Z-exposure invariants and compute greedy alignment heuristic."""
-    top_z: Dict[int, int] = {}
-    top_i: Dict[int, int] = {}
-    bot_z: Dict[int, int] = {}
-    bot_i: Dict[int, int] = {}
-    for i in range(ctx.num_tris):
-        pos = (px[i] << 16) | (py[i] & 0xFFFF)
-        z = zs[i]
-        tz = top_z.get(pos)
-        if tz is None:
-            top_z[pos] = z
-            top_i[pos] = i
-            bot_z[pos] = z
-            bot_i[pos] = i
-        else:
-            if z > tz:
-                top_z[pos] = z
-                top_i[pos] = i
-            if z < bot_z[pos]:
-                bot_z[pos] = z
-                bot_i[pos] = i
+    reqs = _build_exposure_reqs(d4, front_pos, back_pos)
+    if reqs is None:
+        return None
+    pos_keys = [(px[i] << 16) | (py[i] & 0xFFFF) for i in range(ctx.num_tris)]
+    if not _check_z_exposure(pos_keys, zs, reqs[0], reqs[1]):
+        return None
 
     d4_det = _D4_DET
-    for pos, tid in front_pos.items():
-        nz = d4_det[d4[tid]]
-        if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
-            return None
-    for pos, tid in back_pos.items():
-        nz = d4_det[d4[tid]]
-        if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
-            return None
-
     frame_counts: Counter[Tuple[int, int, int]] = Counter()
     for tid in ctx.front_ids:
         f = _D4_MUL[d4[tid]][ctx.t_inv_u2t[tid]]
@@ -653,7 +695,7 @@ def _evaluate_solver_state_z(
         if tx0 <= x <= tx1 and ty0 <= y <= ty1 and d4_det[d4[tid]] == -front_nz:
             back_ok += 1
 
-    npos = len(top_i)
+    npos = len(set(pos_keys))
     solved = (
         outside == 0
         and npos == ctx.n_front
@@ -773,38 +815,10 @@ def _evaluate_whole_packet_fold_pair(
             return ([], 2)
         back_pos[pos] = tid
 
-    d4_det = _D4_DET
-    front_pairs = [(pos, tid, d4_det[nd4[tid]]) for pos, tid in front_pos.items()]
-    back_pairs = [(pos, tid, d4_det[nd4[tid]]) for pos, tid in back_pos.items()]
-
-    def _check_exposure(nzs_raw: List[int]) -> Optional[int]:
-        top_z: Dict[int, int] = {}
-        top_i: Dict[int, int] = {}
-        bot_z: Dict[int, int] = {}
-        bot_i: Dict[int, int] = {}
-        for i in range(T):
-            pos = pos_keys[i]
-            z = nzs_raw[i]
-            tz = top_z.get(pos)
-            if tz is None:
-                top_z[pos] = z
-                top_i[pos] = i
-                bot_z[pos] = z
-                bot_i[pos] = i
-            else:
-                if z > tz:
-                    top_z[pos] = z
-                    top_i[pos] = i
-                if z < bot_z[pos]:
-                    bot_z[pos] = z
-                    bot_i[pos] = i
-        for pos, tid, nz in front_pairs:
-            if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
-                return None
-        for pos, tid, nz in back_pairs:
-            if (nz == 1 and top_i[pos] != tid) or (nz == -1 and bot_i[pos] != tid):
-                return None
-        return len(top_i)
+    reqs = _build_exposure_reqs(nd4, front_pos, back_pos)
+    if reqs is None:
+        return ([], 2)
+    req_top, req_bot = reqs
 
     max_z = max(zs)
     min_z = min(zs)
@@ -812,21 +826,22 @@ def _evaluate_whole_packet_fold_pair(
     base_val = 2 * max_z + 1
     for i in moving:
         nzs_val[i] = base_val - zs[i]
-    npos_val = _check_exposure(nzs_val)
+    ok_val = _check_z_exposure(pos_keys, nzs_val, req_top, req_bot)
 
     nzs_mtn = list(zs)
     base_mtn = 2 * min_z - 1
     for i in moving:
         nzs_mtn[i] = base_mtn - zs[i]
-    npos_mtn = _check_exposure(nzs_mtn)
+    ok_mtn = _check_z_exposure(pos_keys, nzs_mtn, req_top, req_bot)
 
-    pair_dead_ends = (1 if npos_val is None else 0) + (1 if npos_mtn is None else 0)
-    if npos_val is None and npos_mtn is None:
+    pair_dead_ends = (0 if ok_val else 1) + (0 if ok_mtn else 1)
+    if not ok_val and not ok_mtn:
         return ([], pair_dead_ends)
 
     t_npx = tuple(npx)
     t_npy = tuple(npy)
     t_nd4 = tuple(nd4)
+    d4_det = _D4_DET
 
     frame_counts: Counter[Tuple[int, int, int]] = Counter()
     for tid in ctx.front_ids:
@@ -859,8 +874,7 @@ def _evaluate_whole_packet_fold_pair(
             back_ok += 1
 
     box = (tx0, tx1, ty0, ty1)
-    npos = npos_val if npos_val is not None else npos_mtn
-    assert npos is not None
+    npos = len(set(pos_keys))
     solved = (
         outside == 0
         and npos == ctx.n_front
@@ -875,13 +889,13 @@ def _evaluate_whole_packet_fold_pair(
     )
 
     out_states: List[Tuple[_SolverState, _SolverEval]] = []
-    if npos_val is not None:
+    if ok_val:
         zmap_val = {zv: idx for idx, zv in enumerate(sorted(set(nzs_val)))}
         t_nzs_val = tuple(zmap_val[zv] for zv in nzs_val)
         out_states.append(
             ((t_npx, t_npy, t_nd4, t_nzs_val), _SolverEval(solved, h, outside, box, hash((t_npx, t_npy, t_nzs_val))))
         )
-    if npos_mtn is not None:
+    if ok_mtn:
         zmap_mtn = {zv: idx for idx, zv in enumerate(sorted(set(nzs_mtn)))}
         t_nzs_mtn = tuple(zmap_mtn[zv] for zv in nzs_mtn)
         out_states.append(
@@ -1323,19 +1337,22 @@ def evaluate_deductive_difficulty(
     anchor_pts = 0.0 if intact_back else min(4.0, max(0.0, (0.60 - anchor_ratio) * 10.0))
     intact_back_pen = _INTACT_BACK_DEDUCTIVE_PENALTY if intact_back else 0.0
     float_pts = min(2.5, vc.floating_front_islands * 1.25)
+    has_front = len(design.front_tri_to_target) > 0
     chunk_pen = (
         min(4.0, (anchor_ratio - 0.50) * 16.0)
-        if (anchor_ratio > 0.50 and m.front_islands > 1)
+        if (has_front and anchor_ratio > 0.50)
         else 0.0
     )
     orient_axes, top2_same_rot_ratio = front_orientation_slab_stats(
         get_topology(design.sim_grid_w, design.sim_grid_h), design.front_tri_to_target
     )
-    # Require front_islands > 1 (single-island puzzles already get full chunk_pen)
-    # and cap deductive impact at 8 pts on the 0-100 solver rubric.
+    # Apply slab penalty whenever front geometry exists (including 1-island monolithic layouts).
     single_axis_slab_pen = (
-        min(8.0, (top2_same_rot_ratio - SINGLE_AXIS_SLAB_RATIO) * 45.0)
-        if (is_single_axis_slab(orient_axes, top2_same_rot_ratio) and m.front_islands > 1)
+        min(
+            DEDUCTIVE_SINGLE_AXIS_SLAB_CAP,
+            (top2_same_rot_ratio - SINGLE_AXIS_SLAB_RATIO) * DEDUCTIVE_SINGLE_AXIS_SLAB_SLOPE,
+        )
+        if (has_front and is_single_axis_slab(orient_axes, top2_same_rot_ratio))
         else 0.0
     )
 

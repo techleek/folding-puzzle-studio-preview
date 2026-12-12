@@ -33,6 +33,13 @@ MAX_COMPLEX_CP_ANCHOR_RATIO = 0.50
 MIN_COMPLEX_CP_STEALTH_AT_8X8 = 16
 MIN_COMPLEX_CP_TRUE_CREASES_AT_8X8 = 48
 
+_SIMPLE_ONLY_FOLD_TYPES: FrozenSet[str] = frozenset(("simple",))
+_COMPOUND_FOLD_TYPES: FrozenSet[str] = frozenset(("squash", "swivel", "waterbomb", "sink", "twist"))
+_POOL_WIDE_BAND_FLOOR = 36.0
+_POOL_CP_BAND = 26.0
+_POOL_CP_ELIG_BAND = 12.0
+_POOL_CP_SUB1_ELIG_BAND = 5.0
+
 # Quarter-triangle sample offsets inside a 4x-scaled cell [4i, 4i+4] x [4j, 4j+4]
 # 0 = North, 1 = East, 2 = South, 3 = West
 Q_TO_OFFSET_4X: Dict[int, Tuple[int, int]] = {
@@ -277,6 +284,15 @@ class PuzzleDesign:
         if self.target_h is None:
             self.target_h = self.target_size
 
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if self.__dict__.get("subgrid") is None:
+            self.subgrid = 1
+        if self.__dict__.get("grid_h") is None:
+            self.grid_h = self.grid_size
+        if self.__dict__.get("target_h") is None:
+            self.target_h = self.target_size
+
     @property
     def grid_w(self) -> int:
         return self.grid_size
@@ -287,6 +303,7 @@ class PuzzleDesign:
 
     @property
     def sim_grid(self) -> int:
+        """Backward-compatible width alias; prefer `sim_grid_w` / `sim_grid_h`."""
         return self.grid_size * self.subgrid
 
     @property
@@ -300,6 +317,7 @@ class PuzzleDesign:
 
     @property
     def sim_target(self) -> int:
+        """Backward-compatible width alias; prefer `sim_target_w` / `sim_target_h`."""
         return self.target_size * self.subgrid
 
     @property
@@ -409,8 +427,13 @@ class SheetTopology:
     """Precomputed topology and adjacency of the 4*W*H quarter-triangle mesh."""
 
     def __init__(self, grid_size: int, grid_h: Optional[int] = None) -> None:
+        gh = grid_size if grid_h is None else grid_h
+        if grid_size < 1 or gh < 1:
+            raise ValueError(
+                f"SheetTopology dimensions must be positive integers >= 1 (got {grid_size}x{gh})."
+            )
         self.grid_w = grid_size
-        self.grid_h = grid_size if grid_h is None else grid_h
+        self.grid_h = gh
         self.grid_size = grid_size
         self.num_tris = 4 * self.grid_w * self.grid_h
         self.init_verts_2x: List[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]] = []
@@ -807,18 +830,16 @@ def apply_fold_to_subset(
     ]
 
 
-def compute_subset_flap_candidates(
+def _compute_subset_flap_candidates_for_valleys(
     topo: SheetTopology,
     state: Sequence[TriangleState],
     kind: str,
     param: int,
     move_sign: int,
-    valley: bool,
+    valleys: Tuple[bool, ...],
     include_subset: bool = True,
-) -> List[Tuple[bool, Tuple[int, ...]]]:
-    """Return valid moving triangle sets: always includes whole-half-plane if non-empty,
-    plus all unblocked free connected flaps strictly smaller than the whole half-plane.
-    """
+) -> Dict[bool, List[Tuple[bool, Tuple[int, ...]]]]:
+    """Share valley-independent flap continuity & sorting across requested valley polarities."""
     h_move: Set[int] = set()
     h_stay: Set[int] = set()
     for ts in state:
@@ -828,21 +849,20 @@ def compute_subset_flap_candidates(
             h_stay.add(ts.tri_id)
 
     if not h_move or not h_stay:
-        return []
+        return {val: [] for val in valleys}
 
     whole_tup = tuple(sorted(h_move))
-    results: List[Tuple[bool, Tuple[int, ...]]] = [(False, whole_tup)]
     if not include_subset:
-        return results
+        return {val: [(False, whole_tup)] for val in valleys}
 
     # 1. Uncreased sheet continuity inside h_move
-    must_follow: Dict[int, Set[int]] = defaultdict(set)
+    base_must_follow: Dict[int, Set[int]] = defaultdict(set)
     bridges_by_seg: Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[int, int]]] = defaultdict(list)
     for eid, (t1, t2) in enumerate(topo.edges):
         in1, in2 = (t1 in h_move), (t2 in h_move)
         if in1 and in2:
-            must_follow[t1].add(t2)
-            must_follow[t2].add(t1)
+            base_must_follow[t1].add(t2)
+            base_must_follow[t2].add(t1)
         elif in1 != in2:
             tm = t1 if in1 else t2
             ts_id = t2 if in1 else t1
@@ -861,23 +881,39 @@ def compute_subset_flap_candidates(
         visited.add(tid)
         while q:
             cur = q.popleft()
-            for nxt in must_follow[cur]:
+            for nxt in base_must_follow[cur]:
                 if nxt not in visited:
                     visited.add(nxt)
                     q.append(nxt)
 
     if len(comp_reps) <= 1:
-        return results
+        return {val: [(False, whole_tup)] for val in valleys}
 
-    # 2. Vertical layer closure inside h_move
     stacks_move: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
     for tid in whole_tup:
         stacks_move[state[tid].pos_4x].append((state[tid].z, tid))
-
+    sorted_stacks: List[List[Tuple[int, int]]] = []
     for stk in stacks_move.values():
         if len(stk) > 1:
             stk.sort()
-            if valley:
+            sorted_stacks.append(stk)
+
+    sorted_bridges: List[List[Tuple[int, int]]] = []
+    for br_list in bridges_by_seg.values():
+        if len(br_list) > 1:
+            br_list.sort(key=lambda item: state[item[1]].z)
+            sorted_bridges.append(br_list)
+
+    out: Dict[bool, List[Tuple[bool, Tuple[int, ...]]]] = {}
+    for val in valleys:
+        if val in out:
+            continue
+        must_follow: Dict[int, Set[int]] = defaultdict(
+            set, {k: set(v) for k, v in base_must_follow.items()}
+        )
+        # 2. Vertical layer closure inside h_move
+        for stk in sorted_stacks:
+            if val:
                 for i in range(len(stk)):
                     for j in range(i + 1, len(stk)):
                         must_follow[stk[i][1]].add(stk[j][1])
@@ -886,11 +922,9 @@ def compute_subset_flap_candidates(
                     for j in range(i):
                         must_follow[stk[i][1]].add(stk[j][1])
 
-    # 3. Bridge ordering along crease line
-    for br_list in bridges_by_seg.values():
-        if len(br_list) > 1:
-            br_list.sort(key=lambda item: state[item[1]].z)
-            if valley:
+        # 3. Bridge ordering along crease line
+        for br_list in sorted_bridges:
+            if val:
                 for i in range(len(br_list)):
                     for j in range(i + 1, len(br_list)):
                         must_follow[br_list[i][0]].add(br_list[j][0])
@@ -899,24 +933,43 @@ def compute_subset_flap_candidates(
                     for j in range(i):
                         must_follow[br_list[i][0]].add(br_list[j][0])
 
-    # 4. Enumerate all unblocked closed flaps across every connected component
-    seen: Set[Tuple[int, ...]] = {whole_tup}
-    for rep in comp_reps:
-        closure: Set[int] = {rep}
-        q = deque([rep])
-        while q:
-            cur = q.popleft()
-            for nxt in must_follow[cur]:
-                if nxt not in closure:
-                    closure.add(nxt)
-                    q.append(nxt)
-        if 0 < len(closure) < len(h_move):
-            tup = tuple(sorted(closure))
-            if tup not in seen:
-                seen.add(tup)
-                results.append((True, tup))
+        # 4. Enumerate all unblocked closed flaps across every connected component
+        results: List[Tuple[bool, Tuple[int, ...]]] = [(False, whole_tup)]
+        seen: Set[Tuple[int, ...]] = {whole_tup}
+        for rep in comp_reps:
+            closure: Set[int] = {rep}
+            q = deque([rep])
+            while q:
+                cur = q.popleft()
+                for nxt in must_follow[cur]:
+                    if nxt not in closure:
+                        closure.add(nxt)
+                        q.append(nxt)
+            if 0 < len(closure) < len(h_move):
+                tup = tuple(sorted(closure))
+                if tup not in seen:
+                    seen.add(tup)
+                    results.append((True, tup))
+        out[val] = results
 
-    return results
+    return out
+
+
+def compute_subset_flap_candidates(
+    topo: SheetTopology,
+    state: Sequence[TriangleState],
+    kind: str,
+    param: int,
+    move_sign: int,
+    valley: bool,
+    include_subset: bool = True,
+) -> List[Tuple[bool, Tuple[int, ...]]]:
+    """Return valid moving triangle sets: always includes whole-half-plane if non-empty,
+    plus all unblocked free connected flaps strictly smaller than the whole half-plane.
+    """
+    return _compute_subset_flap_candidates_for_valleys(
+        topo, state, kind, param, move_sign, (valley,), include_subset=include_subset
+    )[valley]
 
 
 def find_valid_tuck_and_reverse_levels(
@@ -1164,6 +1217,7 @@ def _d4_apply_pt(
     flip_y: bool,
     max_y: Optional[int] = None,
 ) -> Tuple[int, int]:
+    """Map integer `(x, y)` from pre-transpose `[0, max_x] x [0, max_y]` into transformed frame."""
     my = max_x if max_y is None else max_y
     if transpose:
         x, y = y, x
@@ -1186,6 +1240,11 @@ def _d4_inv_pt(
     flip_y: bool,
     max_y: Optional[int] = None,
 ) -> Tuple[int, int]:
+    """Invert `_d4_apply_pt` for `(x, y)` using canonical pre-transpose bounds `(max_x, max_y)`.
+
+    When `transpose=True`, callers working in a post-transpose sheet `(W_out, H_out)`
+    must pass `max_x = H_out` and `max_y = W_out` (swapped into canonical pre-transpose bounds).
+    """
     my = max_x if max_y is None else max_y
     out_mx, out_my = (my, max_x) if transpose else (max_x, my)
     if flip_y:
@@ -1206,6 +1265,7 @@ def _d4_apply_pt_f(
     flip_y: bool,
     max_y: Optional[float] = None,
 ) -> Tuple[float, float]:
+    """Float counterpart of `_d4_apply_pt` taking pre-transpose bounds `(max_x, max_y)`."""
     my = max_x if max_y is None else max_y
     if transpose:
         x, y = y, x
@@ -1832,8 +1892,12 @@ def _count_connected_islands(topo: SheetTopology, subset_ids: Set[int]) -> Tuple
 
 
 SINGLE_AXIS_SLAB_RATIO = 0.58
+SINGLE_AXIS_SLAB_SLOPE = 140.0
+SINGLE_AXIS_SLAB_CAP = 22.0
 MASTER_SLAB_EXTRA_RATIO = 0.62
 MASTER_SLAB_MAX_FRAG_RATIO = 0.40
+MASTER_SLAB_EXTRA_SLOPE = 150.0
+MASTER_SLAB_EXTRA_CAP = 10.0
 
 
 def is_single_axis_slab(orient_axes: int, top2_same_rot_ratio: float) -> bool:
@@ -1921,6 +1985,13 @@ def has_intact_back(back_islands: int) -> bool:
     return back_islands <= INTACT_BACK_MAX_ISLANDS
 
 
+def min_complex_cp_stealth(sim_w: int, sim_h: Optional[int] = None) -> int:
+    """Minimum stealth-crease threshold scaled geometrically by sheet area."""
+    sh = sim_w if sim_h is None else sim_h
+    scale = max(1.0, math.sqrt((sim_w * sh) / 64.0))
+    return int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * scale))
+
+
 def is_dense_acyclic_cp(
     true_creases: int,
     stealth_creases: int,
@@ -1931,7 +2002,7 @@ def is_dense_acyclic_cp(
     sh = sim_grid if sim_h is None else sim_h
     scale = max(1.0, math.sqrt((sim_grid * sh) / 64.0))
     min_true = int(round(MIN_COMPLEX_CP_TRUE_CREASES_AT_8X8 * scale))
-    min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * scale))
+    min_stealth = min_complex_cp_stealth(sim_grid, sh)
     return true_creases >= min_true and stealth_creases >= min_stealth
 
 
@@ -1946,8 +2017,7 @@ def qualifies_master_integer_cp_bonus(
 ) -> bool:
     """Shared quality gate for non-half-grid master CP bonuses and solver acceptance."""
     sh = sim_grid if sim_h is None else sim_h
-    scale = max(1.0, math.sqrt((sim_grid * sh) / 64.0))
-    min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * scale))
+    min_stealth = min_complex_cp_stealth(sim_grid, sh)
     return (
         front_islands >= MIN_COMPLEX_CP_FRONT_ISLANDS
         and back_islands >= MIN_COMPLEX_CP_BACK_ISLANDS
@@ -1983,15 +2053,6 @@ def _compute_crop_rect(
         x0 = (w - cw) // 2
         y0 = (h - ch) // 2
     return (x0, y0, x0 + cw, y0 + ch)
-
-
-def _compute_square_crop_rect(
-    w: int,
-    h: int,
-    crop_box: Optional[Tuple[float, float, float]] = None,
-) -> Tuple[int, int, int, int]:
-    """Compute `(x0, y0, x1, y1)` pixel square crop coordinates within an image of size `(w, h)`."""
-    return _compute_crop_rect(w, h, target_aspect=1.0, crop_box=crop_box)
 
 
 def score_puzzle_candidate(
@@ -2085,17 +2146,23 @@ def score_puzzle_candidate(
     if difficulty in ("expert", "master"):
         orient_axes, top2_same_rot_ratio = front_orientation_slab_stats(topo, front_map)
         slab_pen = 0.0
-        # Steeper than evaluate_deductive_difficulty (45/8 pts) so candidate selection
-        # actively rejects obvious two-slab folds ahead of deductive reranking.
+        # Steeper than evaluate_deductive_difficulty so candidate selection actively rejects
+        # obvious two-slab folds ahead of deductive reranking.
         if is_single_axis_slab(orient_axes, top2_same_rot_ratio):
-            slab_pen += min(22.0, (top2_same_rot_ratio - SINGLE_AXIS_SLAB_RATIO) * 140.0)
+            slab_pen += min(
+                SINGLE_AXIS_SLAB_CAP,
+                (top2_same_rot_ratio - SINGLE_AXIS_SLAB_RATIO) * SINGLE_AXIS_SLAB_SLOPE,
+            )
             if (
                 difficulty == "master"
                 and cp_collapses == 0
                 and top2_same_rot_ratio > MASTER_SLAB_EXTRA_RATIO
                 and max_frag > MASTER_SLAB_MAX_FRAG_RATIO * max(1, total_front)
             ):
-                slab_pen += min(10.0, (top2_same_rot_ratio - MASTER_SLAB_EXTRA_RATIO) * 150.0)
+                slab_pen += min(
+                    MASTER_SLAB_EXTRA_CAP,
+                    (top2_same_rot_ratio - MASTER_SLAB_EXTRA_RATIO) * MASTER_SLAB_EXTRA_SLOPE,
+                )
         island_fit -= slab_pen
 
     vc = None
@@ -2242,7 +2309,10 @@ def _transform_line_d4(
     flip_y: bool,
     max_y: Optional[int] = None,
 ) -> Tuple[str, int, int]:
-    """Apply an exact dihedral symmetry from D4/D2 to a crease half-plane `(kind, param, move_sign)`."""
+    """Apply an exact dihedral symmetry from D4/D2 to a crease half-plane `(kind, param, move_sign)`.
+
+    `(grid_size, max_y)` specifies the input sheet's pre-transpose bounds `(W_in, H_in)`.
+    """
     my = grid_size if max_y is None else max_y
     out_mx, out_my = (my, grid_size) if transpose else (grid_size, my)
     k, p, ms = kind, param, move_sign
@@ -2291,6 +2361,11 @@ def _in_bounds(
         for ts in state
         for vx, vy in ts.verts_2x
     )
+
+
+def _needs_canonical_transpose(w: int, h: int, tw: int, th: int) -> bool:
+    """Return True when a rectangular sheet or target should transpose to landscape canonical form."""
+    return w < h or (w == h and tw < th)
 
 
 def _transpose_seed_seq(
@@ -2342,14 +2417,7 @@ def _curated_seed_sequences(
     tw = target_size
     th = target_size if target_h is None else target_h
 
-    if gw != gh and (gw < gh):
-        return [
-            _transpose_seed_seq(seq, gh, gw)
-            for seq in _curated_seed_sequences(
-                gh, th, allow_diagonal, allow_subset, allow_tuck, allow_reverse, grid_h=gw, target_h=tw
-            )
-        ]
-    if gw == gh and tw < th:
+    if _needs_canonical_transpose(gw, gh, tw, th):
         return [
             _transpose_seed_seq(seq, gh, gw)
             for seq in _curated_seed_sequences(
@@ -2474,30 +2542,17 @@ def _curated_seed_sequences(
                     ("H", 2, -1, True, "simple", None),
                     ("H", 6, +1, False, "simple", None),
                 ])
-
-            if allow_tuck and allow_reverse:
-                # 12. Combo open-pocket tuck + inside-reverse variant A (Expert: 7 islands, all 4 rotations)
+                # 20. Opposite 2-corner diagonals + Double V-Flap Z-Pleat
                 seqs.append([
                     ("D2", 4, -1, False, "simple", None),
-                    ("D1", 4, +1, False, "simple", None),
-                    ("V", 3, -1, False, "pocket_tuck", 0),
-                    ("V", 7, +1, False, "simple", None),
-                    ("H", 3, -1, True, "simple", None),
-                    ("D2", 14, +1, True, "inside_reverse", 0),
-                    ("H", 7, +1, True, "simple", None),
+                    ("D2", 12, +1, False, "simple", None),
+                    ("V", 2, -1, True, "simple", None),
+                    ("V", 6, +1, True, "simple", None),
+                    ("V", 3, +1, True, "flap", None),
+                    ("V", 5, -1, True, "flap", None),
+                    ("H", 2, -1, False, "simple", None),
+                    ("H", 6, +1, False, "simple", None),
                 ])
-                # 13. Combo open-pocket tuck + inside-reverse variant B (Expert: 7 islands, all 4 rotations)
-                seqs.append([
-                    ("D2", 4, -1, False, "simple", None),
-                    ("D1", 4, +1, False, "simple", None),
-                    ("V", 3, -1, False, "pocket_tuck", 0),
-                    ("V", 7, +1, False, "simple", None),
-                    ("H", 3, -1, True, "simple", None),
-                    ("D1", -4, -1, True, "inside_reverse", 3),
-                    ("H", 7, +1, True, "simple", None),
-                ])
-
-            if allow_subset:
                 # 16. 2-diag Orthogonal Cross-Pleat (V-flap + H-flap)
                 seqs.append([
                     ("D2", 4, -1, False, "simple", None),
@@ -2546,17 +2601,6 @@ def _curated_seed_sequences(
                     ("H", 3, +1, True, "flap", None),
                     ("H", 6, +1, False, "simple", None),
                 ])
-                # 20. Opposite 2-corner diagonals + Double V-Flap Z-Pleat
-                seqs.append([
-                    ("D2", 4, -1, False, "simple", None),
-                    ("D2", 12, +1, False, "simple", None),
-                    ("V", 2, -1, True, "simple", None),
-                    ("V", 6, +1, True, "simple", None),
-                    ("V", 3, +1, True, "flap", None),
-                    ("V", 5, -1, True, "flap", None),
-                    ("H", 2, -1, False, "simple", None),
-                    ("H", 6, +1, False, "simple", None),
-                ])
                 if allow_reverse:
                     # 21. Double Diagonal Inside-Reverse + Double H-Flap Z-Pleat
                     seqs.append([
@@ -2591,6 +2635,28 @@ def _curated_seed_sequences(
                         ("D2", 14, +1, True, "inside_reverse", 0),
                         ("H", 7, +1, True, "simple", None),
                     ])
+
+            if allow_tuck and allow_reverse:
+                # 12. Combo open-pocket tuck + inside-reverse variant A (Expert: 7 islands, all 4 rotations)
+                seqs.append([
+                    ("D2", 4, -1, False, "simple", None),
+                    ("D1", 4, +1, False, "simple", None),
+                    ("V", 3, -1, False, "pocket_tuck", 0),
+                    ("V", 7, +1, False, "simple", None),
+                    ("H", 3, -1, True, "simple", None),
+                    ("D2", 14, +1, True, "inside_reverse", 0),
+                    ("H", 7, +1, True, "simple", None),
+                ])
+                # 13. Combo open-pocket tuck + inside-reverse variant B (Expert: 7 islands, all 4 rotations)
+                seqs.append([
+                    ("D2", 4, -1, False, "simple", None),
+                    ("D1", 4, +1, False, "simple", None),
+                    ("V", 3, -1, False, "pocket_tuck", 0),
+                    ("V", 7, +1, False, "simple", None),
+                    ("H", 3, -1, True, "simple", None),
+                    ("D1", -4, -1, True, "inside_reverse", 3),
+                    ("H", 7, +1, True, "simple", None),
+                ])
 
     elif gw == 10 and gh == 10 and tw == 4 and th == 4 and allow_tuck:
         # 15. Double orthogonal open-pocket tuck for 10x10 -> 4x4
@@ -2636,22 +2702,22 @@ def _curated_seed_sequences(
                 ("V", 2, -1, False, "simple", None),
                 ("V", 6, +1, False, "simple", None),
                 ("H", 4, +1, True, "simple", None),
-                ("D2", 2, -1, False, "simple", None),
+                ("D2", 3, -1, False, "simple", None),
                 ("H", 1, -1, True, "simple", None),
             ])
             seqs.append([
-                ("D2", 3, -1, False, "simple", None),
-                ("D2", 11, +1, False, "simple", None),
                 ("V", 2, -1, False, "simple", None),
                 ("V", 6, +1, False, "simple", None),
+                ("D2", 3, -1, False, "simple", None),
+                ("D2", 11, +1, False, "simple", None),
                 ("H", 1, -1, True, "simple", None),
                 ("H", 4, +1, True, "simple", None),
             ])
             seqs.append([
-                ("D2", 3, -1, False, "simple", None),
-                ("D1", 5, +1, False, "simple", None),
                 ("V", 2, -1, False, "simple", None),
                 ("V", 6, +1, False, "simple", None),
+                ("D2", 3, -1, False, "simple", None),
+                ("D1", 5, +1, False, "simple", None),
                 ("H", 1, -1, True, "simple", None),
                 ("H", 4, +1, True, "simple", None),
             ])
@@ -2665,12 +2731,11 @@ def _curated_seed_sequences(
                 ])
             if allow_tuck:
                 seqs.append([
-                    ("D2", 3, -1, False, "simple", None),
-                    ("D1", 5, +1, False, "simple", None),
-                    ("V", 2, -1, False, "pocket_tuck", 0),
-                    ("V", 6, +1, False, "simple", None),
-                    ("H", 1, -1, True, "simple", None),
-                    ("H", 4, +1, True, "simple", None),
+                    ("D2", 4, -1, False, "simple", None),
+                    ("D1", 4, +1, False, "simple", None),
+                    ("V", 3, -1, False, "pocket_tuck", 0),
+                    ("V", 7, +1, False, "simple", None),
+                    ("H", 3, -1, True, "simple", None),
                 ])
             if allow_subset:
                 seqs.append([
@@ -2680,18 +2745,17 @@ def _curated_seed_sequences(
                     ("V", 6, +1, True, "simple", None),
                     ("V", 3, +1, True, "flap", None),
                     ("V", 5, -1, True, "flap", None),
-                    ("H", 1, -1, True, "simple", None),
+                    ("H", 1, -1, False, "simple", None),
                     ("H", 4, +1, False, "simple", None),
                 ])
             if allow_tuck and allow_reverse:
                 seqs.append([
-                    ("D2", 3, -1, False, "simple", None),
-                    ("D1", 5, +1, False, "simple", None),
-                    ("V", 2, -1, False, "pocket_tuck", 0),
-                    ("V", 6, +1, False, "simple", None),
-                    ("H", 1, -1, True, "simple", None),
-                    ("D2", 10, +1, True, "inside_reverse", 0),
-                    ("H", 4, +1, True, "simple", None),
+                    ("D2", 4, -1, False, "simple", None),
+                    ("D1", 4, +1, False, "simple", None),
+                    ("V", 3, -1, False, "pocket_tuck", 0),
+                    ("H", 1, -1, True, "inside_reverse", 3),
+                    ("V", 7, +1, False, "simple", None),
+                    ("H", 3, -1, True, "simple", None),
                 ])
 
     elif gw == 10 and gh == 6 and tw == 5 and th == 3:
@@ -2710,21 +2774,20 @@ def _curated_seed_sequences(
         ])
         if allow_diagonal:
             seqs.append([
-                ("D2", 3, -1, False, "simple", None),
-                ("D1", 7, +1, False, "simple", None),
                 ("V", 2, -1, False, "simple", None),
                 ("V", 7, +1, False, "simple", None),
+                ("D2", 3, -1, False, "simple", None),
+                ("D1", 6, +1, False, "simple", None),
                 ("H", 1, -1, True, "simple", None),
                 ("H", 4, +1, True, "simple", None),
             ])
             if allow_tuck:
                 seqs.append([
-                    ("D2", 3, -1, False, "simple", None),
-                    ("D1", 7, +1, False, "simple", None),
-                    ("V", 2, -1, False, "pocket_tuck", 0),
-                    ("V", 7, +1, False, "simple", None),
-                    ("H", 1, -1, True, "simple", None),
-                    ("H", 4, +1, True, "simple", None),
+                    ("D2", 5, -1, False, "simple", None),
+                    ("D1", 5, +1, False, "simple", None),
+                    ("V", 3, -1, False, "pocket_tuck", 0),
+                    ("V", 8, +1, False, "simple", None),
+                    ("H", 3, -1, True, "simple", None),
                 ])
             if allow_reverse:
                 seqs.append([
@@ -2738,32 +2801,32 @@ def _curated_seed_sequences(
     elif gw == 8 and gh == 8 and tw == 6 and th == 4:
         # Square 8x8 -> 6x4 rectangle (and 8x8 -> 4x6 via transpose)
         seqs.append([
-            ("V", 1, -1, False, "simple", None),
-            ("V", 7, +1, False, "simple", None),
-            ("H", 2, -1, True, "simple", None),
-            ("H", 6, +1, True, "simple", None),
+            ("H", 2, -1, False, "simple", None),
+            ("H", 6, +1, False, "simple", None),
+            ("V", 1, -1, True, "simple", None),
+            ("V", 7, +1, True, "simple", None),
         ])
         seqs.append([
-            ("V", 1, -1, False, "simple", None),
-            ("V", 7, +1, False, "simple", None),
-            ("H", 1, -1, True, "simple", None),
-            ("H", 5, +1, True, "simple", None),
+            ("H", 1, -1, False, "simple", None),
+            ("H", 5, +1, False, "simple", None),
+            ("V", 1, -1, True, "simple", None),
+            ("V", 7, +1, True, "simple", None),
         ])
         if allow_diagonal:
             seqs.append([
+                ("H", 2, -1, False, "simple", None),
+                ("H", 6, +1, False, "simple", None),
                 ("D2", 3, -1, False, "simple", None),
                 ("D1", 5, +1, False, "simple", None),
-                ("V", 1, -1, False, "simple", None),
-                ("V", 7, +1, False, "simple", None),
-                ("H", 2, -1, True, "simple", None),
-                ("H", 6, +1, True, "simple", None),
+                ("V", 1, -1, True, "simple", None),
+                ("V", 7, +1, True, "simple", None),
             ])
             if allow_tuck:
                 seqs.append([
-                    ("H", 2, -1, False, "simple", None),
-                    ("H", 6, +1, False, "simple", None),
-                    ("V", 1, -1, True, "pocket_tuck", 0),
-                    ("V", 7, +1, True, "pocket_tuck", 0),
+                    ("D2", 2, -1, False, "simple", None),
+                    ("D1", -6, -1, False, "simple", None),
+                    ("H", 4, -1, False, "pocket_tuck", 0),
+                    ("V", 2, -1, True, "simple", None),
                 ])
             if allow_reverse:
                 seqs.append([
@@ -2795,23 +2858,7 @@ def _curated_compound_sequences(
     stw = sim_target
     sth = sim_target if sim_th is None else sim_th
 
-    if sw != sh and sw < sh:
-        return [
-            _transpose_compound_seq(seq, sh, sw)
-            for seq in _curated_compound_sequences(
-                sh,
-                sth,
-                subgrid,
-                allow_diagonal,
-                allow_tuck,
-                allow_reverse,
-                allow_compound,
-                allow_subset=allow_subset,
-                sim_h=sw,
-                sim_th=stw,
-            )
-        ]
-    if sw == sh and stw < sth:
+    if _needs_canonical_transpose(sw, sh, stw, sth):
         return [
             _transpose_compound_seq(seq, sh, sw)
             for seq in _curated_compound_sequences(
@@ -2953,6 +3000,7 @@ def _curated_compound_sequences(
                 ("D2", 10, +1, False, "simple", None, None),
                 ("V", 6, +1, False, "simple", None, None),
                 ("H", 4, +1, True, "simple", None, None),
+                ("H", 1, -1, True, "simple", None, None),
             ])
             # R-C2: Swivel + Diag + Wrap on 8x6 -> 4x3
             seqs.append([
@@ -2960,15 +3008,14 @@ def _curated_compound_sequences(
                 ("D2", 10, +1, False, "simple", None, None),
                 ("V", 6, +1, False, "simple", None, None),
                 ("H", 4, +1, True, "simple", None, None),
+                ("H", 1, -1, True, "simple", None, None),
             ])
-            # R-C3: Waterbomb + Pleat on 8x6 -> 4x3
-            if allow_subset:
-                seqs.append([
-                    ("MULTI", 0, 1, False, "waterbomb", None, {"vx1": 2, "vx2": 6, "vy1": 1, "invert_z": True}),
-                    ("H", 3, +1, True, "simple", None, None),
-                    ("H", 2, -1, True, "flap", None, {"pleat_prev": True}),
-                    ("H", 4, +1, True, "simple", None, None),
-                ])
+            # R-C3: Waterbomb Strip Collapse + Wrap on 8x6 -> 4x3
+            seqs.append([
+                ("MULTI", 0, 1, False, "waterbomb", None, {"vx1": 2, "vx2": 6, "vy1": 1, "invert_z": True}),
+                ("H", 4, +1, True, "simple", None, None),
+                ("H", 1, -1, True, "simple", None, None),
+            ])
 
     elif subgrid == 2 and sw == 16 and sh == 16 and stw == 8 and sth == 8:
         # Half-grid sequences (visual coordinates are exact multiples of 0.5!)
@@ -3088,7 +3135,7 @@ def _curated_compound_sequences(
                     ("D1", 6, +1, True, "sink", 3, None),
                     ("H", 8, -1, True, "simple", None, None),
                 ])
-                # HG-14: Half-grid Swivel (2.5, 2.5) + 2 Diagonals (Master)
+                # HG-13: Half-grid Swivel (2.5, 2.5) + 2 Diagonals (Master)
                 seqs.append([
                     ("MULTI", 0, 1, False, "swivel", None, {"vx": 5, "vy": 5, "invert_z": True}),
                     ("D1", 10, +1, False, "simple", None, None),
@@ -3097,7 +3144,7 @@ def _curated_compound_sequences(
                     ("H", 13, +1, True, "simple", None, None),
                     ("H", 5, -1, True, "simple", None, None),
                 ])
-                # HG-15: Half-grid Pocket Squash (1.5, 1.5) + 2 Diagonals (Master)
+                # HG-14: Half-grid Pocket Squash (1.5, 1.5) + 2 Diagonals (Master)
                 seqs.append([
                     ("V", 3, -1, False, "simple", None, None),
                     ("MULTI", 0, 1, False, "squash", None, {"vx": 3, "vy": 3, "invert_z": True}),
@@ -3108,7 +3155,7 @@ def _curated_compound_sequences(
                     ("H", 3, -1, True, "simple", None, None),
                 ])
                 if allow_reverse:
-                    # HG-13: Half-grid Waterbomb + Diagonal Inside-Reverse (Master)
+                    # HG-15: Half-grid Waterbomb + Diagonal Inside-Reverse (Master)
                     seqs.append([
                         ("MULTI", 0, 1, False, "waterbomb", None, {"vx1": 3, "vx2": 11, "vy1": 3, "invert_z": True}),
                         ("D2", 22, +1, True, "inside_reverse", 1, None),
@@ -3161,22 +3208,23 @@ def _curated_compound_sequences(
                 seqs.append([
                     ("V", 3, -1, False, "simple", None, None),
                     ("MULTI", 0, 1, False, "squash", None, {"vx": 3, "vy": 3, "invert_z": True}),
-                    ("D2", 20, +1, False, "simple", None, None),
                     ("V", 11, +1, False, "simple", None, None),
                     ("H", 9, +1, True, "simple", None, None),
+                    ("H", 3, -1, True, "simple", None, None),
                 ])
                 seqs.append([
                     ("MULTI", 0, 1, False, "swivel", None, {"vx": 3, "vy": 3, "invert_z": True}),
-                    ("D2", 20, +1, False, "simple", None, None),
                     ("V", 11, +1, False, "simple", None, None),
                     ("H", 9, +1, True, "simple", None, None),
+                    ("H", 3, -1, True, "simple", None, None),
                 ])
                 if allow_subset:
                     seqs.append([
                         ("MULTI", 0, 1, False, "waterbomb", None, {"vx1": 3, "vx2": 11, "vy1": 3, "invert_z": True}),
-                        ("H", 7, +1, True, "simple", None, None),
-                        ("H", 5, -1, True, "flap", None, {"pleat_prev": True}),
+                        ("H", 8, +1, True, "simple", None, None),
+                        ("H", 7, -1, True, "flap", None, {"pleat_prev": True}),
                         ("H", 9, +1, True, "simple", None, None),
+                        ("H", 3, -1, True, "simple", None, None),
                     ])
 
     return seqs
@@ -3218,12 +3266,10 @@ def _target_window_stats(
 
 def _target_guided_lines(
     state: Sequence[TriangleState],
-    grid_size: int,
     tx: int,
     ty: int,
     target_size: int,
     allow_diagonal: bool,
-    grid_h: Optional[int] = None,
     target_h: Optional[int] = None,
 ) -> List[Tuple[str, int, int]]:
     tw = target_size
@@ -3374,11 +3420,14 @@ def _target_guided_beam_search(
     found_designs: List[PuzzleDesign] = []
     evals = 0
     min_steps = int(DIFFICULTY_PRESETS[difficulty]["min_steps"])
-    found_cap = 12 if difficulty in ("hard", "expert", "master") else 8
+    found_cap = 8
+    target_slots = 4 * sim_tw * sim_th_eff
 
     for tx, ty in windows:
         if evals >= max_evals or len(found_designs) >= found_cap:
             break
+        tx0, tx1 = 4 * tx, 4 * (tx + sim_tw)
+        ty0, ty1 = 4 * ty, 4 * (ty + sim_th_eff)
         beam: List[_BeamNode] = [_BeamNode(0.0, init_state, [])]
 
         for step in range(1, max_steps + 1):
@@ -3395,19 +3444,22 @@ def _target_guided_beam_search(
                 hist = node.history
                 lines = _target_guided_lines(
                     cur_state,
-                    sim_w,
                     tx,
                     ty,
                     sim_tw,
                     allow_diag and rem >= 1,
-                    grid_h=sim_h_eff,
                     target_h=sim_th_eff,
                 )
                 b_lines = lines[:4]
                 rest = lines[4:]
                 rng.shuffle(rest)
                 pick_lines = b_lines + rest[:8]
-                unique_zs = sorted({ts.z for ts in cur_state})
+                cur_zs = [ts.z for ts in cur_state]
+                z_min = min(cur_zs)
+                z_max = max(cur_zs)
+                span_std = (z_max - z_min) + 2
+                span_sink = (z_max - z_min) + 4
+                unique_zs = sorted(set(cur_zs))
 
                 for li, (kind, param, ms) in enumerate(pick_lines):
                     if evals >= max_evals or len(found_designs) >= found_cap:
@@ -3447,10 +3499,11 @@ def _target_guided_beam_search(
                         or (kind == "H" and ty < param < ty + sim_th_eff)
                     )
                     if allow_sub and step >= 2 and subgrid == 1 and (li < 5 or (is_interior_ortho and li < 10)):
+                        cands_by_val = _compute_subset_flap_candidates_for_valleys(
+                            topo, cur_state, kind, param, ms, (True, False), include_subset=True
+                        )
                         for val in (True, False):
-                            for is_sub, mtup in compute_subset_flap_candidates(
-                                topo, cur_state, kind, param, ms, val, include_subset=True
-                            ):
+                            for is_sub, mtup in cands_by_val[val]:
                                 if is_sub:
                                     mset = set(mtup)
                                     moves.append((True, mtup, mset, val, "flap", None))
@@ -3461,20 +3514,133 @@ def _target_guided_beam_search(
                                         for tz in (vt if val else mt):
                                             moves.append((True, mtup, mset, val, "pocket_tuck", tz))
 
+                    geom_cache: Dict[
+                        Tuple[int, ...],
+                        List[Any],
+                    ] = {}
+
+                    def _get_geom(mtup_c: Tuple[int, ...], mset_c: Set[int]) -> List[Any]:
+                        cached = geom_cache.get(mtup_c)
+                        if cached is not None:
+                            return cached
+                        pos4_list: List[Tuple[int, int]] = []
+                        nz_list: List[int] = []
+                        outside_slots: Set[Tuple[int, int]] = set()
+                        in_slots: List[Tuple[int, Tuple[int, int], int, bool]] = []
+                        covered_in: Set[Tuple[int, int]] = set()
+                        for ts in cur_state:
+                            tid = ts.tri_id
+                            if tid in mset_c:
+                                px, py = reflect_4x(kind, param, ts.pos_4x[0], ts.pos_4x[1])
+                                nz = -ts.nz
+                            else:
+                                px, py = ts.pos_4x
+                                nz = ts.nz
+                            pos = (px, py)
+                            pos4_list.append(pos)
+                            nz_list.append(nz)
+                            if tx0 <= px < tx1 and ty0 <= py < ty1:
+                                covered_in.add(pos)
+                                in_slots.append((tid, pos, nz, pos != init_pos[tid]))
+                            else:
+                                outside_slots.add(pos)
+                        entry: List[Any] = [
+                            pos4_list,
+                            nz_list,
+                            len(outside_slots),
+                            target_slots - len(covered_in),
+                            in_slots,
+                            None,
+                        ]
+                        geom_cache[mtup_c] = entry
+                        return entry
+
                     for is_sub, mtup, mset, val, ftype, tz in moves:
                         if evals >= max_evals or len(found_designs) >= found_cap:
                             break
                         evals += 1
-                        nxt = apply_fold_to_subset(
-                            cur_state, mtup, kind, param, val, fold_type=ftype, tuck_after_z=tz
-                        )
-                        out, unc, bt, bb, mtop = _target_window_stats(
-                            nxt, tx, ty, sim_tw, init_pos, target_h=sim_th_eff
-                        )
+                        geom = _get_geom(mtup, mset)
+                        pos4_list, nz_list, out, unc, in_slots, verts_cache = geom
                         if unc > 0 and rem <= 1:
                             continue
-                        if rem == 0 and (out > 0 or unc > 0 or bt > 0 or bb > 0):
+                        if rem == 0 and (out > 0 or unc > 0):
                             continue
+
+                        if ftype == "sink" and tz is not None:
+                            span = span_sink
+                            below_count = (tz - z_min) + 1
+                            base_sink = tz * span
+                            z_scaled = [
+                                (
+                                    base_sink
+                                    + (1 + (tz - z) if z <= tz else 1 + below_count + (z_max - z))
+                                )
+                                if idx_t in mset
+                                else z * span
+                                for idx_t, z in enumerate(cur_zs)
+                            ]
+                        elif tz is None:
+                            span = span_std
+                            base_m = (2 * z_max + 1) if val else (2 * z_min - 1)
+                            z_scaled = [
+                                ((base_m - z) * span) if idx_t in mset else (z * span)
+                                for idx_t, z in enumerate(cur_zs)
+                            ]
+                        elif ftype == "inside_reverse":
+                            span = span_std
+                            base_rev = tz * span + 1 - z_min
+                            z_scaled = [
+                                (base_rev + z) if idx_t in mset else (z * span)
+                                for idx_t, z in enumerate(cur_zs)
+                            ]
+                        else:
+                            span = span_std
+                            base_pt = tz * span + 1 + z_max
+                            z_scaled = [
+                                (base_pt - z) if idx_t in mset else (z * span)
+                                for idx_t, z in enumerate(cur_zs)
+                            ]
+
+                        in_top: Dict[Tuple[int, int], Tuple[int, int, bool]] = {}
+                        in_bot: Dict[Tuple[int, int], Tuple[int, int]] = {}
+                        for tid_s, pos_s, nz_s, moved_s in in_slots:
+                            zv = z_scaled[tid_s]
+                            cur_top = in_top.get(pos_s)
+                            if cur_top is None or zv > cur_top[0]:
+                                in_top[pos_s] = (zv, nz_s, moved_s)
+                            cur_bot = in_bot.get(pos_s)
+                            if cur_bot is None or zv < cur_bot[0]:
+                                in_bot[pos_s] = (zv, nz_s)
+
+                        bt = sum(1 for _, nz_t, _ in in_top.values() if nz_t != 1)
+                        bb = sum(1 for _, nz_b in in_bot.values() if nz_b != -1)
+                        if rem == 0 and (bt > 0 or bb > 0):
+                            continue
+                        mtop = sum(1 for _, _, mv in in_top.values() if mv)
+
+                        if verts_cache is None:
+                            verts_cache = [
+                                (
+                                    reflect_2x(kind, param, ts.verts_2x[0][0], ts.verts_2x[0][1]),
+                                    reflect_2x(kind, param, ts.verts_2x[1][0], ts.verts_2x[1][1]),
+                                    reflect_2x(kind, param, ts.verts_2x[2][0], ts.verts_2x[2][1]),
+                                )
+                                if ts.tri_id in mset
+                                else ts.verts_2x
+                                for ts in cur_state
+                            ]
+                            geom[5] = verts_cache
+                        z_rank = {zv: idx for idx, zv in enumerate(sorted(set(z_scaled)))}
+                        nxt = [
+                            TriangleState(
+                                tid_n,
+                                verts_cache[tid_n],
+                                pos4_list[tid_n],
+                                z_rank[z_scaled[tid_n]],
+                                nz_list[tid_n],
+                            )
+                            for tid_n in range(len(cur_state))
+                        ]
 
                         nhist = hist + [_BeamStep(kind, param, ms, val, is_sub, ftype, tz, mtup)]
                         if out == 0 and unc == 0 and bt == 0 and bb == 0 and len(nhist) >= min_steps:
@@ -3590,69 +3756,50 @@ def _target_guided_beam_search(
 
             raw_next.sort(key=lambda item: item.cost)
             beam = []
+            accepted_idxs: Set[int] = set()
+            rejected_idxs: Set[int] = set()
+
+            def _try_accept(idx_c: int, cand: _RawCandidate) -> bool:
+                if idx_c in accepted_idxs or idx_c in rejected_idxs or cand.state_key in seen_states:
+                    return False
+                if cand.needs_check and not _verify_step(
+                    topo,
+                    cand.prev_state,
+                    cand.next_state,
+                    cand.moved_set,
+                    cand.fold_type,
+                    cand.tuck_after_z,
+                    cand.valley,
+                ):
+                    rejected_idxs.add(idx_c)
+                    return False
+                seen_states.add(cand.state_key)
+                accepted_idxs.add(idx_c)
+                beam.append(_BeamNode(cand.cost, cand.next_state, cand.history))
+                return True
+
             if difficulty in ("hard", "expert", "master"):
                 div_quota = max(2, beam_width // 2)
                 seen_fsets: Set[FrozenSet[str]] = set()
-                accepted_idxs: Set[int] = set()
-                rejected_idxs: Set[int] = set()
-                for idx_c, cand in enumerate(raw_next):
+                scan_limit = min(len(raw_next), beam_width * 4)
+                for idx_c in range(scan_limit):
                     if len(beam) >= div_quota:
                         break
+                    cand = raw_next[idx_c]
                     fset = frozenset(b.fold_type for b in cand.history)
-                    if fset == frozenset(("simple",)) or fset in seen_fsets:
+                    if fset == _SIMPLE_ONLY_FOLD_TYPES or fset in seen_fsets:
                         continue
-                    if cand.state_key in seen_states:
-                        continue
-                    if cand.needs_check and not _verify_step(
-                        topo,
-                        cand.prev_state,
-                        cand.next_state,
-                        cand.moved_set,
-                        cand.fold_type,
-                        cand.tuck_after_z,
-                        cand.valley,
-                    ):
-                        rejected_idxs.add(idx_c)
-                        continue
-                    seen_fsets.add(fset)
-                    seen_states.add(cand.state_key)
-                    accepted_idxs.add(idx_c)
-                    beam.append(_BeamNode(cand.cost, cand.next_state, cand.history))
+                    if _try_accept(idx_c, cand):
+                        seen_fsets.add(fset)
                 for idx_c, cand in enumerate(raw_next):
                     if len(beam) >= beam_width:
                         break
-                    if idx_c in accepted_idxs or idx_c in rejected_idxs or cand.state_key in seen_states:
-                        continue
-                    if cand.needs_check and not _verify_step(
-                        topo,
-                        cand.prev_state,
-                        cand.next_state,
-                        cand.moved_set,
-                        cand.fold_type,
-                        cand.tuck_after_z,
-                        cand.valley,
-                    ):
-                        continue
-                    seen_states.add(cand.state_key)
-                    beam.append(_BeamNode(cand.cost, cand.next_state, cand.history))
+                    _try_accept(idx_c, cand)
             else:
-                for cand in raw_next:
-                    if cand.needs_check and not _verify_step(
-                        topo,
-                        cand.prev_state,
-                        cand.next_state,
-                        cand.moved_set,
-                        cand.fold_type,
-                        cand.tuck_after_z,
-                        cand.valley,
-                    ):
-                        continue
-                    if cand.state_key in seen_states:
-                        continue
-                    seen_states.add(cand.state_key)
-                    beam.append(_BeamNode(cand.cost, cand.next_state, cand.history))
+                for idx_c, cand in enumerate(raw_next):
                     if len(beam) >= beam_width:
                         break
+                    _try_accept(idx_c, cand)
             if not beam:
                 break
 
@@ -3918,7 +4065,6 @@ def _transform_cp_collapse_step_d4(
     orig_g: Tuple[bool, bool, bool],
     t_map: Sequence[int],
     inv_t_map: Sequence[int],
-    sim_grid: int,
     sub: int,
     old_topo: Optional[SheetTopology] = None,
 ) -> Tuple[FoldStep, List[TriangleState], Tuple[bool, bool, bool]]:
@@ -3943,6 +4089,8 @@ def _transform_cp_collapse_step_d4(
     raw_root = cp.get("root_tri", 0)
     orig_root = int(raw_root) if isinstance(raw_root, int) else 0
     cp_name = str(cp.get("cp_name", "CP Collapse"))
+    raw_tmpl = cp.get("cp_template")
+    cp_template = str(raw_tmpl) if raw_tmpl else None
 
     edge_lookup = {
         (min(a, b), max(a, b)): eid
@@ -4019,6 +4167,7 @@ def _transform_cp_collapse_step_d4(
             cp_name,
             step_index=step.step_index,
             subgrid=sub,
+            cp_template=cp_template,
         ),
         nxt_state,
         cur_space_d4,
@@ -4165,7 +4314,6 @@ def transform_design_d4(
                 orig_g,
                 t_map,
                 inv_t_map,
-                new_sim_w,
                 sub,
                 old_topo=old_topo,
             )
@@ -4244,7 +4392,12 @@ def optimize_design_orientation_for_image(
     base_image: PILImage.Image,
     crop_box: Optional[Tuple[float, float, float]] = None,
 ) -> PuzzleDesign:
-    """Pick the D4 (or D2 when rectangular) orientation aligning cuts/fragments with image detail."""
+    """Pick the D4 (or D2 when rectangular) orientation aligning cuts/fragments with image detail.
+
+    Retains pre-transform deductive/adversarial metrics for speed since rigid D4/D2
+    symmetries preserve puzzle structure; call `transform_design_d4(..., recompute_metrics=True)`
+    if orientation-specific tie-break recomputation is needed.
+    """
     from PIL import Image
 
     rgb = base_image.convert("RGB")
@@ -4364,7 +4517,7 @@ def optimize_design_orientation_for_image(
 
     if best_g == (False, False, False):
         return design
-    return transform_design_d4(design, *best_g, recompute_metrics=True)
+    return transform_design_d4(design, *best_g, recompute_metrics=False)
 
 
 def generate_puzzle(
@@ -4438,10 +4591,10 @@ def generate_puzzle(
         raise ValueError(
             f"Invalid dimensions {gw}x{gh} -> {tw}x{th} (need 4<=W,H, 2<=tw<=W, 2<=th<=H, and target strictly smaller than sheet)."
         )
-    if gw * gh < 2 * tw * th:
+    if gw < 2 * tw and gh < 2 * th:
         raise ValueError(
-            f"Single-sided folding puzzles require unfolded area >= 2 * target area "
-            f"(got {gw}*{gh}={gw*gh} < 2*{tw}*{th}={2*tw*th})."
+            f"Single-sided folding puzzles require at least one sheet dimension to be at least "
+            f"twice the target dimension (W >= 2*tw or H >= 2*th; got {gw}x{gh} -> {tw}x{th})."
         )
 
     if seed is None:
@@ -4495,7 +4648,27 @@ def generate_puzzle(
             )
         )
 
+        has_adv_curated = any(not all(st[4] == "simple" for st in s) for s in raw_seqs)
+        skip_simple_curated = (
+            difficulty in ("hard", "expert", "master")
+            and (use_subset or use_tuck or use_rev or use_comp)
+            and has_adv_curated
+        )
+        skip_sub1_non_comp_curated = (
+            difficulty == "master"
+            and sub == 1
+            and use_comp
+            and len(subgrids_to_run) > 1
+            and any(c.subgrid > 1 and c.metrics.compound_folds > 0 for c in candidates)
+        )
         for base_seq in raw_seqs:
+            tr = rng.choice([False, True]) if is_square else False
+            fx = rng.choice([False, True])
+            fy = rng.choice([False, True])
+            if skip_simple_curated and all(st[4] == "simple" for st in base_seq):
+                continue
+            if skip_sub1_non_comp_curated and all(st[4] not in _COMPOUND_FOLD_TYPES for st in base_seq):
+                continue
             design = _run_curated_sequence(
                 topo,
                 init_state,
@@ -4505,9 +4678,9 @@ def generate_puzzle(
                 subgrid=sub,
                 difficulty=difficulty,
                 seed=seed,
-                transpose=(rng.choice([False, True]) if is_square else False),
-                flip_x=rng.choice([False, True]),
-                flip_y=rng.choice([False, True]),
+                transpose=tr,
+                flip_x=fx,
+                flip_y=fy,
                 vis_h=gh,
                 vis_th=th,
             )
@@ -4518,7 +4691,8 @@ def generate_puzzle(
                     candidates.append(design)
 
         max_sim = max(sim_w, sim_h)
-        if max_sim <= MAX_GRID_SIZE:
+        sub_curated_count = sum(1 for c in candidates if c.subgrid == sub)
+        if max_sim <= MAX_GRID_SIZE and not (sub > 1 and sub_curated_count >= 4):
             eval_budget = (
                 400
                 if len(subgrids_to_run) > 1
@@ -4588,7 +4762,10 @@ def generate_puzzle(
     if enable_adversarial_scoring:
         top_tier = _rerank_candidates_adversarially(candidates, difficulty, seed=seed)
     else:
-        top_tier = [c for c in candidates if c.metrics.score >= candidates[0].metrics.score - 14.0]
+        from .difficulty import ADVERSARIAL_PRESETS
+
+        fallback_band = float(ADVERSARIAL_PRESETS[difficulty]["final_score_band"])
+        top_tier = [c for c in candidates if c.metrics.score >= candidates[0].metrics.score - fallback_band]
         top_tier = _balance_cp_top_tier(top_tier)
 
     chosen = top_tier[seed % len(top_tier)]
@@ -4616,68 +4793,60 @@ def _candidate_sort_key(d: PuzzleDesign, use_final: bool = False) -> Tuple[objec
     )
 
 
-def _candidate_technique_tag(cand: PuzzleDesign) -> str:
-    for st in cand.steps:
-        if st.fold_type == "cp_collapse":
-            is_cyc = bool(st.compound_params and st.compound_params.get("is_cyclic"))
-            return "cp_cyclic" if is_cyc else "cp_acyclic"
-    for st in cand.steps:
-        if st.fold_type in ("squash", "swivel", "waterbomb", "sink", "twist"):
-            return f"{st.fold_type}_pleat" if cand.metrics.subset_folds > 0 else st.fold_type
-    if cand.metrics.inside_reverses > 0:
-        return "inside_reverse"
-    if cand.metrics.pocket_tucks > 0:
-        return "pocket_tuck"
-    if cand.metrics.subset_folds > 0:
-        return "flap"
-    return "simple"
-
-
 def _candidate_motif_family(cand: PuzzleDesign) -> str:
     """D4-invariant structural motif key distinguishing distinct fold families/CP molecules."""
     for st in cand.steps:
         if st.fold_type == "cp_collapse":
-            is_cyc = bool(st.compound_params and st.compound_params.get("is_cyclic"))
-            cp_name = str((st.compound_params or {}).get("cp_name") or "").strip()
+            cp_p = st.compound_params or {}
+            is_cyc = bool(cp_p.get("is_cyclic"))
+            tmpl = str(cp_p.get("cp_template") or cp_p.get("cp_name") or "").strip()
             kind_tag = "cp_cyclic" if is_cyc else "cp_acyclic"
-            return f"sub{cand.subgrid}:{kind_tag}:{cp_name}" if cp_name else f"sub{cand.subgrid}:{kind_tag}"
+            return f"sub{cand.subgrid}:{kind_tag}:{tmpl}" if tmpl else f"sub{cand.subgrid}:{kind_tag}"
+
+    comp_tags_set: Set[str] = set()
     for st in cand.steps:
-        if st.fold_type in ("squash", "swivel", "waterbomb", "sink", "twist"):
-            parts: List[str] = [st.fold_type]
+        if st.fold_type in _COMPOUND_FOLD_TYPES:
             if (
                 st.fold_type == "waterbomb"
                 and st.compound_params
                 and st.compound_params.get("vy2") is not None
             ):
-                parts.append("dbl")
-            elif st.fold_type == "sink" and cand.metrics.diagonal_folds >= 3:
-                parts.append("diag")
-            elif st.fold_type in ("squash", "swivel") and cand.metrics.diagonal_folds >= 3:
-                parts.append("2d")
-            if cand.metrics.subset_folds > 0:
-                parts.append("pleat")
-            if cand.metrics.inside_reverses > 0:
-                parts.append("rev")
-            if cand.metrics.pocket_tucks > 0:
-                parts.append("tuck")
-            return f"sub{cand.subgrid}:{'_'.join(parts)}"
-    if cand.metrics.inside_reverses > 0 or cand.metrics.pocket_tucks > 0 or cand.metrics.subset_folds > 0:
-        parts = []
-        if cand.metrics.pocket_tucks > 0:
-            parts.append("tuck")
+                comp_tags_set.add("waterbomb_dbl")
+            else:
+                comp_tags_set.add(st.fold_type)
+    if comp_tags_set:
+        comp_tags = sorted(comp_tags_set)
+        comp_parts: List[str] = ["+".join(comp_tags)]
+        plain_diags = sum(1 for st in cand.steps if st.kind in ("D1", "D2") and st.fold_type == "simple")
+        if comp_tags == ["sink"] and plain_diags >= 1:
+            comp_parts.append("diag")
+        elif len(comp_tags) == 1 and comp_tags[0] in ("squash", "swivel") and plain_diags >= 2:
+            comp_parts.append("2d")
+        if cand.metrics.subset_folds > 0:
+            comp_parts.append("pleat")
         if cand.metrics.inside_reverses > 0:
-            parts.append(f"rev{min(cand.metrics.inside_reverses, 2)}")
+            comp_parts.append("rev")
+        if cand.metrics.pocket_tucks > 0:
+            comp_parts.append("tuck")
+        return f"sub{cand.subgrid}:{'_'.join(comp_parts)}"
+
+    if cand.metrics.inside_reverses > 0 or cand.metrics.pocket_tucks > 0 or cand.metrics.subset_folds > 0:
+        adv_parts: List[str] = []
+        if cand.metrics.pocket_tucks > 0:
+            adv_parts.append("tuck")
+        if cand.metrics.inside_reverses > 0:
+            adv_parts.append(f"rev{min(cand.metrics.inside_reverses, 2)}")
         if cand.metrics.subset_folds > 0:
             flap_axes = {st.kind for st in cand.steps if st.fold_type == "flap"}
             if "V" in flap_axes and "H" in flap_axes:
-                parts.append("cross")
+                adv_parts.append("cross")
             elif cand.metrics.subset_folds >= 2:
-                parts.append("zpleat")
+                adv_parts.append("zpleat")
             else:
-                parts.append("flap1")
+                adv_parts.append("flap1")
         diag_kinds = len({st.kind for st in cand.steps if st.kind in ("D1", "D2")})
-        parts.append(f"d{min(cand.metrics.diagonal_folds, 4)}k{diag_kinds}")
-        return f"sub{cand.subgrid}:{'_'.join(parts)}"
+        adv_parts.append(f"d{min(cand.metrics.diagonal_folds, 4)}k{diag_kinds}")
+        return f"sub{cand.subgrid}:{'_'.join(adv_parts)}"
     return f"sub{cand.subgrid}:simple:d{min(cand.metrics.diagonal_folds, 4)}:s{len(cand.steps)}"
 
 
@@ -4688,18 +4857,23 @@ def _select_adversarial_pool(
     seed: Optional[int] = None,
 ) -> List[PuzzleDesign]:
     """Select a motif-diverse candidate pool within the top structural score band."""
+    if not candidates:
+        return []
+    ordered = sorted(candidates, key=lambda d: _candidate_sort_key(d, use_final=False), reverse=True)
     pool_limit = int(preset_cfg["pool_limit"])
-    capture_band = max(18.0, float(preset_cfg["score_band"]))
+    capture_band = float(preset_cfg["pool_capture_band"])
     cp_target = int(preset_cfg.get("cp_target", 0))
-    top_raw = candidates[0].metrics.score
+    raw_max_sub2 = preset_cfg.get("max_subgrid2_eval")
+    max_sub2 = int(raw_max_sub2) if raw_max_sub2 is not None else None
+    top_raw = ordered[0].metrics.score
 
-    band_cands = [c for c in candidates if c.metrics.score >= top_raw - capture_band]
+    band_cands = [c for c in ordered if c.metrics.score >= top_raw - capture_band]
+    require_adv = difficulty in ("hard", "expert", "master")
     n_band_families = len({_candidate_motif_family(c) for c in band_cands})
-    if len(band_cands) < pool_limit or n_band_families < pool_limit:
-        wide_cut = top_raw - max(36.0, capture_band * 2.0)
-        require_adv = difficulty in ("hard", "expert", "master")
+    if len(band_cands) < pool_limit or (require_adv and n_band_families < pool_limit):
+        wide_cut = top_raw - max(_POOL_WIDE_BAND_FLOOR, capture_band * 2.0)
         band_set = {id(c) for c in band_cands}
-        for c in candidates:
+        for c in ordered:
             if c.metrics.score < wide_cut:
                 break
             if id(c) in band_set:
@@ -4710,6 +4884,7 @@ def _select_adversarial_pool(
                 + c.metrics.inside_reverses
                 + c.metrics.compound_folds
                 + c.metrics.cp_collapses
+                + c.metrics.half_grid_folds
             ) == 0:
                 continue
             band_cands.append(c)
@@ -4734,11 +4909,15 @@ def _select_adversarial_pool(
             return list(group)
         top_g = group[0].metrics.score
         near = [c for c in group if c.metrics.score >= top_g - elig_band]
-        elig = near if len(near) >= quota else group
-        k = max(0, min(keep_top, quota, len(elig)))
-        picked = list(elig[:k])
-        tail = elig[k:]
-        need = quota - k
+        if len(near) < quota:
+            picked = list(near)
+            tail = group[len(near) :]
+            need = quota - len(near)
+        else:
+            k = max(0, min(keep_top, quota, len(near)))
+            picked = list(near[:k])
+            tail = near[k:]
+            need = quota - k
         if need > 0 and tail:
             offset = (seed % len(tail)) if seed is not None else 0
             rotated = tail[offset:] + tail[:offset]
@@ -4746,12 +4925,11 @@ def _select_adversarial_pool(
         return picked
 
     eval_pool: List[PuzzleDesign] = []
-    seen_fams: Set[str] = set()
     seen_cands: Set[int] = set()
 
     if cp_target > 0:
         cp_band_cands = [
-            c for c in candidates if c.metrics.cp_collapses > 0 and c.metrics.score >= top_raw - 26.0
+            c for c in ordered if c.metrics.cp_collapses > 0 and c.metrics.score >= top_raw - _POOL_CP_BAND
         ]
         if not cp_band_cands:
             cp_band_cands = [c for c in band_cands if c.metrics.cp_collapses > 0]
@@ -4762,38 +4940,76 @@ def _select_adversarial_pool(
         if difficulty == "master" and cp_sub2 and cp_sub1:
             sub2_quota = min(len(cp_sub2), max(1, cp_quota // 2))
             sub1_quota = min(len(cp_sub1), cp_quota - sub2_quota)
+            if sub2_quota + sub1_quota < cp_quota:
+                sub2_quota = min(len(cp_sub2), cp_quota - sub1_quota)
             chosen_cp = _pick_rotated(
-                cp_sub2, sub2_quota, keep_top=1, elig_band=12.0
-            ) + _pick_rotated(cp_sub1, sub1_quota, keep_top=0, elig_band=5.0)
+                cp_sub2,
+                sub2_quota,
+                keep_top=(0 if sub2_quota == 1 else 1),
+                elig_band=_POOL_CP_ELIG_BAND,
+            ) + _pick_rotated(
+                cp_sub1,
+                sub1_quota,
+                keep_top=0,
+                elig_band=_POOL_CP_SUB1_ELIG_BAND,
+            )
         else:
-            chosen_cp = _pick_rotated(unique_cp, cp_quota, keep_top=1, elig_band=12.0)
+            chosen_cp = _pick_rotated(
+                unique_cp,
+                cp_quota,
+                keep_top=(0 if cp_quota == 1 else 1),
+                elig_band=_POOL_CP_ELIG_BAND,
+            )
         for c in chosen_cp:
             if len(eval_pool) >= pool_limit:
                 break
             eval_pool.append(c)
-            seen_fams.add(_candidate_motif_family(c))
             seen_cands.add(id(c))
 
     non_cp_raw = [c for c in band_cands if id(c) not in seen_cands and c.metrics.cp_collapses == 0]
-    unique_non_cp = [c for c in _dedup_families(non_cp_raw) if _candidate_motif_family(c) not in seen_fams]
+    unique_non_cp = _dedup_families(non_cp_raw)
     rem_slots = pool_limit - len(eval_pool)
     if rem_slots > 0 and unique_non_cp:
-        for c in _pick_rotated(unique_non_cp, rem_slots, keep_top=1, elig_band=max(18.0, capture_band)):
+        non_cp_elig = max(18.0, capture_band)
+        if max_sub2 is not None:
+            non_cp_sub2 = [c for c in unique_non_cp if c.subgrid > 1]
+            non_cp_sub1 = [c for c in unique_non_cp if c.subgrid == 1]
+            sub2_room = max(0, max_sub2 - sum(1 for c in eval_pool if c.subgrid > 1))
+            take_sub2 = min(len(non_cp_sub2), sub2_room, rem_slots)
+            take_sub1 = min(len(non_cp_sub1), rem_slots - take_sub2)
+            if take_sub2 + take_sub1 < rem_slots:
+                take_sub2 = min(len(non_cp_sub2), rem_slots - take_sub1)
+            picked_non_cp = _pick_rotated(
+                non_cp_sub2, take_sub2, keep_top=1, elig_band=non_cp_elig
+            ) + _pick_rotated(
+                non_cp_sub1, take_sub1, keep_top=1, elig_band=non_cp_elig
+            )
+            picked_non_cp.sort(key=lambda d: _candidate_sort_key(d, use_final=False), reverse=True)
+        else:
+            picked_non_cp = _pick_rotated(unique_non_cp, rem_slots, keep_top=1, elig_band=non_cp_elig)
+        for c in picked_non_cp:
             eval_pool.append(c)
-            seen_fams.add(_candidate_motif_family(c))
             seen_cands.add(id(c))
 
     if len(eval_pool) < pool_limit:
-        for c in band_cands:
-            if id(c) in seen_cands:
-                continue
-            fam = _candidate_motif_family(c)
-            if fam not in seen_fams:
-                seen_fams.add(fam)
-                eval_pool.append(c)
-                seen_cands.add(id(c))
+        rem_non_cp = [c for c in band_cands if id(c) not in seen_cands and c.metrics.cp_collapses == 0]
+        if max_sub2 is not None and any(c.subgrid == 1 for c in rem_non_cp):
+            sub2_used = sum(1 for c in eval_pool if c.subgrid > 1)
+            for c in rem_non_cp:
                 if len(eval_pool) >= pool_limit:
                     break
+                if c.subgrid > 1 and sub2_used >= max_sub2:
+                    continue
+                eval_pool.append(c)
+                seen_cands.add(id(c))
+                if c.subgrid > 1:
+                    sub2_used += 1
+        for c in rem_non_cp:
+            if len(eval_pool) >= pool_limit:
+                break
+            if id(c) not in seen_cands:
+                eval_pool.append(c)
+                seen_cands.add(id(c))
 
     if len(eval_pool) < pool_limit:
         for c in band_cands:
@@ -4803,7 +5019,7 @@ def _select_adversarial_pool(
                 if len(eval_pool) >= pool_limit:
                     break
 
-    return eval_pool or [candidates[0]]
+    return eval_pool or [ordered[0]]
 
 
 def _rerank_candidates_adversarially(
@@ -4811,9 +5027,17 @@ def _rerank_candidates_adversarially(
     difficulty: str,
     seed: Optional[int] = None,
 ) -> List[PuzzleDesign]:
-    """Score top candidates with the uniform blind solver and filter simple shortcuts."""
+    """Score the diverse `eval_pool` with the uniform blind solver and build `top_tier`.
+
+    Applies honest-first filtering (dropping simple-shortcut candidates on hard/expert/master
+    when honest alternatives exist), enforces the Master deductive floor (`MASTER_MIN_DEDUCTIVE_SCORE`
+    when qualifying candidates exist), slices within `final_score_band`, deduplicates motif families
+    on hard/expert/master so repeated variants cannot dominate seed selection, and interleaves
+    CP collapses with multi-step designs without discarding unique CP motifs.
+    """
     from .difficulty import (
         ADVERSARIAL_PRESETS,
+        MASTER_MIN_DEDUCTIVE_SCORE,
         adversarial_rerank_adjustment,
         evaluate_deductive_difficulty,
     )
@@ -4852,10 +5076,11 @@ def _rerank_candidates_adversarially(
         if honest:
             ranked = honest
     if difficulty == "master":
-        master_grade = [c for c in ranked if (c.metrics.deductive_score or 0.0) >= 80.0]
+        min_ded = float(cfg.get("min_deductive_score", MASTER_MIN_DEDUCTIVE_SCORE))
+        master_grade = [c for c in ranked if (c.metrics.deductive_score or 0.0) >= min_ded]
         if master_grade:
             ranked = master_grade
-    score_band = float(cfg["score_band"])
+    score_band = float(cfg["final_score_band"])
     top_band = [
         c for c in ranked if c.metrics.final_score >= ranked[0].metrics.final_score - score_band
     ]
@@ -4869,22 +5094,24 @@ def _rerank_candidates_adversarially(
                 dedup_band.append(c)
         if dedup_band:
             top_band = dedup_band
-    return _balance_cp_top_tier(top_band)
+    return _balance_cp_top_tier(top_band, cap_cp=(difficulty not in ("hard", "expert", "master")))
 
 
-def _balance_cp_top_tier(top_tier: List[PuzzleDesign]) -> List[PuzzleDesign]:
-    """Keep 1-step CP collapses balanced with multi-step designs in `top_tier`."""
+def _balance_cp_top_tier(top_tier: List[PuzzleDesign], *, cap_cp: bool = True) -> List[PuzzleDesign]:
+    """Interleave 1-step CP collapses with multi-step designs in `top_tier`."""
     cp_cands = [c for c in top_tier if c.metrics.cp_collapses > 0]
     non_cp = [c for c in top_tier if c.metrics.cp_collapses == 0]
     if not cp_cands or not non_cp:
         return top_tier
-    capped_cp = cp_cands[: len(non_cp)]
+    kept_cp = cp_cands[: len(non_cp)] if cap_cp else cp_cands
     cp_first = top_tier[0].metrics.cp_collapses > 0
     merged: List[PuzzleDesign] = []
-    for a, b in zip(capped_cp, non_cp):
+    for a, b in zip(kept_cp, non_cp):
         merged.extend((a, b) if cp_first else (b, a))
-    if len(non_cp) > len(capped_cp):
-        merged.extend(non_cp[len(capped_cp) :])
+    if len(kept_cp) > len(non_cp):
+        merged.extend(kept_cp[len(non_cp) :])
+    elif len(non_cp) > len(kept_cp):
+        merged.extend(non_cp[len(kept_cp) :])
     return merged
 
 
@@ -4912,10 +5139,10 @@ def _deterministic_fallback_puzzle(
 
     trials: List[Tuple[int, int, bool, bool, bool]] = []
     if lo_trim_x <= hi_trim_x and lo_trim_y <= hi_trim_y:
-        hf = rng.choice([False, True])
-        fv = rng.choice([False, True])
         lt_r = rng.randint(lo_trim_x, hi_trim_x)
         tt_r = rng.randint(lo_trim_y, hi_trim_y)
+        hf = rng.choice([False, True])
+        fv = rng.choice([False, True])
         if margin_x > 0 and margin_y > 0:
             vv_r = (not fv) if hf else fv
             hv_r = fv if hf else (not fv)
@@ -4924,9 +5151,9 @@ def _deterministic_fallback_puzzle(
         trials.append((lt_r, tt_r, hf, vv_r, hv_r))
 
     trials.extend([
-        (margin_x // 2, margin_y // 2, False, False, False),
         (margin_x // 2, margin_y // 2, False, False, True),
         (margin_x // 2, margin_y // 2, True, True, False),
+        (margin_x // 2, margin_y // 2, False, False, False),
         (margin_x // 2, margin_y // 2, True, False, False),
         (min(margin_x, hi_trim_x), min(margin_y, hi_trim_y), False, False, False),
     ])
@@ -5041,7 +5268,7 @@ def _deterministic_fallback_puzzle(
 
     raise RuntimeError(
         f"Could not construct valid single-sided folding puzzle for {gw}x{gh} -> {tw}x{th} "
-        f"(note: single-sided folding puzzles require unfolded area >= 2 * target area, i.e. W*H >= 2*tw*th)."
+        f"(note: single-sided folding puzzles require W >= 2*tw or H >= 2*th)."
     )
 
 

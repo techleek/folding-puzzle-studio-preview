@@ -141,7 +141,7 @@
           </label>
           <label class="check-row" for="chk-half-grid">
             <input id="chk-half-grid" type="checkbox" />
-            <span>Allow half-grid creases (0.5× between grid lines; grids ≤ 8)</span>
+            <span>Allow half-grid creases (0.5× between grid lines; max dimension ≤ 8)</span>
           </label>
           <label class="check-row" for="chk-adversarial">
             <input id="chk-adversarial" type="checkbox" checked />
@@ -303,7 +303,7 @@
               <h2 class="inspector-title">Target Folded Goal</h2>
               <div class="goal-preview-pair">
                 <div class="goal-card">
-                  <img id="img-goal-front" alt="Target 4x4 front side" />
+                  <img id="img-goal-front" alt="Target folded front side" />
                   <span><strong>Front:</strong> Complete picture</span>
                 </div>
                 <div class="goal-card">
@@ -316,11 +316,11 @@
               <ul class="legend-list">
                 <li>
                   <span class="legend-swatch" style="background: #e28743"></span>
-                  <strong>Picture islands</strong> fold to face outward on the front 4×4 square.
+                  <strong>Picture islands</strong> fold to face outward on the front <span id="lbl-legend-front-target">4×4 square</span>.
                 </li>
                 <li>
                   <span id="swatch-legend-back" class="legend-swatch" style="background: #1e293b"></span>
-                  <strong>Dark solid pieces</strong> fold to face outward on the reverse 4×4 square.
+                  <strong>Dark solid pieces</strong> fold to face outward on the reverse <span id="lbl-legend-back-target">4×4 square</span>.
                 </li>
                 <li>
                   <span class="legend-swatch" style="background: #cbd5e1"></span>

@@ -21,6 +21,7 @@ from PIL import Image
 
 from .engine import PuzzleDesign, generate_puzzle, get_topology, verify_puzzle
 from .guide import (
+    SequentialGuide,
     build_sequential_folding_guide,
     extract_hidden_layer_edges,
     extract_pocket_insertion_overlay,
@@ -28,7 +29,6 @@ from .guide import (
 from .renderer import (
     PrintOptions,
     prepare_base_image,
-    prepare_square_base_image,
     render_back_grid_image,
     render_pdf_bundle,
     render_printable_puzzle_page,
@@ -77,10 +77,17 @@ _VALID_PNG_ASSETS = frozenset({"puzzle_sheet", "puzzle_square", "back_grid", "so
 class CachedWasmJob:
     """In-memory puzzle job retained briefly for lazy 300-DPI export."""
 
-    def __init__(self, base_img: Image.Image, design: PuzzleDesign, opts: PrintOptions) -> None:
+    def __init__(
+        self,
+        base_img: Image.Image,
+        design: PuzzleDesign,
+        opts: PrintOptions,
+        guide: Optional[SequentialGuide] = None,
+    ) -> None:
         self.base_img = base_img
         self.design = design
         self.opts = opts
+        self.guide = guide
 
 
 _WASM_JOB_CACHE: "OrderedDict[str, CachedWasmJob]" = OrderedDict()
@@ -171,9 +178,13 @@ def img_to_data_url(img: Image.Image, max_side: int = 960, fmt: str = "PNG") -> 
     return f"data:{mime};base64,{b64}"
 
 
-def serialize_design_with_guide(design: PuzzleDesign) -> Dict[str, Any]:
+def serialize_design_with_guide(
+    design: PuzzleDesign,
+    guide: Optional[SequentialGuide] = None,
+) -> Dict[str, Any]:
     """Serialize ``PuzzleDesign`` alongside expanded sequential guide steps & states."""
-    guide = build_sequential_folding_guide(design)
+    if guide is None:
+        guide = build_sequential_folding_guide(design)
     topo = get_topology(design.sim_grid_w, design.sim_grid_h)
     design_payload = design.to_dict()
     design_payload["guide_expanded"] = guide.is_expanded
@@ -272,6 +283,32 @@ def _coerce_image_bytes(image_bytes: Any) -> bytes:
     return raw
 
 
+def parse_optional_int(value: Any, name: str) -> Optional[int]:
+    """Parse an optional integer parameter, treating None/blank as None and rejecting booleans."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not bool.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "":
+            return None
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be an integer, got {value!r}.") from exc
+    raise ValueError(f"{name} must be an integer, got {value!r}.")
+
+
+def _parse_required_int(value: Any, name: str) -> int:
+    parsed = parse_optional_int(value, name)
+    if parsed is None:
+        raise ValueError(f"{name} must be an integer.")
+    return parsed
+
+
 def _parse_seed(seed: Optional[Union[int, str]]) -> Optional[int]:
     if seed is None or isinstance(seed, bool):
         return None
@@ -304,6 +341,10 @@ def generate_design_from_params(
     crop_box: Optional[Tuple[float, float, float]] = None,
 ) -> PuzzleDesign:
     """Resolve UI parameters, generate a puzzle design, and verify correctness."""
+    parsed_grid_size = _parse_required_int(grid_size, "grid_size")
+    parsed_target_size = _parse_required_int(target_size, "target_size")
+    parsed_grid_h = parse_optional_int(grid_h, "grid_h")
+    parsed_target_h = parse_optional_int(target_h, "target_h")
     parsed_seed = _parse_seed(seed)
     diag_override = parse_bool_override(allow_diagonal)
     adv_override = parse_bool_override(allow_advanced)
@@ -326,10 +367,10 @@ def generate_design_from_params(
     adv_score_flag = False if parsed_adv_score is False else True
 
     design = generate_puzzle(
-        grid_size=int(grid_size),
-        target_size=int(target_size),
-        grid_h=int(grid_h) if grid_h is not None else None,
-        target_h=int(target_h) if target_h is not None else None,
+        grid_size=parsed_grid_size,
+        target_size=parsed_target_size,
+        grid_h=parsed_grid_h,
+        target_h=parsed_target_h,
         difficulty=str(difficulty),
         seed=parsed_seed,
         allow_diagonal=diag_override,
@@ -352,6 +393,8 @@ def render_previews_dict(
     base_img: Image.Image,
     design: PuzzleDesign,
     opts: PrintOptions,
+    *,
+    guide: Optional[SequentialGuide] = None,
 ) -> Dict[str, str]:
     """Render fast preview PNG data URLs for the interactive studio."""
     preview_opts = replace(opts, dpi=150, cell_px=120)
@@ -359,7 +402,11 @@ def render_previews_dict(
     unfolded_with_grid = render_puzzle_image(base_img, design, preview_opts, draw_overlays=True)
     sheet_preview = render_printable_puzzle_page(base_img, design, preview_opts)
     back_preview = render_back_grid_image(design, preview_opts)
-    sol_preview = render_solution_image(base_img, design, preview_opts)
+    sol_preview = (
+        render_solution_image(base_img, design, preview_opts)
+        if guide is None
+        else render_solution_image(base_img, design, preview_opts, guide=guide)
+    )
     scale_base = 480.0 / max(1, max(design.target_w, design.target_h))
     bw = max(1, int(round(design.target_w * scale_base)))
     bh = max(1, int(round(design.target_h * scale_base)))
@@ -375,18 +422,37 @@ def render_previews_dict(
 
 
 def _design_dim_tag(design: PuzzleDesign) -> str:
+    if design.grid_w == design.grid_h and design.target_w == design.target_h:
+        return ""
     return f"{design.grid_w}x{design.grid_h}_to_{design.target_w}x{design.target_h}"
+
+
+def _export_filename_prefix(design: PuzzleDesign) -> str:
+    tag = _design_dim_tag(design)
+    return f"folding_puzzle_{tag}" if tag else "folding_puzzle"
+
+
+def _png_export_asset_label(design: PuzzleDesign, asset_name: str) -> str:
+    if asset_name == "puzzle_square" and design.grid_w != design.grid_h:
+        return "puzzle_unfolded"
+    return asset_name
 
 
 def render_export_pdf_bytes(
     base_img: Image.Image,
     design: PuzzleDesign,
     opts: PrintOptions,
+    *,
+    guide: Optional[SequentialGuide] = None,
 ) -> Tuple[bytes, str]:
     """Render the 300-DPI multi-page PDF bundle and return (bytes, filename)."""
     hi_opts = replace(opts, dpi=300, cell_px=240)
-    pdf_bytes = render_pdf_bundle(base_img, design, hi_opts)
-    fname = f"folding_puzzle_{_design_dim_tag(design)}_{design.difficulty}_{design.seed}.pdf"
+    pdf_bytes = (
+        render_pdf_bundle(base_img, design, hi_opts)
+        if guide is None
+        else render_pdf_bundle(base_img, design, hi_opts, guide=guide)
+    )
+    fname = f"{_export_filename_prefix(design)}_{design.difficulty}_{design.seed}.pdf"
     return pdf_bytes, fname
 
 
@@ -395,6 +461,8 @@ def render_export_png_bytes(
     design: PuzzleDesign,
     opts: PrintOptions,
     asset_name: str,
+    *,
+    guide: Optional[SequentialGuide] = None,
 ) -> Tuple[bytes, str]:
     """Render a 300-DPI PNG asset and return (bytes, filename)."""
     hi_opts = replace(opts, dpi=300, cell_px=240)
@@ -405,13 +473,19 @@ def render_export_png_bytes(
     elif asset_name == "back_grid":
         img = render_back_grid_image(design, hi_opts)
     elif asset_name == "solution_guide":
-        img = render_solution_image(base_img, design, hi_opts)
+        img = (
+            render_solution_image(base_img, design, hi_opts)
+            if guide is None
+            else render_solution_image(base_img, design, hi_opts, guide=guide)
+        )
     else:
         raise ValueError(f"Unknown asset '{asset_name}'")
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", dpi=(300, 300))
-    fname = f"folding_puzzle_{_design_dim_tag(design)}_{asset_name}_{design.seed}.png"
+    prefix = _export_filename_prefix(design)
+    label = _png_export_asset_label(design, asset_name)
+    fname = f"{prefix}_{label}_{design.seed}.png"
     return buf.getvalue(), fname
 
 
@@ -486,21 +560,27 @@ def generate_studio_payload(
         foldology_tile_marks=tile_marks_flag,
     )
 
-    job_id = _store_wasm_job(CachedWasmJob(base_img, design, opts)) if cache_job else uuid.uuid4().hex[:12]
-    previews = render_previews_dict(base_img, design, opts)
-    design_payload = serialize_design_with_guide(design)
-    dim_tag = _design_dim_tag(design)
+    guide = build_sequential_folding_guide(design)
+    job_id = (
+        _store_wasm_job(CachedWasmJob(base_img, design, opts, guide=guide))
+        if cache_job
+        else uuid.uuid4().hex[:12]
+    )
+    previews = render_previews_dict(base_img, design, opts, guide=guide)
+    design_payload = serialize_design_with_guide(design, guide=guide)
+    prefix = _export_filename_prefix(design)
+    square_label = _png_export_asset_label(design, "puzzle_square")
 
     return {
         "job_id": job_id,
         "design": design_payload,
         "previews": previews,
         "exports": {
-            "pdf_filename": f"folding_puzzle_{dim_tag}_{design.difficulty}_{design.seed}.pdf",
-            "puzzle_png_filename": f"folding_puzzle_{dim_tag}_puzzle_sheet_{design.seed}.png",
-            "square_png_filename": f"folding_puzzle_{dim_tag}_puzzle_square_{design.seed}.png",
-            "back_png_filename": f"folding_puzzle_{dim_tag}_back_grid_{design.seed}.png",
-            "solution_png_filename": f"folding_puzzle_{dim_tag}_solution_guide_{design.seed}.png",
+            "pdf_filename": f"{prefix}_{design.difficulty}_{design.seed}.pdf",
+            "puzzle_png_filename": f"{prefix}_puzzle_sheet_{design.seed}.png",
+            "square_png_filename": f"{prefix}_{square_label}_{design.seed}.png",
+            "back_png_filename": f"{prefix}_back_grid_{design.seed}.png",
+            "solution_png_filename": f"{prefix}_solution_guide_{design.seed}.png",
         },
     }
 
@@ -542,7 +622,7 @@ def generate_studio_json(
 def export_studio_pdf(job_id: str) -> bytes:
     """Lazily render 300-DPI multi-page PDF bytes for a cached WASM job."""
     job = _get_wasm_job(job_id)
-    pdf_bytes, _ = render_export_pdf_bytes(job.base_img, job.design, job.opts)
+    pdf_bytes, _ = render_export_pdf_bytes(job.base_img, job.design, job.opts, guide=job.guide)
     return pdf_bytes
 
 
@@ -551,5 +631,7 @@ def export_studio_png(job_id: str, asset_name: str) -> bytes:
     if asset_name not in _VALID_PNG_ASSETS:
         raise ValueError(f"Unknown asset '{asset_name}'")
     job = _get_wasm_job(job_id)
-    png_bytes, _ = render_export_png_bytes(job.base_img, job.design, job.opts, asset_name)
+    png_bytes, _ = render_export_png_bytes(
+        job.base_img, job.design, job.opts, asset_name, guide=job.guide
+    )
     return png_bytes

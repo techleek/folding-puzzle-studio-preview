@@ -27,11 +27,11 @@ from .engine import (
     PuzzleDesign,
     TriangleState,
     _compute_crop_rect,
-    _compute_square_crop_rect,
     get_topology,
     reflect_4x,
 )
 from .guide import (
+    SequentialGuide,
     build_sequential_folding_guide,
     extract_hidden_layer_edges,
     extract_pocket_insertion_overlay,
@@ -609,13 +609,25 @@ def render_printable_puzzle_page(
 
     if opts.paper_size.lower() != "square":
         f_title = _load_font(max(18, int(0.22 * dpi)), bold=True)
-        f_sub = _load_font(max(12, int(0.11 * dpi)), bold=False)
-        f_foot = _load_font(max(11, int(0.105 * dpi)), bold=False)
-
-        text_x = bx if box_w >= int(4.5 * dpi) else int(0.55 * dpi)
-        text_w = pw - 2 * text_x
+        text_x = bx if box_w >= int(5.5 * dpi) else int(0.55 * dpi)
+        text_w = max(1, pw - 2 * text_x)
         header_y = int(0.48 * dpi)
-        draw.text((text_x, header_y), opts.title, fill=(15, 23, 42), font=f_title)
+        title_txt = opts.title
+        for scale in (0.22, 0.20, 0.18, 0.16, 0.14, 0.125, 0.11):
+            cand_title = _load_font(max(12, int(scale * dpi)), bold=True)
+            tbox = draw.textbbox((0, 0), title_txt, font=cand_title)
+            f_title = cand_title
+            if (tbox[2] - tbox[0]) <= text_w:
+                break
+        else:
+            while len(title_txt) > 1:
+                cand_txt = title_txt[:-1].rstrip() + "…"
+                tbox = draw.textbbox((0, 0), cand_txt, font=f_title)
+                if (tbox[2] - tbox[0]) <= text_w:
+                    title_txt = cand_txt
+                    break
+                title_txt = title_txt[:-1]
+        draw.text((text_x, header_y), title_txt, fill=(15, 23, 42), font=f_title)
         badge_txt = (
             f"{design.difficulty.upper()}  •  {design.grid_w}×{design.grid_h} → "
             f"{design.target_w}×{design.target_h}"
@@ -649,12 +661,42 @@ def render_printable_puzzle_page(
             "   • FRONT SIDE must show the complete reassembled picture.",
             "   • BACK SIDE must show ONLY the solid dark-colored squares (all gray squares fold inside).",
         ]
+        f_sub = _load_font(max(12, int(0.11 * dpi)), bold=False)
+        f_foot = _load_font(max(11, int(0.105 * dpi)), bold=False)
+        for r_scale in (1.0, 0.92, 0.85, 0.78):
+            cand_sub = _load_font(max(10, int(0.11 * r_scale * dpi)), bold=False)
+            cand_foot = _load_font(max(9, int(0.105 * r_scale * dpi)), bold=False)
+            f_sub, f_foot = cand_sub, cand_foot
+            if all(
+                (draw.textbbox((0, 0), ln, font=(cand_sub if i < 2 else cand_foot))[2]
+                 - draw.textbbox((0, 0), ln, font=(cand_sub if i < 2 else cand_foot))[0]) <= text_w
+                for i, ln in enumerate(rules)
+            ):
+                break
+        line_step = int(0.165 * dpi)
+        rendered_rules: List[Tuple[str, bool]] = []
         for idx, line in enumerate(rules):
+            is_main = idx < 2
+            fnt = f_sub if is_main else f_foot
+            lbox = draw.textbbox((0, 0), line, font=fnt)
+            if (lbox[2] - lbox[0]) <= text_w:
+                rendered_rules.append((line, is_main))
+            else:
+                indent = "   " if line.startswith("   ") else ""
+                indent_w = (draw.textbbox((0, 0), indent, font=fnt)[2] - draw.textbbox((0, 0), indent, font=fnt)[0]) if indent else 0
+                wrapped = _wrap_text(line.strip(), fnt, max(40, text_w - indent_w), draw)
+                for w_i, w_ln in enumerate(wrapped):
+                    rendered_rules.append(((indent + w_ln) if (indent and w_i == 0) else (f"{indent}  {w_ln}" if indent else w_ln), is_main))
+        max_fy = ph - int(0.25 * dpi)
+        for r_i, (line, is_main) in enumerate(rendered_rules):
+            ly = fy + r_i * line_step
+            if ly + int(0.12 * dpi) > max_fy:
+                break
             draw.text(
-                (text_x, fy + idx * int(0.165 * dpi)),
+                (text_x, ly),
                 line,
-                fill=(30, 41, 59) if idx < 2 else (71, 85, 105),
-                font=f_sub if idx < 2 else f_foot,
+                fill=(30, 41, 59) if is_main else (71, 85, 105),
+                font=f_sub if is_main else f_foot,
             )
 
     return page
@@ -709,11 +751,19 @@ def render_back_grid_image(
     _draw_crop_marks(draw, bx_mirrored, by, box_w, dpi, box_h=box_h)
 
     if opts.paper_size.lower() != "square":
-        f_meta = _load_font(max(11, int(0.10 * dpi)), mono=True)
-        text_x = bx_mirrored if box_w >= int(4.5 * dpi) else int(0.55 * dpi)
+        text_x = bx_mirrored if box_w >= int(5.5 * dpi) else int(0.55 * dpi)
+        text_w = max(1, pw - 2 * text_x)
+        back_hdr = f"REVERSE ALIGNMENT GRID  •  DUPLEX PRINT (FLIP ON LONG EDGE)  •  SEED #{design.seed}"
+        f_meta = _load_font(max(9, int(0.10 * dpi)), mono=True)
+        for scale in (0.10, 0.092, 0.084, 0.076, 0.068):
+            cand_meta = _load_font(max(8, int(scale * dpi)), mono=True)
+            mbox = draw.textbbox((0, 0), back_hdr, font=cand_meta)
+            f_meta = cand_meta
+            if (mbox[2] - mbox[0]) <= text_w:
+                break
         draw.text(
             (text_x, int(0.55 * dpi)),
-            f"REVERSE ALIGNMENT GRID  •  DUPLEX PRINT (FLIP ON LONG EDGE)  •  SEED #{design.seed}",
+            back_hdr,
             fill=(148, 163, 184),
             font=f_meta,
         )
@@ -1285,6 +1335,7 @@ def render_solution_image(
     base_image: Image.Image,
     design: PuzzleDesign,
     options: Optional[PrintOptions] = None,
+    guide: Optional[SequentialGuide] = None,
 ) -> Image.Image:
     """Render a standalone Printable Step-by-Step Folding Solution Guide sheet."""
     opts = options or PrintOptions()
@@ -1302,7 +1353,7 @@ def render_solution_image(
     f_step = _load_font(max(9, int(0.082 * dpi)), bold=False)
 
     avail_w = pw - 2 * margin_x
-    guide = build_sequential_folding_guide(design)
+    guide = guide if guide is not None else build_sequential_folding_guide(design)
     g_steps = guide.steps
     g_states = guide.states_by_step
 
@@ -1499,6 +1550,7 @@ def render_pdf_bundle(
     base_image: Image.Image,
     design: PuzzleDesign,
     options: Optional[PrintOptions] = None,
+    guide: Optional[SequentialGuide] = None,
 ) -> bytes:
     """Render a multi-page 300-DPI print-ready PDF bundle in memory:
       - Page 1: Unfolded Puzzle Sheet
@@ -1510,7 +1562,7 @@ def render_pdf_bundle(
     if opts.include_duplex_back:
         pages.append(render_back_grid_image(design, opts))
     if opts.include_solution:
-        pages.append(render_solution_image(base_image, design, opts))
+        pages.append(render_solution_image(base_image, design, opts, guide=guide))
 
     buf = io.BytesIO()
     pages[0].save(

@@ -23,12 +23,11 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import math
 import random
-from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from .engine import (
     MAX_COMPLEX_CP_ANCHOR_RATIO,
     MIN_COMPLEX_CP_BACK_ISLANDS,
-    MIN_COMPLEX_CP_STEALTH_AT_8X8,
     FoldStep,
     PuzzleDesign,
     SheetTopology,
@@ -41,6 +40,7 @@ from .engine import (
     evaluate_terminal_state,
     get_topology,
     initial_sheet_state,
+    min_complex_cp_stealth,
     reflect_2x,
     reflect_4x,
     verify_puzzle,
@@ -79,6 +79,17 @@ class CreasePattern:
     def __post_init__(self) -> None:
         if self.grid_h is None:
             object.__setattr__(self, "grid_h", self.grid_size)
+
+    def __setstate__(self, state: Any) -> None:
+        data = state[0] or state[1] if isinstance(state, tuple) else state
+        for k, v in data.items():
+            object.__setattr__(self, k, v)
+        if self.__dict__.get("grid_h") is None:
+            object.__setattr__(self, "grid_h", self.grid_size)
+
+    @property
+    def grid_w(self) -> int:
+        return self.grid_size
 
 
 @dataclass
@@ -997,6 +1008,7 @@ def build_cp_collapse_step(
     cp_name: str,
     step_index: int = 1,
     subgrid: int = 1,
+    cp_template: Optional[str] = None,
 ) -> FoldStep:
     """Package a CSP LayerOrderSolution into an independently verifiable FoldStep."""
     sorted_eids = sorted(folded_edges)
@@ -1025,6 +1037,8 @@ def build_cp_collapse_step(
         "num_faces": sol.num_faces,
         "compound_vertices": sol.compound_vertices,
     }
+    if cp_template:
+        cp_params["cp_template"] = cp_template
     segs = extract_merged_crease_segments(topo, sol.mv_assignment, subgrid=subgrid)
     moved_ids = tuple(
         t
@@ -1505,17 +1519,17 @@ def _cp_asymmetric_chimera_segs(
 def _synthesize_asymmetric_cp_variants(
     sim_grid: int,
     rng: random.Random,
-) -> List[Tuple[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]]]:
+) -> List[Tuple[str, str, List[Tuple[Tuple[float, float], Tuple[float, float]]]]]:
     """Synthesize asymmetric corridor and half-sheet chimera CP candidates for `sim_grid`."""
-    out: List[Tuple[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]]] = []
+    out: List[Tuple[str, str, List[Tuple[Tuple[float, float], Tuple[float, float]]]]] = []
     vx, hy, d1, d2 = rng.choice(_ASYMMETRIC_CORRIDOR_PARAMS)
     c_segs = _cp_asymmetric_corridor_segs(sim_grid, vx=vx, hy=hy, d1=d1, d2=d2)
     if c_segs:
-        out.append(("Asymmetric Diagonal-Corridor", c_segs))
+        out.append(("Asymmetric Diagonal-Corridor", "asym_corridor", c_segs))
     variant = rng.choice(("double", "swivel", "band"))
     m_segs = _cp_asymmetric_chimera_segs(sim_grid, variant=variant)
     if m_segs:
-        out.append((f"Asymmetric {variant.title()}-Pleat", m_segs))
+        out.append((f"Asymmetric {variant.title()}-Pleat", f"asym_{variant}_pleat", m_segs))
     return out
 
 
@@ -1697,10 +1711,13 @@ def generate_puzzle_from_crease_pattern(
     work_limit: int = 2_000_000,
     grid_h: Optional[int] = None,
     target_h: Optional[int] = None,
+    cp_template: Optional[str] = None,
 ) -> Optional[PuzzleDesign]:
     """Generate and verify a complete single-step PuzzleDesign from a 2D Crease Pattern."""
     gh = grid_size if grid_h is None else grid_h
     th = target_size if target_h is None else target_h
+    if grid_size < 1 or gh < 1 or target_size < 1 or th < 1 or target_size > grid_size or th > gh:
+        return None
     sub = max(1, subgrid)
     sim_grid = grid_size * sub
     sim_h = gh * sub
@@ -1710,7 +1727,8 @@ def generate_puzzle_from_crease_pattern(
     init_state = initial_sheet_state(sim_grid, sim_h)
 
     if isinstance(segments_or_edges, CreasePattern):
-        if segments_or_edges.grid_size != sim_grid or segments_or_edges.grid_h != sim_h:
+        cp_gh = segments_or_edges.grid_size if segments_or_edges.grid_h is None else segments_or_edges.grid_h
+        if segments_or_edges.grid_size != sim_grid or cp_gh != sim_h:
             return None
         folded_edges = frozenset(segments_or_edges.folded_edges)
         if fixed_mv is None and segments_or_edges.mv_assignment:
@@ -1756,7 +1774,7 @@ def generate_puzzle_from_crease_pattern(
             if term is None:
                 continue
             step = build_cp_collapse_step(
-                topo, init_state, sol, folded_edges, cp_name, step_index=1, subgrid=sub
+                topo, init_state, sol, folded_edges, cp_name, step_index=1, subgrid=sub, cp_template=cp_template
             )
             design = _build_design_from_steps(
                 topo,
@@ -1833,9 +1851,11 @@ def generate_cp_candidates(
         max_sols: int = 3,
         node_limit: int = 12000,
         allow_cyc: bool = True,
+        cp_template: Optional[str] = None,
     ) -> None:
         if not fe or (not allow_diagonal and _has_diagonal_edges(topo, fe)) or not check_kawasaki(topo, fe):
             return
+        tmpl_key = cp_template or cp_name
         flip_order = [False, True] if rng.random() < 0.5 else [True, False]
         for flp in flip_order:
             sols = solve_layer_order(
@@ -1858,7 +1878,7 @@ def generate_cp_candidates(
                 if prefer_cyc and not sol.is_cyclic:
                     continue
                 step = build_cp_collapse_step(
-                    topo, init_state, sol, fe, cp_name, step_index=1, subgrid=subgrid
+                    topo, init_state, sol, fe, cp_name, step_index=1, subgrid=subgrid, cp_template=cp_template
                 )
                 if verify_cp_collapse_step(topo, init_state, step, sim_grid, subgrid=subgrid, sim_h=sh) is None:
                     continue
@@ -1884,12 +1904,13 @@ def generate_cp_candidates(
                 if sig not in seen_signatures:
                     seen_signatures.add(sig)
                     results.append(design)
-            min_stealth = int(round(MIN_COMPLEX_CP_STEALTH_AT_8X8 * max(1.0, (sim_grid + sh) / 16.0)))
+            min_stealth = min_complex_cp_stealth(sim_grid, sh)
             qualifying = [
                 r
                 for r in results
                 if r.steps[0].compound_params
-                and r.steps[0].compound_params.get("cp_name") == cp_name
+                and (r.steps[0].compound_params.get("cp_template") or r.steps[0].compound_params.get("cp_name"))
+                == tmpl_key
                 and r.metrics.back_islands >= MIN_COMPLEX_CP_BACK_ISLANDS
                 and r.metrics.max_fragment_tris <= MAX_COMPLEX_CP_ANCHOR_RATIO * max(1, len(r.front_tri_to_target))
                 and (prefer_cyc or r.metrics.stealth_creases >= min_stealth)
@@ -1916,12 +1937,18 @@ def generate_cp_candidates(
     # 1. Cyclic 4-Way Pinwheel Interlock (works on integer & half-grid offsets!)
     margin_x = sim_grid - sim_target
     margin_y = sh - sth
+    is_sq_cp = sim_grid == sh and sim_target == sth
+    hg_min_margin = 8 if is_sq_cp else 6
     cat_limit = 4000 if max(sim_grid, sh) <= 8 else 2500
     if margin_x >= 2 and margin_y >= 2 and sim_target >= 2 and sth >= 2:
-        ox = 3 if (subgrid > 1 and margin_x >= 6) else max(1, margin_x // 2)
-        oy = (5 if margin_y >= 8 else 3) if (subgrid > 1 and margin_y >= 6) else max(1, margin_y // 2)
+        ox = 3 if (subgrid > 1 and margin_x >= hg_min_margin) else max(1, margin_x // 2)
+        oy = (
+            (5 if margin_y >= 8 else 3)
+            if (subgrid > 1 and margin_y >= hg_min_margin)
+            else max(1, margin_y // 2)
+        )
         fe_cyc = _d4_fe(_cp_cyclic_pinwheel_segs(sim_grid, ox, oy, sim_target, sim_h=sh, sim_th=sth))
-        _try_solve_fe(fe_cyc, "4-Way Pinwheel", prefer_cyc=True, max_sols=3, node_limit=cat_limit)
+        _try_solve_fe(fe_cyc, "4-Way Pinwheel", prefer_cyc=True, max_sols=3, node_limit=cat_limit, cp_template="pinwheel_4way")
 
     # 2. Blintz-Cross & Asymmetric Half-Blintz-Cross (exact when square sim_grid == 2*sim_target & even)
     if (
@@ -1938,6 +1965,7 @@ def generate_cp_candidates(
             prefer_cyc=False,
             max_sols=2,
             node_limit=cat_limit,
+            cp_template="blintz_cross",
         )
         _try_solve_fe(
             _d4_fe(_cp_blintz_cross_segs(sim_grid, half_blintz=True)),
@@ -1945,18 +1973,33 @@ def generate_cp_candidates(
             prefer_cyc=False,
             max_sols=2,
             node_limit=cat_limit,
+            cp_template="half_blintz_pinwheel",
         )
 
     # 3. Kawasaki Miter Windmill (4-corner and asymmetric 2-corner, supports half-grid offsets!)
     if allow_diagonal and margin_x >= 2 and margin_y >= 2:
-        if subgrid > 1 and margin_x >= 6 and margin_y >= 6:
+        if subgrid > 1 and margin_x >= hg_min_margin and margin_y >= hg_min_margin:
             oy2 = 5 if margin_y >= 8 else 3
             m2_segs = _cp_miter_windmill_segs(sim_grid, 3, oy2, sim_target, corners=2, sim_h=sh, sim_th=sth)
             if m2_segs:
-                _try_solve_fe(_d4_fe(m2_segs), "Half-Grid 2-Miter Windmill", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
+                _try_solve_fe(
+                    _d4_fe(m2_segs),
+                    "Half-Grid 2-Miter Windmill",
+                    prefer_cyc=False,
+                    max_sols=2,
+                    node_limit=cat_limit,
+                    cp_template="miter_windmill_2",
+                )
             m4_segs = _cp_miter_windmill_segs(sim_grid, 3, 3, sim_target, corners=4, sim_h=sh, sim_th=sth)
             if m4_segs:
-                _try_solve_fe(_d4_fe(m4_segs), "Half-Grid Miter Windmill", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
+                _try_solve_fe(
+                    _d4_fe(m4_segs),
+                    "Half-Grid Miter Windmill",
+                    prefer_cyc=False,
+                    max_sols=2,
+                    node_limit=cat_limit,
+                    cp_template="miter_windmill_4",
+                )
         elif subgrid == 1:
             c_cnt = rng.choice((2, 4))
             ox_c = max(1, min(margin_x - 1, margin_x // 2 - (1 if c_cnt == 2 and margin_x >= 4 else 0)))
@@ -1964,23 +2007,31 @@ def generate_cp_candidates(
             m_segs = _cp_miter_windmill_segs(sim_grid, ox_c, oy_c, sim_target, corners=c_cnt, sim_h=sh, sim_th=sth)
             if m_segs:
                 label = "2-Miter Asymmetric Windmill" if c_cnt == 2 else "4-Corner Miter Windmill"
-                _try_solve_fe(_d4_fe(m_segs), label, prefer_cyc=False, max_sols=2, node_limit=cat_limit)
+                tmpl = "miter_windmill_2" if c_cnt == 2 else "miter_windmill_4"
+                _try_solve_fe(_d4_fe(m_segs), label, prefer_cyc=False, max_sols=2, node_limit=cat_limit, cp_template=tmpl)
 
     # 4. Unified Fujimoto Diamond Twist (on N >= 2M + 2 grids like 10x10->4x4, 8x8->3x3)
     if allow_diagonal and sim_grid - 2 >= 2 * sim_target and sh - 2 >= 2 * sth and subgrid == 1:
         cx, cy = sim_grid // 2, sh // 2
         fe_tw = _fujimoto_diamond_folded_edges(topo, sim_grid, sim_target, cx, cy, r=1, sim_h=sh, sim_th=sth)
         if fe_tw is not None:
-            _try_solve_fe(fe_tw, "Fujimoto Diamond Twist", prefer_cyc=False, max_sols=2, node_limit=cat_limit)
+            _try_solve_fe(
+                fe_tw,
+                "Fujimoto Diamond Twist",
+                prefer_cyc=False,
+                max_sols=2,
+                node_limit=cat_limit,
+                cp_template="fujimoto_diamond",
+            )
 
     # 5. Bilateral & Asymmetric Foldology-style Pleat/Swivel/Corridor Molecules
     # Intentionally scoped to integer 8x8 -> 4x4 (subgrid=1) grids; half-grid master uses
     # 2/4-corner miter windmill templates above while keeping segment builders grid-scalable.
     if allow_diagonal and subgrid == 1 and sim_grid == 8 and sh == 8 and sim_target == 4 and sth == 4:
-        for label, segs_fn in (
-            ("Bilateral Double-Pleat", _cp_bilateral_double_pleat_segs),
-            ("Bilateral Swivel-Pleat", _cp_bilateral_swivel_pleat_segs),
-            ("Bilateral Band-Pleat", _cp_bilateral_band_pleat_segs),
+        for label, tmpl, segs_fn in (
+            ("Bilateral Double-Pleat", "bilateral_double_pleat", _cp_bilateral_double_pleat_segs),
+            ("Bilateral Swivel-Pleat", "bilateral_swivel_pleat", _cp_bilateral_swivel_pleat_segs),
+            ("Bilateral Band-Pleat", "bilateral_band_pleat", _cp_bilateral_band_pleat_segs),
         ):
             b_segs = segs_fn(sim_grid)
             if b_segs:
@@ -1991,8 +2042,9 @@ def generate_cp_candidates(
                     allow_cyc=False,
                     max_sols=1,
                     node_limit=cat_limit,
+                    cp_template=tmpl,
                 )
-        for a_label, a_segs in _synthesize_asymmetric_cp_variants(sim_grid, rng):
+        for a_label, a_tmpl, a_segs in _synthesize_asymmetric_cp_variants(sim_grid, rng):
             _try_solve_fe(
                 _d4_fe(a_segs),
                 a_label,
@@ -2000,18 +2052,48 @@ def generate_cp_candidates(
                 allow_cyc=False,
                 max_sols=1,
                 node_limit=cat_limit,
+                cp_template=a_tmpl,
             )
     elif allow_diagonal and subgrid == 1 and (sim_grid != sh or sim_target != sth):
         r_segs = _synthesize_rect_corridor_segs(sim_grid, sh, sim_target, sth, rng)
         if r_segs:
+            from .engine import transform_design_d4
+
+            before_n = len(results)
+            fe_canon = edges_from_segments(topo, r_segs)
             _try_solve_fe(
-                _d4_fe(r_segs),
+                fe_canon,
                 "Asymmetric Rectangular Corridor",
                 prefer_cyc=False,
                 allow_cyc=False,
                 max_sols=1,
                 node_limit=cat_limit,
+                cp_template="rect_corridor",
             )
+            fx = rng.choice((False, True))
+            fy = rng.choice((False, True))
+            if (fx or fy) and len(results) > before_n:
+                transformed_tail: List[PuzzleDesign] = []
+                for d_sol in results[before_n:]:
+                    sig_old = (
+                        subgrid,
+                        frozenset(d_sol.front_tri_to_target.keys()),
+                        frozenset(d_sol.back_tri_ids),
+                    )
+                    d_t = transform_design_d4(d_sol, False, fx, fy, recompute_metrics=False)
+                    sig_t = (
+                        subgrid,
+                        frozenset(d_t.front_tri_to_target.keys()),
+                        frozenset(d_t.back_tri_ids),
+                    )
+                    seen_signatures.discard(sig_old)
+                    if sig_t not in seen_signatures:
+                        seen_signatures.add(sig_t)
+                        transformed_tail.append(d_t)
+                    else:
+                        seen_signatures.add(sig_old)
+                        transformed_tail.append(d_sol)
+                results[before_n:] = transformed_tail
 
     # 6. CSP Re-Layering of up to 1 existing compound design into alternate non-crossing overlaps
     if allow_diagonal:
@@ -2021,8 +2103,17 @@ def generate_cp_candidates(
             if d.subgrid == subgrid and d.metrics.compound_folds > 0 and d.metrics.subset_folds == 0
         ]
         if comp_existing:
+            from .engine import _candidate_motif_family
+
             src_design = comp_existing[seed % len(comp_existing)]
             fe_relayer = extract_folded_edges(topo, src_design.states_by_step[-1])
-            _try_solve_fe(fe_relayer, "CSP Re-Layered Molecule", prefer_cyc=False, max_sols=2, node_limit=2500)
+            _try_solve_fe(
+                fe_relayer,
+                "CSP Re-Layered Molecule",
+                prefer_cyc=False,
+                max_sols=2,
+                node_limit=2500,
+                cp_template=f"relayer:{_candidate_motif_family(src_design)}",
+            )
 
     return results

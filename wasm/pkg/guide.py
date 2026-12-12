@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
-import itertools
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .cp_solver import (
@@ -994,124 +993,140 @@ def _decompose_blintz_cross(
             return (abs((sum(zs) / len(zs)) - anc_z) if zs else 0.0, k, par)
 
         ordered_box = sorted(box_lines, key=_box_key)
+        if not ordered_box:
+            return None
+        full_mask = (1 << len(ordered_box)) - 1
+        failed_memo: Set[
+            Tuple[int, Tuple[Tuple[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]], int, int], ...]]
+        ] = set()
 
-        def _search_perm(
-            perm: Tuple[Tuple[str, int, int], ...],
-            step_num: int,
+        def _search_subset(
+            used_mask: int,
             s_now: List[TriangleState],
         ) -> Optional[Tuple[List[FoldStep], List[List[TriangleState]]]]:
-            k, par, sgn = perm[step_num]
-            moving = tuple(
-                ts.tri_id
-                for ts in s_now
-                if eval_side_4x(k, par, ts.pos_4x[0], ts.pos_4x[1]) * sgn > 0
-            )
-            if not moving:
+            state_sig = tuple((ts.verts_2x, ts.z, ts.nz) for ts in s_now)
+            memo_key = (used_mask, state_sig)
+            if memo_key in failed_memo:
                 return None
-            mov_set = set(moving)
 
-            # Score Valley vs Mountain using aligned M/V polarities and relative z order
             fe_before = extract_folded_edges(topo, s_now)
-            candidates: List[Tuple[int, int, bool, List[TriangleState]]] = []
-            for val in (True, False):
-                cand = apply_fold_to_subset(s_now, moving, k, par, valley=val)
-                if not (
-                    check_mesh_isometry(topo, cand)
-                    and check_non_crossing(topo, cand)
-                    and _in_bounds(cand, topo.grid_w, topo.grid_h)
-                ):
+            for idx, (k, par, sgn) in enumerate(ordered_box):
+                if used_mask & (1 << idx):
                     continue
-                fe_c = extract_folded_edges(topo, cand)
-                mv_c = extract_mv_assignment(topo, cand, fe_c)
-                new_fe = (fe_c - fe_before) & fe
-                mv_err = sum(1 for e in new_fe if mv_c[e] != mv_aligned[e])
-                rel_z_err = 0
-                for m in moving:
-                    mp = cand[m].pos_4x
-                    if mp != aligned_state[m].pos_4x:
-                        continue
-                    for o in range(topo.num_tris):
-                        if o not in mov_set and cand[o].pos_4x == mp and aligned_state[o].pos_4x == mp:
-                            if (cand[m].z < cand[o].z) != (aligned_state[m].z < aligned_state[o].z):
-                                rel_z_err += 1
-                candidates.append((mv_err, rel_z_err, val, cand))
-            if not candidates:
-                return None
-            candidates.sort(key=lambda item: (item[0], item[1], not item[2]))
+                moving = tuple(
+                    ts.tri_id
+                    for ts in s_now
+                    if eval_side_4x(k, par, ts.pos_4x[0], ts.pos_4x[1]) * sgn > 0
+                )
+                if not moving:
+                    continue
+                mov_set = set(moving)
 
-            for mv_err, _, chosen_val, nxt in candidates:
-                if mv_err > 0:
-                    continue
-                if step_num == len(perm) - 1:
-                    if any(
-                        nxt[t].verts_2x != aligned_state[t].verts_2x or nxt[t].nz != aligned_state[t].nz
-                        for t in range(topo.num_tris)
+                # Score Valley vs Mountain using aligned M/V polarities and relative z order
+                candidates: List[Tuple[int, int, bool, List[TriangleState]]] = []
+                for val in (True, False):
+                    cand = apply_fold_to_subset(s_now, moving, k, par, valley=val)
+                    if not (
+                        check_mesh_isometry(topo, cand)
+                        and check_non_crossing(topo, cand)
+                        and _in_bounds(cand, topo.grid_w, topo.grid_h)
                     ):
                         continue
-                    # Never silently re-layer non-moving triangles
-                    if not _non_moving_order_matches(topo, s_now, aligned_state, mov_set):
+                    fe_c = extract_folded_edges(topo, cand)
+                    mv_c = extract_mv_assignment(topo, cand, fe_c)
+                    new_fe = (fe_c - fe_before) & fe
+                    mv_err = sum(1 for e in new_fe if mv_c[e] != mv_aligned[e])
+                    stat_by_pos: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+                    for o in range(topo.num_tris):
+                        if o not in mov_set:
+                            op = cand[o].pos_4x
+                            if op == aligned_state[o].pos_4x:
+                                stat_by_pos[op].append(o)
+                    rel_z_err = 0
+                    for m in moving:
+                        mp = cand[m].pos_4x
+                        if mp != aligned_state[m].pos_4x:
+                            continue
+                        cm_z = cand[m].z
+                        am_z = aligned_state[m].z
+                        for o in stat_by_pos.get(mp, ()):
+                            if (cm_z < cand[o].z) != (am_z < aligned_state[o].z):
+                                rel_z_err += 1
+                    candidates.append((mv_err, rel_z_err, val, cand))
+                if not candidates:
+                    continue
+                candidates.sort(key=lambda item: (item[0], item[1], not item[2]))
+
+                next_mask = used_mask | (1 << idx)
+                for mv_err, _, chosen_val, nxt in candidates:
+                    if mv_err > 0:
                         continue
-                    if _states_match_by_stack(nxt, aligned_state):
-                        fold_t = "simple"
+                    if next_mask == full_mask:
+                        if any(
+                            nxt[t].verts_2x != aligned_state[t].verts_2x or nxt[t].nz != aligned_state[t].nz
+                            for t in range(topo.num_tris)
+                        ):
+                            continue
+                        # Never silently re-layer non-moving triangles
+                        if not _non_moving_order_matches(topo, s_now, aligned_state, mov_set):
+                            continue
+                        if _states_match_by_stack(nxt, aligned_state):
+                            fold_t = "simple"
+                            action = "Valley-fold" if chosen_val else "Mountain-fold"
+                            dir_word = "forward" if chosen_val else "behind"
+                            desc = f"{action} {_side_word(k, sgn)} tip {dir_word} across {_line_label(k, par, sub)}."
+                            segs: Tuple[Tuple[Tuple[float, float], Tuple[float, float], str], ...] = ()
+                            out_state = list(aligned_state)
+                        else:
+                            mv_now = extract_mv_assignment(topo, s_now, fe_before)
+                            active_mv = {
+                                e: mv_aligned[e]
+                                for e in fe
+                                if (e not in fe_before) or (mv_now.get(e) != mv_aligned[e])
+                            }
+                            segs = _extract_folded_crease_segments(topo, s_now, active_mv, sub)
+                            fold_t = "weave_tuck"
+                            dir_word = "forward" if chosen_val else "behind"
+                            desc = (
+                                f"Fold {_side_word(k, sgn)} tip {dir_word} across {_line_label(k, par, sub)} "
+                                f"and tuck between front and back layers."
+                            )
+                            out_state = list(aligned_state)
+                        step = FoldStep(
+                            step_index=0,
+                            kind=k,
+                            param=par,
+                            move_sign=sgn,
+                            valley=chosen_val,
+                            is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moving),
+                            moved_tri_ids=moving,
+                            description=desc,
+                            fold_type=fold_t,
+                            crease_segments=segs,
+                        )
+                        return [step], [out_state]
+
+                    tail = _search_subset(next_mask, nxt)
+                    if tail is not None:
                         action = "Valley-fold" if chosen_val else "Mountain-fold"
                         dir_word = "forward" if chosen_val else "behind"
-                        desc = f"{action} {_side_word(k, sgn)} tip {dir_word} across {_line_label(k, par, sub)}."
-                        segs: Tuple[Tuple[Tuple[float, float], Tuple[float, float], str], ...] = ()
-                        out_state = list(aligned_state)
-                    else:
-                        fe_now = extract_folded_edges(topo, s_now)
-                        mv_now = extract_mv_assignment(topo, s_now, fe_now)
-                        active_mv = {
-                            e: mv_aligned[e]
-                            for e in fe
-                            if (e not in fe_now) or (mv_now.get(e) != mv_aligned[e])
-                        }
-                        segs = _extract_folded_crease_segments(topo, s_now, active_mv, sub)
-                        fold_t = "weave_tuck"
-                        dir_word = "forward" if chosen_val else "behind"
-                        desc = (
-                            f"Fold {_side_word(k, sgn)} tip {dir_word} across {_line_label(k, par, sub)} "
-                            f"and tuck between front and back layers."
+                        step = FoldStep(
+                            step_index=0,
+                            kind=k,
+                            param=par,
+                            move_sign=sgn,
+                            valley=chosen_val,
+                            is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moving),
+                            moved_tri_ids=moving,
+                            description=f"{action} {_side_word(k, sgn)} tip {dir_word} across {_line_label(k, par, sub)}.",
+                            fold_type="simple",
+                            crease_segments=(),
                         )
-                        out_state = list(aligned_state)
-                    step = FoldStep(
-                        step_index=0,
-                        kind=k,
-                        param=par,
-                        move_sign=sgn,
-                        valley=chosen_val,
-                        is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moving),
-                        moved_tri_ids=moving,
-                        description=desc,
-                        fold_type=fold_t,
-                        crease_segments=segs,
-                    )
-                    return [step], [out_state]
-
-                tail = _search_perm(perm, step_num + 1, nxt)
-                if tail is not None:
-                    action = "Valley-fold" if chosen_val else "Mountain-fold"
-                    dir_word = "forward" if chosen_val else "behind"
-                    step = FoldStep(
-                        step_index=0,
-                        kind=k,
-                        param=par,
-                        move_sign=sgn,
-                        valley=chosen_val,
-                        is_subset=_is_actual_subset_fold(s_now, k, par, sgn, moving),
-                        moved_tri_ids=moving,
-                        description=f"{action} {_side_word(k, sgn)} tip {dir_word} across {_line_label(k, par, sub)}.",
-                        fold_type="simple",
-                        crease_segments=(),
-                    )
-                    return [step] + tail[0], [nxt] + tail[1]
+                        return [step] + tail[0], [nxt] + tail[1]
+            failed_memo.add(memo_key)
             return None
 
-        for perm in itertools.permutations(ordered_box):
-            found = _search_perm(perm, 0, start_state)
-            if found is not None:
-                return found
-        return None
+        return _search_subset(0, start_state)
 
     box_res = _try_box_sequence(cur_state)
     if box_res is not None:
