@@ -146,6 +146,9 @@
   const HEAVY_MESH_TRI_LIMIT = 384;
   const MC_PBD_ITERATIONS = 22;
   const MC_EDGE_STIFFNESS = 0.68;
+  const MC_CP_JACOBI_ITERS = 8;
+  const MC_CP_JACOBI_OMEGA = 2.5;
+  const MC_CP_POST_GS_STAT_PASSES = 2;
   const MC_FOLD_PAIR_STIFFNESS = 0.50;
   const MC_ARCH_SCALE = 0.96;
   const MC_ROT_Z_SCALE = 0.42;
@@ -2974,8 +2977,21 @@
       }
     };
 
-    const projectEdges = (eStiff, loR = 1.0, hiR = 1.0) => {
+    const numNodes = pos.length;
+    const jacAccX = statProjFn !== null ? new Float64Array(numNodes) : null;
+    const jacAccY = statProjFn !== null ? new Float64Array(numNodes) : null;
+    const jacAccZ = statProjFn !== null ? new Float64Array(numNodes) : null;
+    const jacCnt = statProjFn !== null ? new Int32Array(numNodes) : null;
+
+    const projectEdges = (eStiff, loR = 1.0, hiR = 1.0, jacobiOmega = 0.0) => {
       const hasDeadband = loR < hiR;
+      const useJacobi = jacobiOmega > 0.0 && jacAccX !== null;
+      if (useJacobi) {
+        jacAccX.fill(0.0);
+        jacAccY.fill(0.0);
+        jacAccZ.fill(0.0);
+        jacCnt.fill(0);
+      }
       for (let ei = 0; ei < edgeList.length; ei++) {
         const { a, b, l0 } = edgeList[ei];
         const pa = pos[a], pb = pos[b];
@@ -2999,8 +3015,35 @@
         const wa = nodePinned[a] ? 0.0 : 1.0;
         const wb = nodePinned[b] ? 0.0 : 1.0;
         const corr = (eStiff * err) / (wa + wb);
-        if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
-        if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
+        if (useJacobi) {
+          if (wa) {
+            jacAccX[a] += dx * corr;
+            jacAccY[a] += dy * corr;
+            jacAccZ[a] += dz * corr;
+            jacCnt[a] += 1;
+          }
+          if (wb) {
+            jacAccX[b] -= dx * corr;
+            jacAccY[b] -= dy * corr;
+            jacAccZ[b] -= dz * corr;
+            jacCnt[b] += 1;
+          }
+        } else {
+          if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
+          if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
+        }
+      }
+      if (useJacobi) {
+        for (let vi = 0; vi < numNodes; vi++) {
+          const c = jacCnt[vi];
+          if (c > 0) {
+            const scA = jacobiOmega / c;
+            const paA = pos[vi];
+            paA[0] += jacAccX[vi] * scA;
+            paA[1] += jacAccY[vi] * scA;
+            paA[2] += jacAccZ[vi] * scA;
+          }
+        }
       }
     };
 
@@ -3033,7 +3076,8 @@
     };
 
     for (let iter = 0; iter < iterations; iter++) {
-      projectEdges(MC_EDGE_STIFFNESS, 1.0, 1.0);
+      const jacW = (statProjFn !== null && iter < MC_CP_JACOBI_ITERS) ? MC_CP_JACOBI_OMEGA : 0.0;
+      projectEdges(MC_EDGE_STIFFNESS, 1.0, 1.0, jacW);
       projectFp();
       projectMmZ(true, wLate);
       const refreshPeel = (iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === iterations - 1);
@@ -3061,6 +3105,11 @@
         (gIt === 0 && iterations <= 0) ||
         (gsEdgeStiff > 0.0 && ((gIt % MC_PEEL_REFRESH_STRIDE === 0) || (gIt === zGsIters - 1)));
       applyZClamps(refreshGs, wLate);
+    }
+    if (statProjFn !== null) {
+      for (let sp = 0; sp < MC_CP_POST_GS_STAT_PASSES; sp++) {
+        statProjFn(1.0);
+      }
     }
   }
 

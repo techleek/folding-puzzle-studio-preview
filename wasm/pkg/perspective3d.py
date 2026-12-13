@@ -71,6 +71,9 @@ _LAYER_STEP_HINGED = 0.038
 _BASE_HOVER = 0.05
 _MC_PBD_ITERATIONS = 22
 _MC_EDGE_STIFFNESS = 0.68
+_MC_CP_JACOBI_ITERS = 8  # Initial symmetric Jacobi edge-projection passes on CP collapses to avoid GS branch flips
+_MC_CP_JACOBI_OMEGA = 2.5  # Over-relaxation factor for initial CP Jacobi edge-projection passes
+_MC_CP_POST_GS_STAT_PASSES = 2  # Final stationary-clearance passes after Z-GS clamps and mov-mov separation
 _MC_FOLD_PAIR_STIFFNESS = 0.50
 _MC_ARCH_SCALE = 0.96
 _MC_ROT_Z_SCALE = 0.42
@@ -1711,10 +1714,10 @@ def _relax_mc_vertices_pbd(
     """Relax unpinned multi-crease vertices via PBD edge-length, fold-pair, per-corner mov-mov Z/XY, and final Z clamps.
 
     Per-iteration order:
-      1. Edge-length constraints (`edge_list`)
+      1. Edge-length constraints (`edge_list`; when `stat_proj_fn is not None`, the first `_MC_CP_JACOBI_ITERS` iterations use symmetric over-relaxed Jacobi edge updates with `_MC_CP_JACOBI_OMEGA` to avoid directional GS branch flips, then switch to Gauss-Seidel)
       2. Fold-pair distance & optional XY separation constraints (`fp_list`)
       3. Co-located moving-vs-moving corner Z separation & optional XY alignment (`mm_corner_pairs`, scaled by `w_late = late_weight ** 4` and `xy_align_w`)
-      4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds, followed by `z_gs_iters` post-PBD Gauss-Seidel Z separation/clamp passes (`w_late = late_weight ** 4`).
+      4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds, followed by `z_gs_iters` post-PBD Gauss-Seidel Z separation/clamp passes (`w_late = late_weight ** 4`) and `_MC_CP_POST_GS_STAT_PASSES` final stationary-clearance reconciliation passes when `stat_proj_fn is not None`.
 
     When `late_weight == 1.0` and `late_slack == 0.0` (the defaults), late caps/floors (`v_late_*`,
     `v_lifted_late_cap_base`, `v_lowered_late_floor_base`) act as strict clamps identical to the always-active
@@ -1743,8 +1746,15 @@ def _relax_mc_vertices_pbd(
         lw2 = lw_clamped * lw_clamped
         w_late = lw2 * lw2
 
-    def _project_edges(e_stiff: float, lo_r: float = 1.0, hi_r: float = 1.0) -> None:
+    def _project_edges(
+        e_stiff: float,
+        lo_r: float = 1.0,
+        hi_r: float = 1.0,
+        jacobi_omega: float = 0.0,
+    ) -> None:
         has_deadband = lo_r < hi_r
+        acc: Optional[Dict[_MCVKey, List[float]]] = {} if jacobi_omega > 0.0 else None
+        cnt: Optional[Dict[_MCVKey, int]] = {} if jacobi_omega > 0.0 else None
         for (a_v, b_v), l0 in edge_list:
             pa, pb = pos[a_v], pos[b_v]
             dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
@@ -1765,14 +1775,45 @@ def _relax_mc_vertices_pbd(
             wa = 0.0 if a_v in pinned else 1.0
             wb = 0.0 if b_v in pinned else 1.0
             corr = e_stiff * err / (wa + wb)
-            if wa:
-                pa[0] += dx * corr
-                pa[1] += dy * corr
-                pa[2] += dz * corr
-            if wb:
-                pb[0] -= dx * corr
-                pb[1] -= dy * corr
-                pb[2] -= dz * corr
+            if acc is not None and cnt is not None:
+                if wa:
+                    d_x, d_y, d_z = dx * corr, dy * corr, dz * corr
+                    a0 = acc.get(a_v)
+                    if a0 is None:
+                        acc[a_v] = [d_x, d_y, d_z]
+                        cnt[a_v] = 1
+                    else:
+                        a0[0] += d_x
+                        a0[1] += d_y
+                        a0[2] += d_z
+                        cnt[a_v] += 1
+                if wb:
+                    d_x, d_y, d_z = dx * corr, dy * corr, dz * corr
+                    b0 = acc.get(b_v)
+                    if b0 is None:
+                        acc[b_v] = [-d_x, -d_y, -d_z]
+                        cnt[b_v] = 1
+                    else:
+                        b0[0] -= d_x
+                        b0[1] -= d_y
+                        b0[2] -= d_z
+                        cnt[b_v] += 1
+            else:
+                if wa:
+                    pa[0] += dx * corr
+                    pa[1] += dy * corr
+                    pa[2] += dz * corr
+                if wb:
+                    pb[0] -= dx * corr
+                    pb[1] -= dy * corr
+                    pb[2] -= dz * corr
+        if acc is not None and cnt is not None:
+            for vk_a, dv in acc.items():
+                sc_a = jacobi_omega / cnt[vk_a]
+                pa_a = pos[vk_a]
+                pa_a[0] += dv[0] * sc_a
+                pa_a[1] += dv[1] * sc_a
+                pa_a[2] += dv[2] * sc_a
 
     def _project_fp() -> None:
         for (a_v, b_v), d_max in fp_list:
@@ -1939,7 +1980,8 @@ def _relax_mc_vertices_pbd(
                         pos[vk][2] += w_pkt * (zf_eff - pos[vk][2])
 
     for it in range(iterations):
-        _project_edges(_MC_EDGE_STIFFNESS, 1.0, 1.0)
+        jac_w = _MC_CP_JACOBI_OMEGA if (stat_proj_fn is not None and it < _MC_CP_JACOBI_ITERS) else 0.0
+        _project_edges(_MC_EDGE_STIFFNESS, 1.0, 1.0, jac_w)
         _project_fp()
         _project_mm_z(True, w_late)
         refresh_peel = (it % _MC_PEEL_REFRESH_STRIDE == 0) or (it == iterations - 1)
@@ -1968,6 +2010,9 @@ def _relax_mc_vertices_pbd(
             or (gs_edge_stiff > 0.0 and ((g_it % _MC_PEEL_REFRESH_STRIDE == 0) or (g_it == z_gs_iters - 1)))
         )
         _apply_z_clamps(refresh_gs, w_late)
+    if stat_proj_fn is not None:
+        for _ in range(_MC_CP_POST_GS_STAT_PASSES):
+            stat_proj_fn(1.0)
 
 
 def _squash_kinematics_schedule(
