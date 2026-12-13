@@ -146,8 +146,6 @@
   const HEAVY_MESH_TRI_LIMIT = 384;
   const MC_PBD_ITERATIONS = 22;
   const MC_EDGE_STIFFNESS = 0.68;
-  const MC_CP_JACOBI_ITERS = 10;
-  const MC_CP_JACOBI_OMEGA = 1.0;
   const MC_CP_POST_GS_MAX_STAT_PASSES = 10;
   const MC_CP_POST_GS_STAT_PEN_TOL = 0.005;
   const MC_CP_POST_GS_STAT_DELTA_TOL = 1e-4;
@@ -2981,23 +2979,11 @@
       }
     };
 
-    const numNodes = pos.length;
-    const jacAccX = statProjFn !== null ? new Float64Array(numNodes) : null;
-    const jacAccY = statProjFn !== null ? new Float64Array(numNodes) : null;
-    const jacAccZ = statProjFn !== null ? new Float64Array(numNodes) : null;
-    const jacCnt = statProjFn !== null ? new Int32Array(numNodes) : null;
-
-    const projectEdges = (eStiff, loR = 1.0, hiR = 1.0, jacobiOmega = 0.0) => {
+    const projectEdges = (eStiff, loR = 1.0, hiR = 1.0, rev = false) => {
       const hasDeadband = loR < hiR;
-      const useJacobi = jacobiOmega > 0.0 && jacAccX !== null;
-      if (useJacobi) {
-        jacAccX.fill(0.0);
-        jacAccY.fill(0.0);
-        jacAccZ.fill(0.0);
-        jacCnt.fill(0);
-      }
-      for (let ei = 0; ei < edgeList.length; ei++) {
-        const { a, b, l0 } = edgeList[ei];
+      const nEdges = edgeList.length;
+      for (let idx = 0; idx < nEdges; idx++) {
+        const { a, b, l0 } = edgeList[rev ? (nEdges - 1 - idx) : idx];
         const pa = pos[a], pb = pos[b];
         const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
         const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
@@ -3019,35 +3005,8 @@
         const wa = nodePinned[a] ? 0.0 : 1.0;
         const wb = nodePinned[b] ? 0.0 : 1.0;
         const corr = (eStiff * err) / (wa + wb);
-        if (useJacobi) {
-          if (wa) {
-            jacAccX[a] += dx * corr;
-            jacAccY[a] += dy * corr;
-            jacAccZ[a] += dz * corr;
-            jacCnt[a] += 1;
-          }
-          if (wb) {
-            jacAccX[b] -= dx * corr;
-            jacAccY[b] -= dy * corr;
-            jacAccZ[b] -= dz * corr;
-            jacCnt[b] += 1;
-          }
-        } else {
-          if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
-          if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
-        }
-      }
-      if (useJacobi) {
-        for (let vi = 0; vi < numNodes; vi++) {
-          const c = jacCnt[vi];
-          if (c > 0) {
-            const scA = jacobiOmega / c;
-            const paA = pos[vi];
-            paA[0] += jacAccX[vi] * scA;
-            paA[1] += jacAccY[vi] * scA;
-            paA[2] += jacAccZ[vi] * scA;
-          }
-        }
+        if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
+        if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
       }
     };
 
@@ -3080,8 +3039,12 @@
     };
 
     for (let iter = 0; iter < iterations; iter++) {
-      const jacW = (statProjFn !== null && iter < MC_CP_JACOBI_ITERS) ? MC_CP_JACOBI_OMEGA : 0.0;
-      projectEdges(MC_EDGE_STIFFNESS, 1.0, 1.0, jacW);
+      if (statProjFn !== null) {
+        projectEdges(0.5 * MC_EDGE_STIFFNESS, 1.0, 1.0, false);
+        projectEdges(0.5 * MC_EDGE_STIFFNESS, 1.0, 1.0, true);
+      } else {
+        projectEdges(MC_EDGE_STIFFNESS, 1.0, 1.0, false);
+      }
       projectFp();
       projectMmZ(true, wLate);
       const refreshPeel = (iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === iterations - 1);
@@ -4014,6 +3977,12 @@
           if (sCap < Infinity) {
             if (hasHardFlr && sCap < hardFlr) sCap = hardFlr;
             if (sCap < cap) cap = sCap;
+          }
+          const l1Flr = hardFlrSnap[nid];
+          const l1Cap = hardCapSnap[nid];
+          if (l1Flr > -Infinity && l1Cap < Infinity && l1Flr > l1Cap) {
+            flr = l1Flr;
+            cap = l1Cap;
           }
           const hasFlr = flr > -Infinity;
           const hasCap = cap < Infinity;

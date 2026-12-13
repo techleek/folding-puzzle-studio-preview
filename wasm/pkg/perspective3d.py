@@ -71,8 +71,6 @@ _LAYER_STEP_HINGED = 0.038
 _BASE_HOVER = 0.05
 _MC_PBD_ITERATIONS = 22
 _MC_EDGE_STIFFNESS = 0.68
-_MC_CP_JACOBI_ITERS = 10  # Initial symmetric averaged-Jacobi edge-projection passes on CP collapses to avoid GS branch flips
-_MC_CP_JACOBI_OMEGA = 1.0  # Non-overshooting relaxation factor for initial CP Jacobi edge-projection passes
 _MC_CP_POST_GS_MAX_STAT_PASSES = 10  # Max final stationary-clearance reconciliation passes after Z-GS clamps
 _MC_CP_POST_GS_STAT_PEN_TOL = 0.005  # Stop post-GS stationary projection once pre-pass penetration <= tol (half 0.01 eps)
 _MC_CP_POST_GS_STAT_DELTA_TOL = 1e-4  # Stop post-GS stationary projection once max vertex Z shift reaches fixed point
@@ -1718,7 +1716,7 @@ def _relax_mc_vertices_pbd(
     """Relax unpinned multi-crease vertices via PBD edge-length, fold-pair, per-corner mov-mov Z/XY, and final Z clamps.
 
     Per-iteration order:
-      1. Edge-length constraints (`edge_list`; when `stat_proj_fn is not None`, the first `_MC_CP_JACOBI_ITERS` iterations use symmetric averaged Jacobi edge updates with `_MC_CP_JACOBI_OMEGA` to avoid directional GS branch flips, then switch to Gauss-Seidel)
+      1. Edge-length constraints (`edge_list`; when `stat_proj_fn is not None`, each iteration runs paired forward and backward half-stiffness Gauss-Seidel sweeps at `0.5 * _MC_EDGE_STIFFNESS` to preserve symmetry without Jacobi overshoot)
       2. Fold-pair distance & optional XY separation constraints (`fp_list`)
       3. Co-located moving-vs-moving corner Z separation & optional XY alignment (`mm_corner_pairs`, scaled by `w_late = late_weight ** 4` and `xy_align_w`)
       4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds, followed by `z_gs_iters` post-PBD Gauss-Seidel Z separation/clamp passes (`w_late = late_weight ** 4`) and up to `_MC_CP_POST_GS_MAX_STAT_PASSES` residual-gated stationary-clearance reconciliation passes (`<= _MC_CP_POST_GS_STAT_PEN_TOL`) when `stat_proj_fn is not None`.
@@ -1754,12 +1752,10 @@ def _relax_mc_vertices_pbd(
         e_stiff: float,
         lo_r: float = 1.0,
         hi_r: float = 1.0,
-        jacobi_omega: float = 0.0,
+        rev: bool = False,
     ) -> None:
         has_deadband = lo_r < hi_r
-        acc: Optional[Dict[_MCVKey, List[float]]] = {} if jacobi_omega > 0.0 else None
-        cnt: Optional[Dict[_MCVKey, int]] = {} if jacobi_omega > 0.0 else None
-        for (a_v, b_v), l0 in edge_list:
+        for (a_v, b_v), l0 in (reversed(edge_list) if rev else edge_list):
             pa, pb = pos[a_v], pos[b_v]
             dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
             dist_l = math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -1779,45 +1775,14 @@ def _relax_mc_vertices_pbd(
             wa = 0.0 if a_v in pinned else 1.0
             wb = 0.0 if b_v in pinned else 1.0
             corr = e_stiff * err / (wa + wb)
-            if acc is not None and cnt is not None:
-                if wa:
-                    d_x, d_y, d_z = dx * corr, dy * corr, dz * corr
-                    a0 = acc.get(a_v)
-                    if a0 is None:
-                        acc[a_v] = [d_x, d_y, d_z]
-                        cnt[a_v] = 1
-                    else:
-                        a0[0] += d_x
-                        a0[1] += d_y
-                        a0[2] += d_z
-                        cnt[a_v] += 1
-                if wb:
-                    d_x, d_y, d_z = dx * corr, dy * corr, dz * corr
-                    b0 = acc.get(b_v)
-                    if b0 is None:
-                        acc[b_v] = [-d_x, -d_y, -d_z]
-                        cnt[b_v] = 1
-                    else:
-                        b0[0] -= d_x
-                        b0[1] -= d_y
-                        b0[2] -= d_z
-                        cnt[b_v] += 1
-            else:
-                if wa:
-                    pa[0] += dx * corr
-                    pa[1] += dy * corr
-                    pa[2] += dz * corr
-                if wb:
-                    pb[0] -= dx * corr
-                    pb[1] -= dy * corr
-                    pb[2] -= dz * corr
-        if acc is not None and cnt is not None:
-            for vk_a, dv in acc.items():
-                sc_a = jacobi_omega / cnt[vk_a]
-                pa_a = pos[vk_a]
-                pa_a[0] += dv[0] * sc_a
-                pa_a[1] += dv[1] * sc_a
-                pa_a[2] += dv[2] * sc_a
+            if wa:
+                pa[0] += dx * corr
+                pa[1] += dy * corr
+                pa[2] += dz * corr
+            if wb:
+                pb[0] -= dx * corr
+                pb[1] -= dy * corr
+                pb[2] -= dz * corr
 
     def _project_fp() -> None:
         for (a_v, b_v), d_max in fp_list:
@@ -1984,8 +1949,11 @@ def _relax_mc_vertices_pbd(
                         pos[vk][2] += w_pkt * (zf_eff - pos[vk][2])
 
     for it in range(iterations):
-        jac_w = _MC_CP_JACOBI_OMEGA if (stat_proj_fn is not None and it < _MC_CP_JACOBI_ITERS) else 0.0
-        _project_edges(_MC_EDGE_STIFFNESS, 1.0, 1.0, jac_w)
+        if stat_proj_fn is not None:
+            _project_edges(0.5 * _MC_EDGE_STIFFNESS, 1.0, 1.0, False)
+            _project_edges(0.5 * _MC_EDGE_STIFFNESS, 1.0, 1.0, True)
+        else:
+            _project_edges(_MC_EDGE_STIFFNESS, 1.0, 1.0, False)
         _project_fp()
         _project_mm_z(True, w_late)
         refresh_peel = (it % _MC_PEEL_REFRESH_STRIDE == 0) or (it == iterations - 1)
@@ -3698,6 +3666,11 @@ def _solve_multi_crease_3d(
                     if cap is None or s_cap < cap:
                         cap = s_cap
                 cur = pos[vk][2]
+                l1_flr = hard_flr_snap.get(vk)
+                l1_cap = hard_cap_snap.get(vk)
+                if l1_flr is not None and l1_cap is not None and l1_flr > l1_cap:
+                    flr = l1_flr
+                    cap = l1_cap
                 if flr is not None and cap is not None and flr > cap:
                     new_z = cur + w_proj * (0.5 * (flr + cap) - cur)
                 else:
