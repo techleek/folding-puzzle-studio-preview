@@ -71,9 +71,13 @@ _LAYER_STEP_HINGED = 0.038
 _BASE_HOVER = 0.05
 _MC_PBD_ITERATIONS = 22
 _MC_EDGE_STIFFNESS = 0.68
-_MC_CP_JACOBI_ITERS = 8  # Initial symmetric Jacobi edge-projection passes on CP collapses to avoid GS branch flips
-_MC_CP_JACOBI_OMEGA = 2.5  # Over-relaxation factor for initial CP Jacobi edge-projection passes
-_MC_CP_POST_GS_STAT_PASSES = 2  # Final stationary-clearance passes after Z-GS clamps and mov-mov separation
+_MC_CP_JACOBI_ITERS = 10  # Initial symmetric averaged-Jacobi edge-projection passes on CP collapses to avoid GS branch flips
+_MC_CP_JACOBI_OMEGA = 1.0  # Non-overshooting relaxation factor for initial CP Jacobi edge-projection passes
+_MC_CP_POST_GS_MAX_STAT_PASSES = 10  # Max final stationary-clearance reconciliation passes after Z-GS clamps
+_MC_CP_POST_GS_STAT_PEN_TOL = 0.005  # Stop post-GS stationary projection once pre-pass penetration <= tol (half 0.01 eps)
+_MC_CP_POST_GS_STAT_DELTA_TOL = 1e-4  # Stop post-GS stationary projection once max vertex Z shift reaches fixed point
+_MC_CP_STAT_PKT_SKIRT = 0.18  # Exterior XY bevel width around tilted CP pocket faces during Z-GS projection
+_MC_CP_STAT_PKT_SLOPE = 1.5  # Vertical bevel slope (dz per XY unit) tapering pocket clearance off free edges
 _MC_FOLD_PAIR_STIFFNESS = 0.50
 _MC_ARCH_SCALE = 0.96
 _MC_ROT_Z_SCALE = 0.42
@@ -1709,15 +1713,15 @@ def _relax_mc_vertices_pbd(
     lift_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None,
     low_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None,
     pocket_late_weight: Optional[float] = None,
-    stat_proj_fn: Optional[Callable[[float], None]] = None,
+    stat_proj_fn: Optional[Callable[[float], float]] = None,
 ) -> None:
     """Relax unpinned multi-crease vertices via PBD edge-length, fold-pair, per-corner mov-mov Z/XY, and final Z clamps.
 
     Per-iteration order:
-      1. Edge-length constraints (`edge_list`; when `stat_proj_fn is not None`, the first `_MC_CP_JACOBI_ITERS` iterations use symmetric over-relaxed Jacobi edge updates with `_MC_CP_JACOBI_OMEGA` to avoid directional GS branch flips, then switch to Gauss-Seidel)
+      1. Edge-length constraints (`edge_list`; when `stat_proj_fn is not None`, the first `_MC_CP_JACOBI_ITERS` iterations use symmetric averaged Jacobi edge updates with `_MC_CP_JACOBI_OMEGA` to avoid directional GS branch flips, then switch to Gauss-Seidel)
       2. Fold-pair distance & optional XY separation constraints (`fp_list`)
       3. Co-located moving-vs-moving corner Z separation & optional XY alignment (`mm_corner_pairs`, scaled by `w_late = late_weight ** 4` and `xy_align_w`)
-      4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds, followed by `z_gs_iters` post-PBD Gauss-Seidel Z separation/clamp passes (`w_late = late_weight ** 4`) and `_MC_CP_POST_GS_STAT_PASSES` final stationary-clearance reconciliation passes when `stat_proj_fn is not None`.
+      4. Hard & smooth-ramped Z floors and caps LAST so earlier passes never violate Z bounds, followed by `z_gs_iters` post-PBD Gauss-Seidel Z separation/clamp passes (`w_late = late_weight ** 4`) and up to `_MC_CP_POST_GS_MAX_STAT_PASSES` residual-gated stationary-clearance reconciliation passes (`<= _MC_CP_POST_GS_STAT_PEN_TOL`) when `stat_proj_fn is not None`.
 
     When `late_weight == 1.0` and `late_slack == 0.0` (the defaults), late caps/floors (`v_late_*`,
     `v_lifted_late_cap_base`, `v_lowered_late_floor_base`) act as strict clamps identical to the always-active
@@ -2011,8 +2015,9 @@ def _relax_mc_vertices_pbd(
         )
         _apply_z_clamps(refresh_gs, w_late)
     if stat_proj_fn is not None:
-        for _ in range(_MC_CP_POST_GS_STAT_PASSES):
-            stat_proj_fn(1.0)
+        for _ in range(_MC_CP_POST_GS_MAX_STAT_PASSES):
+            if stat_proj_fn(1.0) <= _MC_CP_POST_GS_STAT_PEN_TOL:
+                break
 
 
 def _squash_kinematics_schedule(
@@ -3383,7 +3388,7 @@ def _solve_multi_crease_3d(
 
     cp_lift_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None
     cp_low_dz_comp_fn: Optional[Callable[[int, float, float], float]] = None
-    cp_stat_proj_fn: Optional[Callable[[float], None]] = None
+    cp_stat_proj_fn: Optional[Callable[[float], float]] = None
     if use_cp_monotone:
         assert z_post_fn is not None
         stat_tris: List[Tuple[int, int, int, Tuple[float, float, float, float], List[Vec2], List[float]]] = []
@@ -3476,11 +3481,14 @@ def _solve_multi_crease_3d(
             for m in moving_ids
         ]
 
-        def _cp_stat_proj_fn(w_proj: float) -> None:
+        def _cp_stat_proj_fn(w_proj: float) -> float:
             if not stat_tris:
-                return
+                return 0.0
+            max_pen = 0.0
             req_floor: Dict[_MCVKey, float] = {}
             req_cap: Dict[_MCVKey, float] = {}
+            soft_floor: Dict[_MCVKey, float] = {}
+            soft_cap: Dict[_MCVKey, float] = {}
 
             def _add_flr(vk: _MCVKey, val: float) -> None:
                 if vk not in req_floor or val > req_floor[vk]:
@@ -3489,6 +3497,14 @@ def _solve_multi_crease_3d(
             def _add_cap(vk: _MCVKey, val: float) -> None:
                 if vk not in req_cap or val < req_cap[vk]:
                     req_cap[vk] = val
+
+            def _add_soft_flr(vk: _MCVKey, val: float) -> None:
+                if vk not in soft_floor or val > soft_floor[vk]:
+                    soft_floor[vk] = val
+
+            def _add_soft_cap(vk: _MCVKey, val: float) -> None:
+                if vk not in soft_cap or val < soft_cap[vk]:
+                    soft_cap[vk] = val
 
             ov_pairs: List[
                 Tuple[
@@ -3503,6 +3519,9 @@ def _solve_multi_crease_3d(
                     List[float],
                 ]
             ] = []
+            pad_s = _MC_CP_STAT_PKT_SKIRT if w_proj > 0.5 else 0.0
+            pad_s2 = pad_s * pad_s
+            bb_pad = pad_s if pad_s > 1e-6 else 1e-6
             for m, mvks, mzp, moffs in mov_tri_vks:
                 vk0, vk1, vk2 = mvks
                 p0, p1, p2 = pos[vk0], pos[vk1], pos[vk2]
@@ -3515,8 +3534,8 @@ def _solve_multi_crease_3d(
                 my1 = max(p0[1], p1[1], p2[1])
                 m2 = ((p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1]))
                 seen_s: Set[int] = set()
-                for gx_i in range(math.floor(mx0), math.floor(mx1) + 1):
-                    for gy_i in range(math.floor(my0), math.floor(my1) + 1):
+                for gx_i in range(math.floor(mx0 - pad_s), math.floor(mx1 + pad_s) + 1):
+                    for gy_i in range(math.floor(my0 - pad_s), math.floor(my1 + pad_s) + 1):
                         for idx_s in stat_grid.get((gx_i, gy_i), ()):
                             if idx_s in seen_s:
                                 continue
@@ -3524,18 +3543,46 @@ def _solve_multi_crease_3d(
                             sid, szp, _is_pkt, (sx0, sx1, sy0, sy1), s2_t, szv = stat_tris[idx_s]
                             if szp == mzp:
                                 continue
-                            if mx1 < sx0 - 1e-6 or mx0 > sx1 + 1e-6 or my1 < sy0 - 1e-6 or my0 > sy1 + 1e-6:
+                            if mx1 < sx0 - bb_pad or mx0 > sx1 + bb_pad or my1 < sy0 - bb_pad or my0 > sy1 + bb_pad:
                                 continue
                             need_above = mzp > szp
                             zs_pair = _z_sep_pair(m, sid)
-                            ov_pairs.append((m, mvks, mfree, m2, moffs, need_above, zs_pair, s2_t, szv))
+                            is_ov = not (
+                                mx1 < sx0 - 1e-6 or mx0 > sx1 + 1e-6 or my1 < sy0 - 1e-6 or my0 > sy1 + 1e-6
+                            )
+                            if is_ov:
+                                ov_pairs.append((m, mvks, mfree, m2, moffs, need_above, zs_pair, s2_t, szv))
+                            want_skirt = (pad_s > 0.0) and (
+                                (_is_pkt < 0 and need_above) or (_is_pkt > 0 and not need_above)
+                            )
                             for ci in range(3):
                                 if not mfree[ci]:
                                     continue
-                                b = _pt_in_tri_bary_2d(m2[ci][0], m2[ci][1], s2_t, eps=1e-6)
+                                b = _pt_in_tri_bary_2d(m2[ci][0], m2[ci][1], s2_t, eps=1e-6) if is_ov else None
                                 if b is None:
+                                    if want_skirt:
+                                        px_c, py_c = m2[ci]
+                                        if sx0 - pad_s <= px_c <= sx1 + pad_s and sy0 - pad_s <= py_c <= sy1 + pad_s:
+                                            d2_e, (l0_e, l1_e, l2_e) = _closest_pt_tri_2d(px_c, py_c, s2_t)
+                                            if 0.0 < d2_e < pad_s2:
+                                                d_e = math.sqrt(d2_e)
+                                                zs_e = l0_e * szv[0] + l1_e * szv[1] + l2_e * szv[2]
+                                                if need_above:
+                                                    _add_soft_flr(
+                                                        mvks[ci],
+                                                        zs_e + zs_pair - _MC_CP_STAT_PKT_SLOPE * d_e - moffs[ci],
+                                                    )
+                                                else:
+                                                    _add_soft_cap(
+                                                        mvks[ci],
+                                                        zs_e - zs_pair + _MC_CP_STAT_PKT_SLOPE * d_e - moffs[ci],
+                                                    )
                                     continue
                                 zs = b[0] * szv[0] + b[1] * szv[1] + b[2] * szv[2]
+                                zm_c = pos[mvks[ci]][2] + moffs[ci]
+                                pen_c = (zs - zm_c) if need_above else (zm_c - zs)
+                                if pen_c > max_pen:
+                                    max_pen = pen_c
                                 if need_above:
                                     _add_flr(mvks[ci], zs + zs_pair - moffs[ci])
                                 else:
@@ -3574,6 +3621,9 @@ def _solve_multi_crease_3d(
                             continue
                     zs = szv[sj]
                     zm = b[0] * (p0[2] + o0) + b[1] * (p1[2] + o1) + b[2] * (p2[2] + o2)
+                    pen_s = (zs - zm) if need_above else (zm - zs)
+                    if pen_s > max_pen:
+                        max_pen = pen_s
                     req_s = zs_pair * free_b
                     err = ((zs + req_s) - zm) if need_above else ((zs - req_s) - zm)
                     if (need_above and err > 1e-12) or ((not need_above) and err < -1e-12):
@@ -3608,6 +3658,9 @@ def _solve_multi_crease_3d(
                         zm = (1.0 - u) * (pos[mvks[ia]][2] + moffs[ia]) + u * (
                             pos[mvks[ib]][2] + moffs[ib]
                         )
+                        pen_e = (zs - zm) if need_above else (zm - zs)
+                        if pen_e > max_pen:
+                            max_pen = pen_e
                         req_s = zs_pair * free_w
                         err = ((zs + req_s) - zm) if need_above else ((zs - req_s) - zm)
                         if (need_above and err > 1e-12) or ((not need_above) and err < -1e-12):
@@ -3624,18 +3677,40 @@ def _solve_multi_crease_3d(
                                     _add_flr(mvks[ib], tval)
                                 else:
                                     _add_cap(mvks[ib], tval)
-            for vk in sorted(set(req_floor.keys()) | set(req_cap.keys())):
-                flr = req_floor.get(vk)
-                cap = req_cap.get(vk)
+            max_corr = 0.0
+            for vk in sorted(
+                set(req_floor.keys()) | set(req_cap.keys()) | set(soft_floor.keys()) | set(soft_cap.keys())
+            ):
+                hard_flr = req_floor.get(vk)
+                hard_cap = req_cap.get(vk)
+                flr = hard_flr
+                cap = hard_cap
+                s_flr = soft_floor.get(vk)
+                s_cap = soft_cap.get(vk)
+                if s_flr is not None:
+                    if hard_cap is not None and s_flr > hard_cap:
+                        s_flr = hard_cap
+                    if flr is None or s_flr > flr:
+                        flr = s_flr
+                if s_cap is not None:
+                    if hard_flr is not None and s_cap < hard_flr:
+                        s_cap = hard_flr
+                    if cap is None or s_cap < cap:
+                        cap = s_cap
                 cur = pos[vk][2]
                 if flr is not None and cap is not None and flr > cap:
-                    pos[vk][2] = cur + w_proj * (0.5 * (flr + cap) - cur)
+                    new_z = cur + w_proj * (0.5 * (flr + cap) - cur)
                 else:
-                    if flr is not None and cur < flr:
-                        cur = cur + w_proj * (flr - cur)
-                    if cap is not None and cur > cap:
-                        cur = cur + w_proj * (cap - cur)
-                    pos[vk][2] = cur
+                    new_z = cur
+                    if flr is not None and new_z < flr:
+                        new_z = new_z + w_proj * (flr - new_z)
+                    if cap is not None and new_z > cap:
+                        new_z = new_z + w_proj * (cap - new_z)
+                dz_c = abs(new_z - cur)
+                if dz_c > max_corr:
+                    max_corr = dz_c
+                pos[vk][2] = new_z
+            return 0.0 if max_corr <= _MC_CP_POST_GS_STAT_DELTA_TOL else max_pen
 
         cp_stat_proj_fn = _cp_stat_proj_fn
     elif is_cp_collapse:

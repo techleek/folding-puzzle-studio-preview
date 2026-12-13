@@ -146,9 +146,13 @@
   const HEAVY_MESH_TRI_LIMIT = 384;
   const MC_PBD_ITERATIONS = 22;
   const MC_EDGE_STIFFNESS = 0.68;
-  const MC_CP_JACOBI_ITERS = 8;
-  const MC_CP_JACOBI_OMEGA = 2.5;
-  const MC_CP_POST_GS_STAT_PASSES = 2;
+  const MC_CP_JACOBI_ITERS = 10;
+  const MC_CP_JACOBI_OMEGA = 1.0;
+  const MC_CP_POST_GS_MAX_STAT_PASSES = 10;
+  const MC_CP_POST_GS_STAT_PEN_TOL = 0.005;
+  const MC_CP_POST_GS_STAT_DELTA_TOL = 1e-4;
+  const MC_CP_STAT_PKT_SKIRT = 0.18;
+  const MC_CP_STAT_PKT_SLOPE = 1.5;
   const MC_FOLD_PAIR_STIFFNESS = 0.50;
   const MC_ARCH_SCALE = 0.96;
   const MC_ROT_Z_SCALE = 0.42;
@@ -3107,8 +3111,8 @@
       applyZClamps(refreshGs, wLate);
     }
     if (statProjFn !== null) {
-      for (let sp = 0; sp < MC_CP_POST_GS_STAT_PASSES; sp++) {
-        statProjFn(1.0);
+      for (let sp = 0; sp < MC_CP_POST_GS_MAX_STAT_PASSES; sp++) {
+        if (statProjFn(1.0) <= MC_CP_POST_GS_STAT_PEN_TOL) break;
       }
     }
   }
@@ -3808,11 +3812,19 @@
       const reqCap = new Float64Array(numNodes);
       const hardCapSnap = new Float64Array(numNodes);
       const hardFlrSnap = new Float64Array(numNodes);
+      const softFloor = new Float64Array(numNodes);
+      const softCap = new Float64Array(numNodes);
 
       cpStatProjFn = (wProj) => {
-        if (statTris.length === 0) return;
+        if (statTris.length === 0) return 0.0;
+        let maxPen = 0.0;
         reqFloor.fill(-Infinity);
         reqCap.fill(Infinity);
+        softFloor.fill(-Infinity);
+        softCap.fill(Infinity);
+        const padS = wProj > 0.5 ? MC_CP_STAT_PKT_SKIRT : 0.0;
+        const padS2 = padS * padS;
+        const bbPad = padS > 1e-6 ? padS : 1e-6;
         const ovPairs = [];
         for (let mi = 0; mi < movTriVks.length; mi++) {
           const { m, mvks, mzp, moffs } = movTriVks[mi];
@@ -3829,8 +3841,8 @@
           const my1 = Math.max(p0[1], p1[1], p2[1]);
           const m2 = [[p0[0], p0[1]], [p1[0], p1[1]], [p2[0], p2[1]]];
           const seenS = new Set();
-          const gxMin = Math.floor(mx0), gxMax = Math.floor(mx1);
-          const gyMin = Math.floor(my0), gyMax = Math.floor(my1);
+          const gxMin = Math.floor(mx0 - padS), gxMax = Math.floor(mx1 + padS);
+          const gyMin = Math.floor(my0 - padS), gyMax = Math.floor(my1 + padS);
           for (let gxI = gxMin; gxI <= gxMax; gxI++) {
             for (let gyI = gyMin; gyI <= gyMax; gyI++) {
               const cell = statGrid.get(`${gxI},${gyI}`);
@@ -3839,17 +3851,43 @@
                 const idxS = cell[cIdx];
                 if (seenS.has(idxS)) continue;
                 seenS.add(idxS);
-                const { sid, szp, bx0, bx1, by0, by1, s2: s2T, szv } = statTris[idxS];
+                const { sid, szp, isPkt, bx0, bx1, by0, by1, s2: s2T, szv } = statTris[idxS];
                 if (szp === mzp) continue;
-                if (mx1 < bx0 - 1e-6 || mx0 > bx1 + 1e-6 || my1 < by0 - 1e-6 || my0 > by1 + 1e-6) continue;
+                if (mx1 < bx0 - bbPad || mx0 > bx1 + bbPad || my1 < by0 - bbPad || my0 > by1 + bbPad) continue;
                 const needAbove = mzp > szp;
                 const zsPair = zSepPair(m, sid);
-                ovPairs.push({ m, mvks, mfree, m2, moffs, needAbove, zsPair, s2T, szv });
+                const isOv = !(mx1 < bx0 - 1e-6 || mx0 > bx1 + 1e-6 || my1 < by0 - 1e-6 || my0 > by1 + 1e-6);
+                if (isOv) {
+                  ovPairs.push({ m, mvks, mfree, m2, moffs, needAbove, zsPair, s2T, szv });
+                }
+                const wantSkirt = padS > 0.0 && ((isPkt < 0 && needAbove) || (isPkt > 0 && !needAbove));
                 for (let ci = 0; ci < 3; ci++) {
                   if (!mfree[ci]) continue;
-                  const b = ptInTriBary2dJS(m2[ci][0], m2[ci][1], s2T, 1e-6);
-                  if (b === null) continue;
+                  const b = isOv ? ptInTriBary2dJS(m2[ci][0], m2[ci][1], s2T, 1e-6) : null;
+                  if (b === null) {
+                    if (wantSkirt) {
+                      const pxC = m2[ci][0], pyC = m2[ci][1];
+                      if (pxC >= bx0 - padS && pxC <= bx1 + padS && pyC >= by0 - padS && pyC <= by1 + padS) {
+                        const [d2E, [l0E, l1E, l2E]] = closestPtTri2dJS(pxC, pyC, s2T);
+                        if (d2E > 0.0 && d2E < padS2) {
+                          const dE = Math.sqrt(d2E);
+                          const zsE = l0E * szv[0] + l1E * szv[1] + l2E * szv[2];
+                          if (needAbove) {
+                            const tv = zsE + zsPair - MC_CP_STAT_PKT_SLOPE * dE - moffs[ci];
+                            if (tv > softFloor[mvks[ci]]) softFloor[mvks[ci]] = tv;
+                          } else {
+                            const tv = zsE - zsPair + MC_CP_STAT_PKT_SLOPE * dE - moffs[ci];
+                            if (tv < softCap[mvks[ci]]) softCap[mvks[ci]] = tv;
+                          }
+                        }
+                      }
+                    }
+                    continue;
+                  }
                   const zs = b[0] * szv[0] + b[1] * szv[1] + b[2] * szv[2];
+                  const zmC = pos[mvks[ci]][2] + moffs[ci];
+                  const penC = needAbove ? (zs - zmC) : (zmC - zs);
+                  if (penC > maxPen) maxPen = penC;
                   if (needAbove) {
                     const tv = zs + zsPair - moffs[ci];
                     if (tv > reqFloor[mvks[ci]]) reqFloor[mvks[ci]] = tv;
@@ -3897,6 +3935,8 @@
             }
             const zs = szv[sj];
             const zm = b[0] * (p0[2] + o0) + b[1] * (p1[2] + o1) + b[2] * (p2[2] + o2);
+            const penS = needAbove ? (zs - zm) : (zm - zs);
+            if (penS > maxPen) maxPen = penS;
             const reqS = zsPair * freeB;
             const err = needAbove ? ((zs + reqS) - zm) : ((zs - reqS) - zm);
             if ((needAbove && err > 1e-12) || (!needAbove && err < -1e-12)) {
@@ -3937,6 +3977,8 @@
               }
               const zs = (1.0 - v) * szv[ja] + v * szv[jb];
               const zm = (1.0 - u) * (pos[mvks[ia]][2] + moffs[ia]) + u * (pos[mvks[ib]][2] + moffs[ib]);
+              const penE = needAbove ? (zs - zm) : (zm - zs);
+              if (penE > maxPen) maxPen = penE;
               const reqS = zsPair * freeW;
               const err = needAbove ? ((zs + reqS) - zm) : ((zs - reqS) - zm);
               if ((needAbove && err > 1e-12) || (!needAbove && err < -1e-12)) {
@@ -3955,21 +3997,41 @@
             }
           }
         }
+        let maxCorr = 0.0;
         for (let nid = 0; nid < numNodes; nid++) {
-          const flr = reqFloor[nid];
-          const cap = reqCap[nid];
+          const hardFlr = reqFloor[nid];
+          const hardCap = reqCap[nid];
+          const hasHardFlr = hardFlr > -Infinity;
+          const hasHardCap = hardCap < Infinity;
+          let flr = hardFlr;
+          let cap = hardCap;
+          let sFlr = softFloor[nid];
+          let sCap = softCap[nid];
+          if (sFlr > -Infinity) {
+            if (hasHardCap && sFlr > hardCap) sFlr = hardCap;
+            if (sFlr > flr) flr = sFlr;
+          }
+          if (sCap < Infinity) {
+            if (hasHardFlr && sCap < hardFlr) sCap = hardFlr;
+            if (sCap < cap) cap = sCap;
+          }
           const hasFlr = flr > -Infinity;
           const hasCap = cap < Infinity;
           if (!hasFlr && !hasCap) continue;
-          let cur = pos[nid][2];
+          const cur = pos[nid][2];
+          let newZ;
           if (hasFlr && hasCap && flr > cap) {
-            pos[nid][2] = cur + wProj * (0.5 * (flr + cap) - cur);
+            newZ = cur + wProj * (0.5 * (flr + cap) - cur);
           } else {
-            if (hasFlr && cur < flr) cur = cur + wProj * (flr - cur);
-            if (hasCap && cur > cap) cur = cur + wProj * (cap - cur);
-            pos[nid][2] = cur;
+            newZ = cur;
+            if (hasFlr && newZ < flr) newZ = newZ + wProj * (flr - newZ);
+            if (hasCap && newZ > cap) newZ = newZ + wProj * (cap - newZ);
           }
+          const dzC = Math.abs(newZ - cur);
+          if (dzC > maxCorr) maxCorr = dzC;
+          pos[nid][2] = newZ;
         }
+        return maxCorr <= MC_CP_POST_GS_STAT_DELTA_TOL ? 0.0 : maxPen;
       };
     }
 
