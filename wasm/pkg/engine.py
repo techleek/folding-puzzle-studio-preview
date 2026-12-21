@@ -3788,6 +3788,226 @@ def _target_guided_beam_search(
     return found_designs
 
 
+def _apply_stage_fold(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    spec: Any,
+    subgrid: int,
+    step_index: int,
+) -> Optional[Tuple[FoldStep, List[TriangleState]]]:
+    """Validate and apply a single preliminary or post-collapse fold stage."""
+    vis_w = topo.grid_w // subgrid
+    vis_h = topo.grid_h // subgrid
+
+    if isinstance(spec, dict):
+        ftype = str(spec.get("fold_type", spec.get("type", "simple")))
+        if ftype in ("squash", "swivel", "waterbomb", "twist"):
+            raw_cp = spec.get("compound_params")
+            if isinstance(raw_cp, dict):
+                cp: Dict[str, object] = dict(raw_cp)
+            else:
+                cp = {
+                    k: v
+                    for k, v in spec.items()
+                    if k not in ("stage", "type", "fold_type", "valley")
+                }
+            try:
+                if not _verify_compound_prev_state(topo, prev_state, ftype, cp, topo.grid_w, sim_h=topo.grid_h):
+                    return None
+                nxt, mov_ids, segs = apply_compound_step(
+                    topo, prev_state, ftype, cp, topo.grid_w, subgrid=subgrid, sim_h=topo.grid_h
+                )
+            except (KeyError, TypeError, ValueError, IndexError):
+                return None
+            if (
+                not mov_ids
+                or not check_mesh_isometry(topo, nxt)
+                or not check_non_crossing(topo, nxt)
+                or not _in_bounds(nxt, topo.grid_w, topo.grid_h)
+            ):
+                return None
+            val = bool(spec.get("valley", not bool(cp.get("invert_z", True))))
+            desc = describe_fold(
+                "MULTI",
+                0,
+                1,
+                val,
+                False,
+                vis_w,
+                fold_type=ftype,
+                subgrid=subgrid,
+                compound_params=cp,
+                grid_h=vis_h,
+            )
+            step = FoldStep(
+                step_index=step_index,
+                kind="MULTI",
+                param=0,
+                move_sign=1,
+                valley=val,
+                is_subset=False,
+                moved_tri_ids=mov_ids,
+                description=desc,
+                fold_type=ftype,
+                tuck_after_z=None,
+                compound_params=cp,
+                crease_segments=segs,
+            )
+            return step, nxt
+
+        kind = spec.get("kind")
+        param = spec.get("param")
+        sign = spec.get("move_sign", spec.get("sign"))
+        valley = spec.get("valley")
+        tuck_after_z = spec.get("tuck_after_z")
+    elif isinstance(spec, (tuple, list)):
+        if len(spec) == 4:
+            kind, param, sign, valley = spec
+            ftype = "simple"
+            tuck_after_z = None
+        elif len(spec) == 5:
+            kind, param, sign, valley, ftype = spec
+            tuck_after_z = None
+        elif len(spec) == 6:
+            kind, param, sign, valley, ftype, tuck_after_z = spec
+        else:
+            return None
+    else:
+        return None
+
+    if (
+        kind not in ("V", "H", "D1", "D2")
+        or type(param) is not int
+        or type(sign) is not int
+        or sign not in (-1, 1)
+        or not isinstance(valley, bool)
+        or ftype not in ("simple", "flap", "pocket_tuck", "inside_reverse", "sink")
+        or (tuck_after_z is not None and type(tuck_after_z) is not int)
+    ):
+        return None
+
+    half_mov = tuple(
+        t.tri_id for t in prev_state if eval_side_4x(kind, param, *t.pos_4x) * sign > 0
+    )
+    if not half_mov or len(half_mov) == len(prev_state):
+        return None
+
+    is_sub = False
+    chosen_tz = tuck_after_z
+    mov: Tuple[int, ...] = half_mov
+    nxt: Optional[List[TriangleState]] = None
+
+    if ftype == "flap":
+        flap_opts = compute_subset_flap_candidates(
+            topo, prev_state, kind, param, sign, valley, include_subset=True
+        )
+        for opt_sub, opt_ids in sorted(flap_opts, key=lambda item: len(item[1])):
+            if not opt_sub:
+                continue
+            cand = apply_fold_to_subset(prev_state, opt_ids, kind, param, valley, fold_type="flap")
+            if (
+                _in_bounds(cand, topo.grid_w, topo.grid_h)
+                and check_mesh_isometry(topo, cand)
+                and _verify_step(topo, prev_state, cand, set(opt_ids), "flap", None, valley, is_subset=True)
+            ):
+                is_sub = True
+                mov = opt_ids
+                chosen_tz = None
+                nxt = cand
+                break
+        if nxt is None:
+            return None
+    elif ftype in ("pocket_tuck", "inside_reverse", "sink") and chosen_tz is None:
+        mset = set(mov)
+        uz = sorted({ts.z for ts in prev_state})
+        if ftype == "sink":
+            levels = uz[:-1]
+        else:
+            vt, mt, rl = find_valid_tuck_and_reverse_levels(topo, prev_state, mset, kind, param, uz)
+            levels = rl if ftype == "inside_reverse" else (vt if valley else mt)
+        for tz_cand in levels:
+            cand = apply_fold_to_subset(
+                prev_state, mov, kind, param, valley, fold_type=ftype, tuck_after_z=tz_cand
+            )
+            if (
+                _in_bounds(cand, topo.grid_w, topo.grid_h)
+                and check_mesh_isometry(topo, cand)
+                and _verify_step(topo, prev_state, cand, mset, ftype, tz_cand, valley, is_subset=False)
+            ):
+                chosen_tz = tz_cand
+                nxt = cand
+                break
+        if nxt is None:
+            return None
+    else:
+        if ftype in ("pocket_tuck", "inside_reverse", "sink") and chosen_tz is None:
+            return None
+        cand = apply_fold_to_subset(
+            prev_state, mov, kind, param, valley, fold_type=ftype, tuck_after_z=chosen_tz
+        )
+        if not (
+            _in_bounds(cand, topo.grid_w, topo.grid_h)
+            and check_mesh_isometry(topo, cand)
+            and _verify_step(topo, prev_state, cand, set(mov), ftype, chosen_tz, valley, is_subset=False)
+        ):
+            return None
+        nxt = cand
+
+    desc = describe_fold(
+        kind,
+        param,
+        sign,
+        valley,
+        is_sub,
+        vis_w,
+        fold_type=ftype,
+        subgrid=subgrid,
+        grid_h=vis_h,
+    )
+    step = FoldStep(
+        step_index=step_index,
+        kind=kind,
+        param=param,
+        move_sign=sign,
+        valley=valley,
+        is_subset=is_sub,
+        moved_tri_ids=mov,
+        description=desc,
+        fold_type=ftype,
+        tuck_after_z=chosen_tz,
+    )
+    return step, nxt
+
+
+def _append_stage_folds(
+    topo: SheetTopology,
+    steps: List[FoldStep],
+    states: List[List[TriangleState]],
+    folds: Sequence[Any],
+    subgrid: int,
+) -> bool:
+    """Replay verified stage folds onto an existing design trajectory."""
+    for spec in folds:
+        res = _apply_stage_fold(topo, states[-1], spec, subgrid, len(steps) + 1)
+        if res is None:
+            return False
+        step, nxt = res
+        steps.append(step)
+        states.append(nxt)
+    return True
+
+
+def _append_locking_folds(
+    topo: SheetTopology,
+    steps: List[FoldStep],
+    states: List[List[TriangleState]],
+    folds: Sequence[Any],
+    subgrid: int,
+) -> bool:
+    """Replay post-collapse locking folds onto a solved packet."""
+    return _append_stage_folds(topo, steps, states, folds, subgrid)
+
+
 def _build_design_from_steps(
     topo: SheetTopology,
     grid_size: int,
@@ -4049,18 +4269,26 @@ def _transform_cp_collapse_step_d4(
     inv_t_map: Sequence[int],
     sub: int,
     old_topo: Optional[SheetTopology] = None,
+    orig_prev_cp: Optional[Sequence[TriangleState]] = None,
 ) -> Tuple[FoldStep, List[TriangleState], Tuple[bool, bool, bool]]:
-    """Transform a `cp_collapse` step and its post-state under unfolded D4 `orig_g`."""
+    """Transform a `cp_collapse` step (`from_flat` or `packet_collapse`) under D4 `orig_g`."""
     from .cp_solver import (
         LayerOrderSolution,
+        PacketLayerOrderSolution,
         _condense_rigid_faces,
+        _condense_rigid_faces_on_subset,
         build_cp_collapse_step,
+        build_packet_cp_collapse_step,
         count_crease_vertices,
         fold_crease_pattern_2d,
+        fold_crease_pattern_2d_on_subset,
+        lift_packet_macro_state,
+        occupied_virtual_tris,
     )
 
     src_topo = topo if old_topo is None else old_topo
     cp: Dict[str, object] = dict(step.compound_params or {})
+    stage_mode = str(cp.get("stage_mode", "from_flat"))
     raw_edges = cp["folded_edges"]
     if not isinstance(raw_edges, (tuple, list, frozenset, set)):
         raise RuntimeError("D4 transform expected sequence folded_edges.")
@@ -4074,11 +4302,148 @@ def _transform_cp_collapse_step_d4(
     raw_tmpl = cp.get("cp_template")
     cp_template = str(raw_tmpl) if raw_tmpl else None
 
+    if stage_mode == "packet_collapse":
+        if orig_prev_cp is None:
+            raise RuntimeError("D4 transform for packet_collapse requires orig_prev_cp.")
+        new_pos4_to_vt = {topo.init_pos_4x[vt]: vt for vt in range(topo.num_tris)}
+        vt_map = [
+            new_pos4_to_vt[
+                _d4_apply_pt(
+                    src_topo.init_pos_4x[vt][0],
+                    src_topo.init_pos_4x[vt][1],
+                    4 * src_topo.grid_w,
+                    *orig_g,
+                    max_y=4 * src_topo.grid_h,
+                )
+            ]
+            for vt in range(src_topo.num_tris)
+        ]
+        inv_vt_map = [0] * topo.num_tris
+        for old_vt, new_vt in enumerate(vt_map):
+            inv_vt_map[new_vt] = old_vt
+
+        edge_lookup = {
+            (min(a, b), max(a, b)): eid
+            for eid, (a, b) in enumerate(topo.edges)
+        }
+        new_mv: Dict[int, str] = {}
+        for eid, pol in zip(orig_edges, mv_str):
+            a, b = src_topo.edges[eid]
+            na, nb = vt_map[a], vt_map[b]
+            new_eid = edge_lookup[(min(na, nb), max(na, nb))]
+            new_mv[new_eid] = pol
+        new_folded_edges = frozenset(new_mv.keys())
+        new_root = vt_map[orig_root]
+        cur_space_d4 = _effective_target_d4(orig_g, orig_flip)
+
+        old_active_tris = occupied_virtual_tris(src_topo, orig_prev_cp)
+        new_active_tris = occupied_virtual_tris(topo, cur_state)
+        centered = fold_crease_pattern_2d_on_subset(
+            topo,
+            new_folded_edges,
+            active_tris=new_active_tris,
+            root_tri=new_root,
+            flip_orientation=orig_flip,
+            center_in_grid=True,
+            shift_grid=None,
+        )
+        if centered is None:
+            raise RuntimeError("D4 transform failed centered packet CP folding.")
+        verts_c, pos4_c, nzs_c, (dx_c, dy_c) = centered
+
+        old_pos4_to_vt = {src_topo.init_pos_4x[vt]: vt for vt in range(src_topo.num_tris)}
+        orig_root_sheet_t = next(
+            ts.tri_id for ts in orig_prev_cp if old_pos4_to_vt[ts.pos_4x] == orig_root
+        )
+        ox_r, oy_r = orig_after_cp[orig_root_sheet_t].pos_4x
+        exp_p4 = _d4_apply_pt(
+            ox_r, oy_r, 4 * src_topo.grid_w, *cur_space_d4, max_y=4 * src_topo.grid_h
+        )
+        dx4 = exp_p4[0] - pos4_c[new_root][0]
+        dy4 = exp_p4[1] - pos4_c[new_root][1]
+        if dx4 % 4 != 0 or dy4 % 4 != 0:
+            raise RuntimeError("D4 transform produced non-integer packet CP shift.")
+        new_shift = (dx_c + dx4 // 4, dy_c + dy4 // 4)
+        if dx4 == 0 and dy4 == 0:
+            verts_m, pos4_m, nzs_m = verts_c, pos4_c, nzs_c
+        else:
+            folded_res = fold_crease_pattern_2d_on_subset(
+                topo,
+                new_folded_edges,
+                active_tris=new_active_tris,
+                root_tri=new_root,
+                flip_orientation=orig_flip,
+                center_in_grid=False,
+                shift_grid=new_shift,
+            )
+            if folded_res is None:
+                raise RuntimeError("D4 transform exceeded sheet bounds for packet CP.")
+            verts_m, pos4_m, nzs_m, _ = folded_res
+
+        z_mode = str(cp["z_mode"])
+        raw_layer_z = cp["layer_z"]
+        if not isinstance(raw_layer_z, (tuple, list)):
+            raise RuntimeError("D4 transform expected sequence layer_z.")
+        old_layer_z = [int(z) for z in raw_layer_z]
+        _, new_face_tris, _ = _condense_rigid_faces_on_subset(
+            topo, new_active_tris, new_folded_edges, nzs_m
+        )
+        if z_mode == "face":
+            old_face_of, _, _ = _condense_rigid_faces_on_subset(
+                src_topo, old_active_tris, frozenset(orig_edges), {vt: 1 for vt in old_active_tris}
+            )
+            new_macro_z = {
+                new_vt: old_layer_z[old_face_of[inv_vt_map[new_vt]]]
+                for new_vt in new_active_tris
+            }
+            new_layer_z = [new_macro_z[ftris[0]] for ftris in new_face_tris]
+        else:
+            old_sorted = sorted(old_active_tris)
+            old_macro_z = dict(zip(old_sorted, old_layer_z))
+            new_macro_z = {
+                new_vt: old_macro_z[inv_vt_map[new_vt]]
+                for new_vt in new_active_tris
+            }
+            new_layer_z = [new_macro_z[vt] for vt in sorted(new_active_tris)]
+
+        nxt_state = lift_packet_macro_state(topo, cur_state, verts_m, pos4_m, nzs_m, new_macro_z)
+        if nxt_state is None:
+            raise RuntimeError("D4 transform failed to lift packet CP state.")
+        comp_v, non_orth_v = count_crease_vertices(topo, new_folded_edges)
+        psol = PacketLayerOrderSolution(
+            state=nxt_state,
+            macro_mv=new_mv,
+            folded_edges=new_folded_edges,
+            macro_z_mode=z_mode,
+            macro_layer_z=new_layer_z,
+            is_cyclic=is_cyclic,
+            num_faces=len(new_face_tris),
+            compound_vertices=comp_v,
+            non_orthogonal_vertices=non_orth_v,
+            is_interlocked=bool(is_cyclic or comp_v > 0),
+            shift_grid=new_shift,
+            flip_orientation=orig_flip,
+            root_tri=new_root,
+        )
+        return (
+            build_packet_cp_collapse_step(
+                topo,
+                cur_state,
+                psol,
+                cp_name,
+                step_index=step.step_index,
+                subgrid=sub,
+                cp_template=cp_template,
+            ),
+            nxt_state,
+            cur_space_d4,
+        )
+
     edge_lookup = {
         (min(a, b), max(a, b)): eid
         for eid, (a, b) in enumerate(topo.edges)
     }
-    new_mv: Dict[int, str] = {}
+    new_mv = {}
     for eid, pol in zip(orig_edges, mv_str):
         a, b = src_topo.edges[eid]
         na, nb = t_map[a], t_map[b]
@@ -4250,7 +4615,7 @@ def transform_design_d4(
                 bool(cp.get("flip_x", False)),
                 bool(cp.get("flip_y", False)),
             )
-            new_tr, new_fx, new_fy = _compose_d4(orig_g, inner_g)
+            new_tr, new_fx, new_fy = _compose_d4(cur_space_d4, inner_g)
             cp["transpose"] = new_tr
             cp["flip_x"] = new_fx
             cp["flip_y"] = new_fy
@@ -4293,11 +4658,12 @@ def transform_design_d4(
                 step,
                 cur_state,
                 design.states_by_step[s_idx + 1],
-                orig_g,
+                cur_space_d4,
                 t_map,
                 inv_t_map,
                 sub,
                 old_topo=old_topo,
+                orig_prev_cp=design.states_by_step[s_idx],
             )
             new_steps.append(cp_step)
             cur_state = nxt_state
@@ -4456,9 +4822,14 @@ def optimize_design_orientation_for_image(
             if island_id[t1] != island_id[t2] or t2 not in adj_set[t1]:
                 cut_seams.append(((va[0] + vb[0]) / (4.0 * sim_tw), (va[1] + vb[1]) / (4.0 * sim_th)))
 
-    has_flip_cp = any(
-        s.fold_type == "cp_collapse" and bool(s.compound_params and s.compound_params.get("flip_orientation"))
-        for s in design.steps
+    has_flip_cp = (
+        sum(
+            1
+            for s in design.steps
+            if s.fold_type == "cp_collapse" and bool(s.compound_params and s.compound_params.get("flip_orientation"))
+        )
+        % 2
+        == 1
     )
 
     def _sample_grad(nx: float, ny: float, ht: Tuple[bool, bool, bool]) -> float:
@@ -4474,6 +4845,7 @@ def optimize_design_orientation_for_image(
     )
     best_g = (False, False, False)
     best_score = -1.0
+    scores = []
     for g in orientations:
         ht = _effective_target_d4(g, has_flip_cp)
         cut_sal = (
@@ -4493,9 +4865,17 @@ def optimize_design_orientation_for_image(
         else:
             frag_sal = 0.0
         sc = cut_sal + 1.5 * frag_sal
+        scores.append((sc, g))
         if best_score < 0.0 or sc > best_score + 1e-6:
             best_score = sc
             best_g = g
+
+    # Chevron families use a fixed, clipping-tested layer order. Always
+    # selecting the strongest gradient would erase their seeded variation.
+    # Keep the choice within 5% of the best image alignment.
+    if best_score > 0 and ":asym_chevron_" in _candidate_motif_family(design):
+        shortlist = [g for score, g in sorted(scores, reverse=True) if score >= 0.95 * best_score]
+        best_g = random.Random(design.seed).choice(shortlist)
 
     if best_g == (False, False, False):
         return design
@@ -4778,13 +5158,53 @@ def _candidate_sort_key(d: PuzzleDesign, use_final: bool = False) -> Tuple[objec
 
 def _candidate_motif_family(cand: PuzzleDesign) -> str:
     """D4-invariant structural motif key distinguishing distinct fold families/CP molecules."""
-    for st in cand.steps:
-        if st.fold_type == "cp_collapse":
+    if any(st.fold_type == "cp_collapse" for st in cand.steps):
+        if len(cand.steps) == 1:
+            st = cand.steps[0]
             cp_p = st.compound_params or {}
             is_cyc = bool(cp_p.get("is_cyclic"))
             tmpl = str(cp_p.get("cp_template") or cp_p.get("cp_name") or "").strip()
             kind_tag = "cp_cyclic" if is_cyc else "cp_acyclic"
             return f"sub{cand.subgrid}:{kind_tag}:{tmpl}" if tmpl else f"sub{cand.subgrid}:{kind_tag}"
+
+        stage_tags: List[str] = []
+        seen_cp = False
+        buf: List[FoldStep] = []
+
+        def _flush_buf(prefix: str) -> None:
+            if not buf:
+                return
+            if any(s.fold_type == "inside_reverse" for s in buf):
+                stage_tags.append(f"{prefix}_rev")
+            elif any(s.fold_type == "pocket_tuck" for s in buf):
+                stage_tags.append(f"{prefix}_tuck")
+            elif any(s.fold_type == "sink" for s in buf):
+                stage_tags.append(f"{prefix}_sink")
+            elif any(s.is_subset or s.fold_type == "flap" for s in buf):
+                stage_tags.append(f"{prefix}_flap")
+            else:
+                stage_tags.append(f"{prefix}_fold{len(buf)}" if len(buf) > 1 else f"{prefix}_fold")
+            buf.clear()
+
+        for st in cand.steps:
+            if st.fold_type == "cp_collapse":
+                _flush_buf("mid" if seen_cp else "pre")
+                seen_cp = True
+                cp_p = st.compound_params or {}
+                is_cyc = bool(cp_p.get("is_cyclic"))
+                tmpl = str(cp_p.get("cp_template") or cp_p.get("cp_name") or "").strip()
+                ctag = "cp_cyc" if is_cyc else "cp"
+                stage_tags.append(f"{ctag}:{tmpl}" if tmpl else ctag)
+            elif st.fold_type in _COMPOUND_FOLD_TYPES:
+                _flush_buf("mid" if seen_cp else "pre")
+                if st.fold_type == "waterbomb" and st.compound_params and st.compound_params.get("vy2") is not None:
+                    stage_tags.append("waterbomb_dbl")
+                else:
+                    stage_tags.append(st.fold_type)
+            else:
+                buf.append(st)
+        _flush_buf("lock" if seen_cp else "pre")
+        return f"sub{cand.subgrid}:multistage:{'+'.join(stage_tags)}"
 
     comp_tags_set: Set[str] = set()
     for st in cand.steps:
@@ -5063,6 +5483,11 @@ def _rerank_candidates_adversarially(
         master_grade = [c for c in ranked if (c.metrics.deductive_score or 0.0) >= min_ded]
         if master_grade:
             ranked = master_grade
+            if all(c.subgrid == 1 for c in ranked):
+                # Prefer the higher integer target without losing the ordinary
+                # Master floor when a small grid offers no such candidate.
+                target = float(cfg.get("integer_preferred_score", min_ded))
+                ranked = [c for c in ranked if (c.metrics.deductive_score or 0.0) >= target] or ranked
     score_band = float(cfg["final_score_band"])
     top_band = [
         c for c in ranked if c.metrics.final_score >= ranked[0].metrics.final_score - score_band

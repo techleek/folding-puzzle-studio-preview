@@ -29,8 +29,10 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from .cp_solver import extract_folded_edges
-from .engine import SheetTopology, TriangleState, get_topology, is_dense_acyclic_cp
+from .cp_solver import count_crease_vertices, extract_folded_edges
+from .engine import (
+    SheetTopology, TriangleState, get_topology, is_dense_acyclic_cp, qualifies_master_integer_cp_bonus,
+)
 
 if TYPE_CHECKING:
     from .engine import PuzzleDesign
@@ -50,6 +52,7 @@ MASTER_MIN_DEDUCTIVE_SCORE = 80.0
 #   - final_score_band: post-rerank final_score window below best allowed in top_tier
 #   - cp_target: reserved CP-collapse slots in eval_pool
 #   - max_subgrid2_eval (optional): cap on expensive subgrid=2 candidates in eval_pool
+#   - integer_preferred_score (optional): preferred floor for integer-only Master finalists
 #   - min_deductive_score (optional): deductive score floor before top_band slicing
 DEFAULT_SOLVER_BEAM_WIDTH = 12
 DEFAULT_SOLVER_MAX_DEPTH = 8
@@ -105,6 +108,7 @@ ADVERSARIAL_PRESETS: Dict[str, Dict[str, Any]] = {
         "cp_target": 3,
         "max_subgrid2_eval": 4,
         "min_deductive_score": MASTER_MIN_DEDUCTIVE_SCORE,
+        "integer_preferred_score": 82.0,
     },
 }
 
@@ -1274,6 +1278,17 @@ def simulate_greedy_human_solver(
     )
 
 
+JUNCTION_FULL_REVEAL = 0.35
+JUNCTION_ZERO_REVEAL = 0.50
+MAX_JUNCTION_BONUS = 8.0
+
+
+def _junction_bonus(junctions: int, reveal: float) -> float:
+    window = JUNCTION_ZERO_REVEAL - JUNCTION_FULL_REVEAL
+    concealment = max(0.0, min(1.0, (JUNCTION_ZERO_REVEAL - reveal) / window))
+    return min(MAX_JUNCTION_BONUS, junctions) * concealment
+
+
 def evaluate_deductive_difficulty(
     design: PuzzleDesign,
     beam_width: int = DEFAULT_SOLVER_BEAM_WIDTH,
@@ -1343,9 +1358,8 @@ def evaluate_deductive_difficulty(
         if (has_front and anchor_ratio > 0.50)
         else 0.0
     )
-    orient_axes, top2_same_rot_ratio = front_orientation_slab_stats(
-        get_topology(design.sim_grid_w, design.sim_grid_h), design.front_tri_to_target
-    )
+    topo = get_topology(design.sim_grid_w, design.sim_grid_h)
+    orient_axes, top2_same_rot_ratio = front_orientation_slab_stats(topo, design.front_tri_to_target)
     # Apply slab penalty whenever front geometry exists (including 1-island monolithic layouts).
     single_axis_slab_pen = (
         min(
@@ -1364,16 +1378,28 @@ def evaluate_deductive_difficulty(
         s.fold_type == "cp_collapse" and bool(s.compound_params and s.compound_params.get("is_cyclic"))
         for s in design.steps
     )
-    cp_pts = (
-        (
-            16.5
-            if (is_cyc or is_dense_acyclic_cp(vc.true_creases, vc.stealth_creases, design.sim_grid_w, sim_h=design.sim_grid_h))
-            else 12.0
-        )
-        if m.cp_collapses > 0
-        else 0.0
-    )
+    cp_pts = 0.0
     hg_pts = (10.0 + min(4.0, m.half_grid_folds * 0.8)) if m.half_grid_folds > 0 else 0.0
+    if m.cp_collapses:
+        dense = is_dense_acyclic_cp(vc.true_creases, vc.stealth_creases, design.sim_grid_w, sim_h=design.sim_grid_h)
+        cp_pts = 16.5 if is_cyc or dense else 12.0
+        # A simultaneous collapse gets up to eight extra technique points
+        # for precision or concealed junctions. Keep the sequence bonus
+        # for multi-step half-grid designs outside the CP solver.
+        hg_pts = min(8.0, hg_pts)
+        if (
+            design.difficulty.lower() == "master" and design.subgrid == 1 and dense
+            and not sr.has_simple_shortcut
+            and qualifies_master_integer_cp_bonus(
+                m.front_islands, m.back_islands, m.max_fragment_tris,
+                len(design.front_tri_to_target), vc, design.sim_grid_w, design.sim_grid_h,
+            )
+        ):
+            edges = extract_folded_edges(topo, design.states_by_step[-1])
+            junctions, _ = count_crease_vertices(topo, edges)
+            cp_pts += _junction_bonus(junctions, vc.clue_reveal_ratio)
+        if not sr.has_simple_shortcut and len(design.steps) > 1:
+            cp_pts += 2.5 if (m.cp_collapses >= 2 or m.compound_folds >= 1) else 1.5
     tech_pts = min(28.0, diag_pts + adv_seq_pts + max(compound_pts, cp_pts) + hg_pts)
 
     total = (

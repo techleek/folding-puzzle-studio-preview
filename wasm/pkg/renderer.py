@@ -1379,11 +1379,11 @@ def render_solution_image(
         legend_parts.append("HALF-GRID (.5)")
     if any(s.fold_type == "precrease" for s in g_steps):
         legend_parts.append("TEAL = PRE-CREASE")
-    if any(s.fold_type == "weave_tuck" for s in g_steps):
-        legend_parts.append("GREEN = WEAVE TUCK")
-    elif design.metrics.pocket_tucks > 0:
-        legend_parts.append("GREEN = POCKET TUCK")
-    if design.metrics.inside_reverses > 0:
+    tuck_types = [kind for kind in ("WEAVE", "POCKET")
+                  if any(s.fold_type == kind.lower() + "_tuck" for s in g_steps)]
+    if tuck_types:
+        legend_parts.append("GREEN = " + " / ".join(tuck_types) + " TUCK")
+    if any(s.fold_type == "inside_reverse" for s in g_steps):
         legend_parts.append("PURPLE = INSIDE-REVERSE")
     if any(s.fold_type == "sink" for s in g_steps):
         legend_parts.append("INDIGO = CLOSED SINK")

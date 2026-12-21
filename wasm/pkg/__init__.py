@@ -8,6 +8,7 @@ from .cp_solver import (
     extract_folded_edges,
     extract_mv_assignment,
     fold_crease_pattern_2d,
+    generate_multistage_cp_puzzle,
     generate_puzzle_from_crease_pattern,
     solve_layer_order,
 )
@@ -92,6 +93,7 @@ __all__ = [
     "extract_mv_assignment",
     "extract_pocket_insertion_overlay",
     "fold_crease_pattern_2d",
+    "generate_multistage_cp_puzzle",
     "generate_puzzle",
     "generate_puzzle_from_crease_pattern",
     "grade_deductive_score",

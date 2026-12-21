@@ -144,6 +144,38 @@
   const LAYER_STEP_3D = 0.038;
   const BASE_HOVER_3D = 0.05;
   const HEAVY_MESH_TRI_LIMIT = 384;
+  const MC_PANEL_REPAIR_STRAIN = 0.04;  // Post-GS repair band, independent of final smoothing
+  const MC_PANEL_MIN_STRAIN = 0.04;  // Finish floor protects already relaxed panels
+  const MC_PANEL_MAX_STRAIN = 0.25;
+  const MC_PANEL_STRAIN_FACTOR = 0.95;
+  const MC_PANEL_FINISH_STIFFNESS = 0.5;
+  const MC_PANEL_FINISH_PASSES = 8;  // Reconcile rendered panel normals and edge lengths
+  const MC_STRIP_EDGE_STIFFNESS = 0.8;
+  const MC_STRIP_EDGE_MIN = 0.91;
+  const MC_STRIP_EDGE_MAX = 1.18;
+  const MC_STRIP_COMPRESSION_LIMIT = 0.75;
+  const MC_STRIP_RECOVERY_SPAN = 0.02;
+  const MC_STRIP_RECOVERY_MIN = 0.95;
+  const MC_FIT_EDGE_STIFFNESS = 0.3;
+  const MC_FIT_WEIGHT = 0.5;
+  const MC_FIT_STRIP_WEIGHT = 0.2;
+  const MC_FIT_PERIOD = 3;
+  const MC_FIT_SETTLE = 6;
+  const MC_FIT_MIN_AREA = 1e-6;
+  const MC_FIT_PIN_STRAIN = 0.05;
+  const MC_PANEL_PASSES = 3;  // Spread midpoint corrections across adjacent cells
+  const MC_PANEL_STIFFNESS = 0.9;  // Leave some freedom at shared hinges
+  const MC_CP_PANEL_STIFFNESS = 0.575;  // Balance the single collapse pass against edge lengths
+  const MC_POCKET_PANEL_STIFFNESS = 0.02;  // Preserve overlap at stationary pockets
+  const MC_CORRIDOR_PANEL_STIFFNESS = 0.2;  // Allow stacked layers to exchange order
+  const MC_PANEL_BEND_STIFFNESS = 0.14;  // Correct normal error separately from strain
+  const MC_PANEL_EDGE_STIFFNESS = 0.10;  // Limit strain between midpoint sweeps
+  const MC_PANEL_FINAL_STIFFNESS = 0.8;  // Restore lengths without undoing the panel solve
+  const MC_PANEL_STRAIN_LIMIT = 0.10;  // Avoid disturbing edges within ten percent of rest length
+  const MC_PANEL_RELEASE_START = 0.90;  // Release shared midpoints before ranks settle
+  const MC_PANEL_ITERATIONS = 44;  // Give competing length and midpoint constraints time to converge
+  const MC_POCKET_STRAIN_MIN = 0.85;  // Allow compression at pinned pocket corners
+  const MC_POCKET_STRAIN_MAX = 1.30;  // Leave room for pocket clearance
   const MC_PBD_ITERATIONS = 22;
   const MC_EDGE_STIFFNESS = 0.68;
   const MC_CP_POST_GS_MAX_STAT_PASSES = 10;
@@ -165,6 +197,21 @@
   const MC_POCKET_FALLBACK_LIFT = 0.35;
   const MC_POCKET_Z_SEP_FRAC = 0.30;
   const MC_MOV_MOV_Z_SEP_FRAC = 0.85;
+  const MC_CORRIDOR_BOUND_PASSES = 24;  // Final pair and bound projections after landing
+  const MC_CORRIDOR_OPEN_END = 0.05;  // Progress by which rank adjustment and pocket opening finish
+  const MC_CORRIDOR_ENTRY_END = 0.45;  // Progress where pre-fold spacing finishes shrinking
+  const MC_CORRIDOR_PRE_SCALE = 1 / Math.sqrt(3);  // Pre-fold rank scale to avoid a midpoint tie
+  const MC_CORRIDOR_SEAM_ACCEL = 4;  // Close the seam before free paths finish converging
+  const MC_CORRIDOR_MIN_LENGTH_SQ = 1e-10;  // Skip degenerate edges
+  const MC_CORRIDOR_ALIGN_START = 0.72;  // Standard grid landing
+  const MC_CORRIDOR_FINE_ALIGN_START = 0.61;
+  const MC_CORRIDOR_FINE_SEED_START = 0.545;
+  const MC_CORRIDOR_FINE_SEED_END = 0.605;
+  const MC_CORRIDOR_FINE_SEED_FRAC = 0.4;  // Leave edge relaxation room to correct short edges
+  const MC_CORRIDOR_ALIGN_END = 0.75;  // Standard rim aligned, hinged centers begin their ramp
+  const MC_CORRIDOR_NORMAL_FRAC = 0.025;  // Horizontal offset per layer in units of layer thickness
+  const MC_CORRIDOR_GAP_FRAC = 0.06;  // Nominal Z gap in layer units below which offsets engage
+  const MC_CORRIDOR_CLAMP_FRAC = 0.01;  // Measured gap in layer units detecting co-clamped nodes
   const MC_MOV_MOV_XY_T_START = 0.75;
   const MC_MOV_MOV_XY_STIFFNESS = 0.65;
   const MC_MOV_MOV_Z_GS_ITERS = 12;
@@ -1595,7 +1642,9 @@
       viewCache = new Map();
       stepCache.set(stepObj, viewCache);
     }
-    const isCpCollapse = Boolean(step && step.fold_type === "cp_collapse");
+    const isCpCollapse = Boolean(step && (
+      step.fold_type === "cp_collapse" || step.compound_params?.use_cp_pockets
+    ));
     const cacheKey = `${simStep}:${undersideView ? 1 : 0}:${isCpCollapse ? 1 : 0}:${movingIds.length}`;
     if (viewCache.has(cacheKey)) return viewCache.get(cacheKey);
 
@@ -2327,6 +2376,39 @@
     }
     const edgeList = Array.from(edgesMap.values()).sort((e1, e2) => (e1.a - e2.a) || (e1.b - e2.b));
 
+    // Uncreased neighbors preserve a common midpoint. Within a cell this
+    // is the center, across cells it is the midpoint of the shared edge.
+    const panels = [];
+    const faceNeighbors = new Map();
+    let stiffness = isCpCollapse ? MC_CP_PANEL_STIFFNESS : MC_PANEL_STIFFNESS;
+    if (step?.compound_params?.use_cp_pockets) {
+      stiffness = MC_CORRIDOR_PANEL_STIFFNESS;
+    } else if (isCpCollapse && (mcLiftedSet.size || mcLoweredSet.size)) {
+      stiffness = MC_POCKET_PANEL_STIFFNESS;
+    }
+    const samePoint = (p, q) => p[0] === q[0] && p[1] === q[1];
+    for (const [i, j] of topo.edges) {
+      if (!movingSet.has(i) || !movingSet.has(j)) continue;
+      if (preState[i].z !== preState[j].z || mot[i].key !== mot[j].key) continue;
+      if (!faceNeighbors.has(i)) faceNeighbors.set(i, []);
+      if (!faceNeighbors.has(j)) faceNeighbors.set(j, []);
+      faceNeighbors.get(i).push(j);
+      faceNeighbors.get(j).push(i);
+      const u = step0[i].verts_2x, v = step0[j].verts_2x;
+      const a = nodeIdOf[3 * i + u.findIndex(p => !v.some(q => samePoint(p, q)))];
+      const b = nodeIdOf[3 * j + v.findIndex(p => !u.some(q => samePoint(p, q)))];
+      const radial = samePoint(u[2], v[2]);
+      const c = nodeIdOf[3 * i + (radial ? 2 : 0)];
+      const d = radial ? c : nodeIdOf[3 * i + 1];
+      const terms = radial ? [[a, 1], [b, 1], [c, -2]] : [[a, 1], [b, 1], [c, -1], [d, -1]];
+      const free = terms.filter(([node]) => !nodePinned[node]);
+      const denom = free.reduce((sum, [, w]) => sum + w * w, 0);
+      if (denom) {
+        const h = radial ? nodeIdOf[3 * i + (v.some(q => samePoint(u[0], q)) ? 0 : 1)] : d;
+        panels.push({ a, b, c, d, h, free: free.map(([node, w]) => [node, w / denom * stiffness]) });
+      }
+    }
+
     const fpMap = new Map();
     for (let eIdx = 0; eIdx < topo.edges.length; eIdx++) {
       const [t1, t2] = topo.edges[eIdx];
@@ -2374,8 +2456,11 @@
       nodePinned,
       nodesList,
       edgeList,
+      panels,
+      rigidFaces: buildRigidFaces(faceNeighbors, nodeIdOf, vPreAll, nodePinned, rootOf),
       fpList,
       coarseCp,
+      zPreFn,
       zPostFn,
       isBelowBase,
       hasBelowBase,
@@ -2759,7 +2844,100 @@
     };
   }
 
+  // Cache a separate rest shape for each connected, co-moving uncreased region within one layer.
+  function buildRigidFaces(neighbors, nodeIdOf, vPreAll, pinned, rootOf) {
+    const faces = [], seen = new Set();
+    for (const seed of [...neighbors.keys()].sort((a, b) => a - b)) {
+      if (seen.has(seed)) continue;
+      const stack = [seed], component = [];
+      seen.add(seed);
+      while (stack.length) {
+        const i = stack.pop();
+        component.push(i);
+        for (const j of neighbors.get(i)) {
+          if (seen.has(j)) continue;
+          seen.add(j);
+          stack.push(j);
+        }
+      }
+      const rest = new Map(), roots = new Map();
+      for (const i of component.sort((a, b) => a - b)) {
+        vPreAll[i].forEach((xy, k) => {
+          const corner = 3 * i + k, node = nodeIdOf[corner], root = rootOf[corner];
+          if (!roots.has(root)) roots.set(root, new Set());
+          roots.get(root).add(node);
+          rest.set(node, xy);
+        });
+      }
+      const groups = [...roots.values()].map(nodes => [...nodes].sort((a, b) => a - b));
+      const fixed = groups.filter(([v]) => pinned[v]);
+      const anchors = fixed.length ? fixed : groups;
+      const cx = anchors.reduce((sum, [v]) => sum + rest.get(v)[0], 0) / anchors.length;
+      const cy = anchors.reduce((sum, [v]) => sum + rest.get(v)[1], 0) / anchors.length;
+      faces.push(groups.map(group => [group, rest.get(group[0])[0] - cx, rest.get(group[0])[1] - cy]));
+    }
+    return faces;
+  }
+
+  function matchRigidFaces(points, faces, pinned, weight) {
+    const targets = new Map();
+    for (const face of faces) {
+      // Count each physical root once, averaging its current rank variants.
+      const current = new Map();
+      for (const [group] of face) {
+        current.set(group[0], group.length === 1 ? points[group[0]] :
+          [0, 1, 2].map(k => group.reduce((sum, v) => sum + points[v][k], 0) / group.length));
+      }
+      const fixed = face.filter(([[v]]) => pinned[v]);
+      // A pocket peel can shear the pins beyond a rigid pose.
+      if (fixed.some(([[a], x, y], i) => fixed.slice(0, i).some(([[b], xx, yy]) => {
+        const length = Math.hypot(x - xx, y - yy);
+        const distance = Math.hypot(...current.get(a).map((c, k) => c - current.get(b)[k]));
+        return Math.abs(distance - length) > MC_FIT_PIN_STRAIN * length;
+      }))) continue;
+      const anchors = fixed.length ? fixed : face;
+      const center = [0, 1, 2].map(k =>
+        anchors.reduce((sum, [[v]]) => sum + current.get(v)[k], 0) / anchors.length);
+      const u = [0, 0, 0], v = [0, 0, 0];
+      for (const [[node], x, y] of face) {
+        for (let k = 0; k < 3; k++) {
+          const delta = current.get(node)[k] - center[k];
+          u[k] += x * delta;
+          v[k] += y * delta;
+        }
+      }
+      // Orthonormal least-squares frame, mirrored in _match_rigid_faces.
+      const cross = vCross3(u, v);
+      const area = Math.sqrt(vDot3(cross, cross));
+      if (area <= MC_FIT_MIN_AREA * (vDot3(u, u) + vDot3(v, v))) continue;
+      const normal = cross.map(c => c / area);
+      const tangent = vCross3(v, normal);
+      const direction = u.map((value, k) => value + tangent[k]);
+      const length = Math.sqrt(vDot3(direction, direction));
+      const axis = direction.map(c => c / length);
+      const other = vCross3(normal, axis);
+      for (const [[node], x, y] of face) {
+        if (pinned[node]) continue;
+        if (!targets.has(node)) targets.set(node, [0, 0, 0, 0]);
+        const target = targets.get(node);
+        for (let k = 0; k < 3; k++) target[k] += center[k] + x * axis[k] + y * other[k];
+        target[3]++;
+      }
+    }
+    for (const [node, target] of targets) {
+      const point = points[node];
+      for (let k = 0; k < 3; k++) point[k] += weight * (target[k] / target[3] - point[k]);
+    }
+  }
+
   function relaxMcVerticesPbdJS(pos, nodePinned, edgeList, fpList, fpDMax, {
+    panels = [],
+    rigidFaces = [],
+    panelOffsets = null,
+    panelPasses = 1,
+    panelWeight = 1,
+    pocketContact = false,
+    panelRepairWeight = 0,
     iterations = MC_PBD_ITERATIONS,
     fpStiffness = MC_FOLD_PAIR_STIFFNESS,
     enforceFpXy = false,
@@ -2785,6 +2963,8 @@
     liftDzCompFn = null,
     lowDzCompFn = null,
     pocketLateWeight = null,
+    packetFn = null,
+    stagedStrip = false,
     statProjFn = null,
   } = {}) {
     const liftedCapDz = new Float64Array(vLiftedLateCapBase ? vLiftedLateCapBase.length : 0);
@@ -2803,7 +2983,7 @@
       wLate = lw2 * lw2;
     }
 
-    const projectMmZ = (applyXy, wZ) => {
+    const projectMmZ = (applyXy, wZ, foldLimits = null) => {
       if (!mmCornerPairs || mmCornerPairs.length === 0) return;
       const doXy = applyXy && xyAlignW > 0.0;
       if (wZ <= 0.0 && !doXy) return;
@@ -2815,7 +2995,12 @@
         const pin2 = Boolean(nodePinned[vk2]);
         if (pin1 && pin2) continue;
         if (wZ > 0.0) {
-          const reqDz = reqSep * lateWeight;
+          let reqDz = reqSep * lateWeight;
+          const limit = foldLimits?.get(vk1 * pos.length + vk2);
+          if (limit !== undefined && limit < reqSep) {
+            const dx = p2[0] - p1[0], dy = p2[1] - p1[1];
+            reqDz = Math.min(reqDz, Math.sqrt(Math.max(0, limit * limit - dx * dx - dy * dy)));
+          }
           const dz = p2[2] - p1[2];
           if (dz < reqDz) {
             const corrZ = (reqDz - dz) * wZ;
@@ -2848,7 +3033,14 @@
       }
     };
 
-    const applyZClamps = (refreshPeel, wLate) => {
+    const hasLiftCap = Boolean(
+      vLiftedLateCapBase && (liftDzFn !== null || (liftDzCompFn !== null && vLiftedCapCids !== null))
+    );
+    const hasLowFlr = Boolean(
+      vLoweredLateFloorBase && (lowDzFn !== null || (lowDzCompFn !== null && vLoweredFlrCids !== null))
+    );
+
+    const applyZClamps = (refreshPeel, wLate, guide = false, hardOnly = false) => {
       if (refreshPeel) {
         if (liftDzCompFn !== null && vLiftedCapCids !== null && vLiftedLateCapBase) {
           for (let li = 0; li < vLiftedLateCapBase.length; li++) {
@@ -2923,13 +3115,11 @@
         }
       }
 
-      const wPkt = pocketLateWeight === null ? wLate : pocketLateWeight;
-      const hasLiftCap = Boolean(
-        vLiftedLateCapBase && (liftDzFn !== null || (liftDzCompFn !== null && vLiftedCapCids !== null))
-      );
-      const hasLowFlr = Boolean(
-        vLoweredLateFloorBase && (lowDzFn !== null || (lowDzCompFn !== null && vLoweredFlrCids !== null))
-      );
+      let wPkt = guide && packetFn ? 1 : (pocketLateWeight ?? wLate);
+      if (hardOnly) {
+        wLate = Number(wLate === 1);
+        wPkt = Number(wPkt === 1);
+      }
       if (wLate <= 0.0 && wPkt > 0.0) {
         if (hasLiftCap) {
           for (let li = 0; li < vLiftedLateCapBase.length; li++) {
@@ -2979,12 +3169,12 @@
       }
     };
 
-    const projectEdges = (eStiff, loR = 1.0, hiR = 1.0, rev = false) => {
+    const projectEdges = (eStiff, loR = 1.0, hiR = 1.0, rev = false, points = pos) => {
       const hasDeadband = loR < hiR;
       const nEdges = edgeList.length;
       for (let idx = 0; idx < nEdges; idx++) {
         const { a, b, l0 } = edgeList[rev ? (nEdges - 1 - idx) : idx];
-        const pa = pos[a], pb = pos[b];
+        const pa = points[a], pb = points[b];
         const dx = pb[0] - pa[0], dy = pb[1] - pa[1], dz = pb[2] - pa[2];
         const distL = Math.sqrt(dx * dx + dy * dy + dz * dz);
         if (distL < 1e-9) continue;
@@ -3010,7 +3200,35 @@
       }
     };
 
-    const projectFp = () => {
+    const projectBend = (points, strength) => {
+      // Project only the normal component of the midpoint error
+      // before reconciling in-plane strain, as in the Python solver.
+      for (const { a, b, c, d, h, free } of panels) {
+        const pa = points[a], pb = points[b], pc = points[c], pd = points[d];
+        const normal = vCross3(vSub3(pa, pb), vSub3(points[h], pc));
+        const norm2 = vDot3(normal, normal);
+        if (norm2 < 1e-20) continue;
+        let error = 0;
+        for (let k = 0; k < 3; k++) error += (pa[k] + pb[k] - pc[k] - pd[k]) * normal[k];
+        const scale = strength * error / norm2;
+        for (const [v, weight] of free) {
+          for (let k = 0; k < 3; k++) points[v][k] -= normal[k] * weight * scale;
+        }
+      }
+    };
+
+    const peakStrain = points => {
+      let strain = 0;
+      for (const { a, b, l0 } of edgeList) {
+        if (l0 <= 0) continue;
+        const p = points[a], q = points[b];
+        const length = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+        strain = Math.max(strain, Math.abs(length / l0 - 1));
+      }
+      return strain;
+    };
+
+    const projectFp = (stiffness = fpStiffness) => {
       for (let fi = 0; fi < fpList.length; fi++) {
         const { a, b } = fpList[fi];
         const dMax = fpDMax[fi];
@@ -3022,7 +3240,7 @@
         const wsum = wa + wb;
         if (distL > dMax && distL >= 1e-9) {
           const err = (distL - dMax) / distL;
-          const corr = (fpStiffness * err) / wsum;
+          const corr = (stiffness * err) / wsum;
           if (wa) { pa[0] += dx * corr; pa[1] += dy * corr; pa[2] += dz * corr; }
           if (wb) { pb[0] -= dx * corr; pb[1] -= dy * corr; pb[2] -= dz * corr; }
         }
@@ -3030,13 +3248,33 @@
           const ddx = pb[0] - pa[0], ddy = pb[1] - pa[1];
           const dxy = Math.sqrt(ddx * ddx + ddy * ddy);
           if (dxy > MC_FP_XY_MAX) {
-            const cxy = (fpStiffness * ((dxy - MC_FP_XY_MAX) / dxy)) / wsum;
+            const cxy = (stiffness * ((dxy - MC_FP_XY_MAX) / dxy)) / wsum;
             if (wa) { pa[0] += ddx * cxy; pa[1] += ddy * cxy; }
             if (wb) { pb[0] -= ddx * cxy; pb[1] -= ddy * cxy; }
           }
         }
       }
     };
+
+    const projectPanels = scale => {
+      for (const { a, b, c, d, free } of panels) {
+        const pa = pos[a], pb = pos[b], pc = pos[c], pd = pos[d];
+        const dx = pa[0] + pb[0] - pc[0] - pd[0];
+        const dy = pa[1] + pb[1] - pc[1] - pd[1];
+        const dz = pa[2] + pb[2] - pc[2] - pd[2];
+        for (const [node, w] of free) {
+          const weight = w * scale;
+          const p = pos[node];
+          p[0] -= dx * weight;
+          p[1] -= dy * weight;
+          p[2] -= dz * weight;
+        }
+      }
+    };
+
+    // Single-pass collapses need a packet projection to restore pocket overlap.
+    const fitWeight = panelPasses <= 1 ? MC_FIT_STRIP_WEIGHT : MC_FIT_WEIGHT;
+    const fitFaces = rigidFaces.length && (panelPasses > 1 || (panelPasses === 1 && stagedStrip && packetFn));
 
     for (let iter = 0; iter < iterations; iter++) {
       if (statProjFn !== null) {
@@ -3045,10 +3283,42 @@
       } else {
         projectEdges(MC_EDGE_STIFFNESS, 1.0, 1.0, false);
       }
+      // Leave the last six iterations to reconcile hinges and pocket bounds.
+      if (fitFaces && panels.length && panelWeight > 0 && iter < iterations - MC_FIT_SETTLE && iter % MC_FIT_PERIOD === 0) {
+        const surface = panelOffsets ? pos.map(([x, y, z], v) => [x, y, z - panelOffsets[v]]) : pos;
+        matchRigidFaces(surface, rigidFaces, nodePinned, fitWeight * panelWeight);
+        if (panelOffsets) surface.forEach(([x, y, z], v) => {
+          if (nodePinned[v]) return;
+          pos[v][0] = x;
+          pos[v][1] = y;
+          pos[v][2] = z + panelOffsets[v];
+        });
+        if (panelPasses > 1 && fpList.length && !pocketContact) {
+          projectEdges(MC_FIT_EDGE_STIFFNESS * panelWeight,
+            1 - MC_PANEL_STRAIN_LIMIT, 1 + MC_PANEL_STRAIN_LIMIT);
+          projectFp();
+        }
+      }
+      for (let pass = 0; panelWeight > 0 && pass < panelPasses; pass++) {
+        if (pass && !pocketContact && panels.length) {
+          projectEdges(MC_PANEL_EDGE_STIFFNESS * panelWeight, 1, 1, Boolean(pass % 2));
+        }
+        projectPanels(panelWeight);
+      }
+      if (iter === iterations - 1 && panelPasses > 1 && panels.length && panelWeight > 0) {
+        // Stationary pockets need room to satisfy their hard Z bounds.
+        if (pocketContact) {
+          projectEdges(panelWeight, MC_POCKET_STRAIN_MIN, MC_POCKET_STRAIN_MAX, false);
+        } else {
+          projectEdges(MC_PANEL_FINAL_STIFFNESS * panelWeight,
+            1 - MC_PANEL_STRAIN_LIMIT, 1 + MC_PANEL_STRAIN_LIMIT, false);
+        }
+      }
       projectFp();
+      if (packetFn) packetFn();
       projectMmZ(true, wLate);
       const refreshPeel = (iter % MC_PEEL_REFRESH_STRIDE === 0) || (iter === iterations - 1);
-      applyZClamps(refreshPeel, wLate);
+      applyZClamps(refreshPeel, wLate, true);
       if (statProjFn !== null && (((iter + 1) % 10 === 0) || (iter === iterations - 1))) {
         statProjFn(0.5);
       }
@@ -3059,10 +3329,46 @@
       if (statProjFn !== null) gsEdgeStiff = Math.max(0.45, MC_GS_EDGE_STIFFNESS * lwClamped);
       else if (wLate > 0.0) gsEdgeStiff = MC_GS_EDGE_STIFFNESS * lwClamped;
     }
+    // Only corridor miters defer full gaps and blend bounds. Strips
+    // preserve prior order and clamp within the actual displacement.
+    const corridorBounds = Boolean(packetFn) && !stagedStrip;
+    const directions = new Set();
+    if (statProjFn) for (const [lo, hi, req] of mmCornerPairs || []) {
+      if (req > 0) directions.add(lo + "," + hi);
+    }
+    const initialZ = statProjFn && mmCornerPairs?.length ? pos.map(p => p[2]) : null;
+    // Fade out near collapsed edges to avoid rotating incident faces sharply.
+    let repair = stagedStrip ? panelRepairWeight : 0;
+    if (!stagedStrip && iterations > 0 && panels.length && panelPasses > 1 && !pocketContact && panelRepairWeight > 0) {
+      const strain = peakStrain(pos);
+      repair = panelRepairWeight * Math.max(0, Math.min(1, (0.20 - strain) / 0.05));
+    }
     for (let gIt = 0; gIt < zGsIters; gIt++) {
+      if (stagedStrip && gIt === zGsIters - 1) repair = 0;
+      if (repair > 0) {
+        projectBend(pos, MC_PANEL_BEND_STIFFNESS * repair);
+        projectPanels(MC_PANEL_EDGE_STIFFNESS * repair);
+        projectEdges(0.30 * repair, 1 - MC_PANEL_REPAIR_STRAIN, 1 + MC_PANEL_REPAIR_STRAIN, Boolean(gIt % 2));
+      }
+      if (stagedStrip && packetFn) {
+        // Hold the recovery floor fixed across the packet sweeps.
+        let shortest = 1;
+        for (const { a, b, l0 } of edgeList) {
+          if (l0 > 0) shortest = Math.min(shortest, Math.hypot(
+            pos[a][0] - pos[b][0], pos[a][1] - pos[b][1], pos[a][2] - pos[b][2]) / l0);
+        }
+        const recovery = Math.min(1, Math.max(0, (MC_STRIP_COMPRESSION_LIMIT - shortest) / MC_STRIP_RECOVERY_SPAN));
+        const floor = MC_STRIP_EDGE_MIN + recovery * (MC_STRIP_RECOVERY_MIN - MC_STRIP_EDGE_MIN);
+        for (let sweep = 0; sweep < 3; sweep++) {
+          projectEdges(MC_STRIP_EDGE_STIFFNESS, floor, MC_STRIP_EDGE_MAX, Boolean(sweep % 2));
+          projectPanels(repair);
+          packetFn();
+        }
+      }
       if (gsEdgeStiff > 0.0) {
         projectEdges(gsEdgeStiff, MC_GS_EDGE_STRAIN_MIN, MC_GS_EDGE_STRAIN_MAX);
       }
+      if (packetFn) packetFn();
       if (statProjFn !== null) {
         const wS = gIt >= zGsIters - 2 ? 1.0 : 0.8;
         statProjFn(wS);
@@ -3071,13 +3377,167 @@
       const refreshGs =
         (gIt === 0 && iterations <= 0) ||
         (gsEdgeStiff > 0.0 && ((gIt % MC_PEEL_REFRESH_STRIDE === 0) || (gIt === zGsIters - 1)));
-      applyZClamps(refreshGs, wLate);
+      applyZClamps(refreshGs, wLate, true);
     }
-    if (statProjFn !== null) {
-      for (let sp = 0; sp < MC_CP_POST_GS_MAX_STAT_PASSES; sp++) {
-        if (statProjFn(1.0) <= MC_CP_POST_GS_STAT_PEN_TOL) break;
+
+    if (!stagedStrip && panels.length && panelOffsets && panelWeight > 0 && iterations > 0) {
+      // Remove the shared node height to measure bends in the rendered
+      // panel frame. Keep the remaining per-triangle translation implicit.
+      const surface = pos.map(([x, y, z], v) => [x, y, z - panelOffsets[v]]);
+      const limit = Math.min(MC_PANEL_MAX_STRAIN, Math.max(MC_PANEL_MIN_STRAIN, MC_PANEL_STRAIN_FACTOR * peakStrain(surface)));
+      for (let sweep = 0; sweep < MC_PANEL_FINISH_PASSES; sweep++) {
+        projectBend(surface, MC_PANEL_FINISH_STIFFNESS * panelWeight);
+        projectEdges(panelWeight, 1 - limit, 1 + limit, Boolean(sweep % 2), surface);
+        for (let v = 0; v < pos.length; v++) {
+          if (nodePinned[v]) continue;
+          pos[v][0] = surface[v][0];
+          pos[v][1] = surface[v][1];
+          pos[v][2] = surface[v][2] + panelOffsets[v];
+        }
+        if (fpList.length) projectFp();
+        projectMmZ(false, wLate);
+        applyZClamps(true, wLate, true);
+        for (let v = 0; v < pos.length; v++) {
+          surface[v][0] = pos[v][0];
+          surface[v][1] = pos[v][1];
+          surface[v][2] = pos[v][2] - panelOffsets[v];
+        }
+      }
+      if (mmCornerPairs?.length && wLate > 0) {
+        // Only limit conflicting gaps after the main solve has aligned XY.
+        const foldLimits = new Map();
+        fpList.forEach(({ a, b }, i) => {
+          foldLimits.set(a * pos.length + b, fpDMax[i]);
+          foldLimits.set(b * pos.length + a, fpDMax[i]);
+        });
+        // Large Z corrections can stretch even initially relaxed edges.
+        let shortest = Infinity, gap = 0;
+        for (const { l0 } of edgeList) {
+          if (l0 > 0) shortest = Math.min(shortest, l0);
+        }
+        for (const [a, b, req] of mmCornerPairs) {
+          gap = Math.max(gap, req * lateWeight - (pos[b][2] - pos[a][2]));
+        }
+        const risk = Math.max(peakStrain(surface), gap / shortest);
+        const protection = Math.max(0, Math.min(1, (risk - 0.10) / 0.05));
+        const settle = wLate * (1 - protection * (1 - wLate ** 2));
+        for (let pass = 0; pass < zGsIters; pass++) {
+          if (fpList.length) projectFp(pass === zGsIters - 1 ? settle : fpStiffness * settle);
+          projectMmZ(false, settle, foldLimits);
+          applyZClamps(fpList.length > 0, settle, true);
+        }
       }
     }
+
+    if (statProjFn !== null) {
+      if (packetFn) packetFn();
+      if (stagedStrip && packetFn) {
+        projectEdges(1.0, 0.85, 1.3);
+        packetFn();
+      }
+      // Keep non-corridor corrections inside the actual displacement, so an
+      // untouched vertex never snaps back to a distant bound.
+      const clampShifts = before => {
+        const shifted = corridorBounds ? null : pos.map(p => p[2]);
+        applyZClamps(false, wLate, false, true);
+        if (!corridorBounds) pos.forEach((p, i) => {
+          const lo = Math.min(before[i], shifted[i]), hi = Math.max(before[i], shifted[i]);
+          p[2] = Math.max(lo, Math.min(hi, p[2]));
+        });
+      };
+      for (let sp = 0; sp < MC_CP_POST_GS_MAX_STAT_PASSES; sp++) {
+        if (corridorBounds) {
+          const passes = wLate > 0 ? MC_CORRIDOR_BOUND_PASSES : 1;
+          for (let pass = 0; pass < passes; pass++) {
+            projectMmZ(false, wLate);
+            applyZClamps(pass === 0, wLate);
+          }
+        }
+        // A clearance correction can move a vertex even with zero penetration.
+        const previous = pos.map(p => p[2]);
+        const residual = statProjFn(1.0);
+        const changed = () => pos.some((p, i) => Math.abs(p[2] - previous[i]) > 1e-9);
+        const moved = changed();
+        if (packetFn || wLate > 0) clampShifts(previous);
+        const hard = pos.map(p => p[2]);
+        if (corridorBounds) applyZClamps(false, wLate);
+        if (!moved) {
+          if (residual <= MC_CP_POST_GS_STAT_PEN_TOL) break;
+          continue;
+        }
+        if (!hard.some((z, i) => Math.abs(z - previous[i]) > 1e-9)) break;
+        const last = sp + 1 === MC_CP_POST_GS_MAX_STAT_PASSES;
+        if (corridorBounds !== last || !mmCornerPairs?.length || wLate <= 0) continue;
+
+        // Propagate a clearance shift through the stack in either direction.
+        const gaps = [];
+        for (const [lo, hi, req] of mmCornerPairs) {
+          let gap = req * lateWeight;
+          // Resolve opposing requirements against one snapshot.
+          const opposing = req > 0 && directions.has(hi + "," + lo);
+          let prior = previous[hi] - previous[lo];
+          if (prior === 0 || (prior < 0 && !opposing)) prior = initialZ[hi] - initialZ[lo];
+          if (opposing && prior <= 0) continue;
+          if (!corridorBounds) {
+            gap = Math.min(prior, gap);
+            if (gap <= 0) continue;
+          }
+          gaps.push([lo, hi, gap]);
+        }
+        const blockedUp = new Set(), blockedDown = new Set();
+        const caps = new Map(), floors = new Map();
+        // Ignore soft decay when choosing the propagation direction.
+        const baseline = previous.map((z, i) => z + (pos[i][2] - hard[i]));
+        if (corridorBounds) {
+          vLateCap?.forEach(([v, z]) => caps.set(v, Math.max(pos[v][2], z + lateSlack)));
+          vLateFloor?.forEach(([v, z]) => floors.set(v, Math.min(pos[v][2], z - lateSlack)));
+          // Keep clearance when stationary surfaces leave less than a layer gap.
+          for (const [lo, hi, gap] of gaps) {
+            if (floors.has(lo) && hard[hi] < previous[hi] && pos[hi][2] - floors.get(lo) < gap) blockedUp.add(hi);
+            if (caps.has(hi) && hard[lo] > previous[lo] && caps.get(hi) - pos[lo][2] < gap) blockedDown.add(lo);
+          }
+          if ((pocketLateWeight ?? wLate) > 0) {
+            if (hasLiftCap) vLiftedLateCapBase.forEach(([v, z], j) =>
+              caps.set(v, Math.min(caps.get(v) ?? Infinity, Math.max(pos[v][2], z + liftedCapDz[j] + lateSlack))));
+            if (hasLowFlr) vLoweredLateFloorBase.forEach(([v, z], j) =>
+              floors.set(v, Math.max(floors.get(v) ?? -Infinity, Math.min(pos[v][2], z - loweredFlrDz[j] - lateSlack))));
+          }
+        }
+        for (let pass = 0; pass < MC_CORRIDOR_BOUND_PASSES; pass++) {
+          const before = pos.map(p => p[2]);
+          const proposed = new Map();
+          for (const [lo, hi, gap] of gaps) {
+            if (!corridorBounds && pos[lo][2] <= baseline[lo] && pos[hi][2] >= baseline[hi]) continue;
+            const loss = gap - (pos[hi][2] - pos[lo][2]);
+            if (loss <= 1e-9) continue;
+            const downBlocked = nodePinned[lo] || blockedDown.has(lo);
+            if (!nodePinned[hi] && !blockedUp.has(hi) && (downBlocked || pos[lo][2] > baseline[lo])) {
+              if (downBlocked) blockedDown.add(hi);
+              pos[hi][2] += loss;
+              proposed.set(hi, pos[hi][2]);
+            } else if (!downBlocked) {
+              if (nodePinned[hi] || blockedUp.has(hi)) blockedUp.add(lo);
+              pos[lo][2] -= loss;
+              proposed.set(lo, pos[lo][2]);
+            }
+          }
+          if (!proposed.size) break;
+          for (const [v, cap] of caps) pos[v][2] = Math.min(pos[v][2], cap);
+          for (const [v, floor] of floors) pos[v][2] = Math.max(pos[v][2], floor);
+          clampShifts(before);
+          for (const [v, z] of proposed) {
+            if (pos[v][2] < z - 1e-9) blockedUp.add(v);
+            if (pos[v][2] > z + 1e-9) blockedDown.add(v);
+          }
+        }
+      }
+    }
+  }
+
+  function corridorPreScale(t) {
+    // Irrational spacing keeps inverted integer ranks from tying at midpoint.
+    const u = Math.min(1, t / MC_CORRIDOR_ENTRY_END);
+    return 1 - (1 - MC_CORRIDOR_PRE_SCALE) * u * u * (3 - 2 * u);
   }
 
   function solveMultiCrease3DJS(d, simStep, preState, postState, step, movingSet, movingIds, hPre, hPost, gxFn, gyFn, undersideView, t, s, sinT, layerStep, baseHover) {
@@ -3096,6 +3556,8 @@
     const gw = d.grid_w || d.grid_size;
     const gh = d.grid_h || d.grid_size;
     const numTris = preState.length;
+    const corridorMiter = Boolean(step?.compound_params?.use_cp_pockets);
+    const stagedStrip = !corridorMiter && Boolean(step?.compound_params?.staged_strip);
     if (sinT < 1e-6) {
       const usePost = t >= 0.5;
       const outVerts = new Array(numTris);
@@ -3146,6 +3608,7 @@
       nodePinned,
       nodesList,
       edgeList,
+      panels,
       fpList,
       zPostFn,
       isBelowBase,
@@ -3176,14 +3639,17 @@
       mmCornerRaw,
     } = cache;
     const passSide = new Int8Array(cache.passSide);
+    const preScale = corridorMiter ? corridorPreScale(t) : 1;
+    const hpFrame = corridorMiter ? hpEff.map(h => h * preScale) : hpEff;
 
     const mcMeta = new Array(numTris).fill(null);
     for (let gIdx = 0; gIdx < mcStackGroups.length; gIdx++) {
-      const { tids, mzp, mzq } = mcStackGroups[gIdx];
+      const { tids, mzq } = mcStackGroups[gIdx];
+      const mzp = mcStackGroups[gIdx].mzp * preScale;
       const zMid = baseHover + ((1.0 - s) * mzp + s * mzq) * layerStep;
       for (let j = 0; j < tids.length; j++) {
         const i = tids[j];
-        const dt = (1.0 - s) * (hpEff[i] - mzp) + s * (mzq - hqEff[i]);
+        const dt = (1.0 - s) * (hpFrame[i] - mzp) + s * (mzq - hqEff[i]);
         mcMeta[i] = [zMid, dt];
       }
     }
@@ -3261,7 +3727,28 @@
 
     const zStatBaseOf = new Float64Array(numTris);
     for (let tid = 0; tid < numTris; tid++) {
-      zStatBaseOf[tid] = baseHover + ((1.0 - s) * hpEff[tid] + s * hqEff[tid]) * layerStep;
+      zStatBaseOf[tid] = baseHover + ((1.0 - s) * hpFrame[tid] + s * hqEff[tid]) * layerStep;
+    }
+    const partners = new Map();
+    if (stagedStrip) {
+      // Preserve a visible gap as the two layers exchange ranks.
+      const firstLayer = new Map();
+      for (const i of movingIds) {
+        const path = triPosKey(preState[i]) + ":" + triPosKey(postState[i]);
+        if (!firstLayer.has(path)) {
+          firstLayer.set(path, i);
+          continue;
+        }
+        const j = firstLayer.get(path);
+        partners.set(i, j);
+        const dz = zStatBaseOf[i] - zStatBaseOf[j];
+        if (Math.abs(dz) < 0.001) {
+          const direction = Math.abs(dz) > 1e-9 ? dz : hpFrame[i] - hpFrame[j];
+          const shift = ((direction < 0 ? -0.001 : 0.001) - dz) / 2;
+          zStatBaseOf[i] += shift;
+          zStatBaseOf[j] -= shift;
+        }
+      }
     }
     const archSignByTid = new Float64Array(numTris);
     if (isCpCollapse) {
@@ -3344,7 +3831,7 @@
       const uT = (t - MC_POCKET_CAP_T_START) / (MC_POCKET_CAP_T_END - MC_POCKET_CAP_T_START);
       lateWeight = uT * uT * (3.0 - 2.0 * uT);
     }
-    const layerOffW = lateWeight;
+    const layerOffW = stagedStrip ? 1 : lateWeight;
 
     // During PBD, pos[nid][2] operates in mean-centered Z space rather than world Z so
     // multiple moving layers sharing a crease node can relax coherently before fanning out
@@ -3623,7 +4110,7 @@
       const pairs = fpList[fi].pairs;
       for (let pi = 0; pi < pairs.length; pi++) {
         const [hp1, hq1, hp2, hq2] = pairs[pi];
-        const targetD = Math.abs(((1.0 - s) * hp1 + s * hq1) - ((1.0 - s) * hp2 + s * hq2)) * layerStep;
+        const targetD = Math.abs(((1.0 - s) * (hp1 * preScale) + s * hq1) - ((1.0 - s) * (hp2 * preScale) + s * hq2)) * layerStep;
         const dReq = minFpDist > targetD ? minFpDist : targetD;
         if (isCpCollapse) {
           if (dReq > best) best = dReq;
@@ -3650,7 +4137,12 @@
     const mmList = Array.from(mmMap.values()).sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
 
     let xyAlignW = 0.0;
-    if (t > MC_MOV_MOV_XY_T_START) {
+    if (stagedStrip) {
+      const uXy = Math.min(1.0, Math.max(0.0, (t - 0.5) / (MC_POCKET_CAP_T_END - 0.5)));
+      xyAlignW = MC_MOV_MOV_XY_STIFFNESS * uXy * uXy * (3.0 - 2.0 * uXy);
+    } else if (corridorMiter) {
+      xyAlignW = MC_MOV_MOV_XY_STIFFNESS * lateWeight;
+    } else if (t > MC_MOV_MOV_XY_T_START) {
       const uXy = Math.min(1.0, (t - MC_MOV_MOV_XY_T_START) / (1.0 - MC_MOV_MOV_XY_T_START));
       xyAlignW = MC_MOV_MOV_XY_STIFFNESS * uXy * uXy * (3.0 - 2.0 * uXy);
     }
@@ -4004,9 +4496,268 @@
       };
     }
 
-    const hasAnyPocket = hasBelowBase || mcLiftedSet.size > 0 || mcLoweredSet.size > 0;
+    const pocketContact = mcLiftedSet.size > 0 || mcLoweredSet.size > 0;
+    const hasAnyPocket = hasBelowBase || pocketContact;
+    // Release early only for lowered pockets that impose a landing floor.
+    let panelWeight = 1;
+    if (!isCpCollapse) {
+      const start = mcLoweredSet.size ? MC_POCKET_CAP_T_START : MC_PANEL_RELEASE_START;
+      const u = Math.max(0, (t - start) / (1 - start));
+      panelWeight = 1 - u * u * (3 - 2 * u);
+    }
+    const stripOrder = [];
+    let packetFn = null;
+    if (stagedStrip) {
+      const paths = new Map();
+      nodesList.forEach((node, nid) => {
+        const { tid, k } = node.entries[0];
+        const path = [...preState[tid].verts_2x[k], ...postState[tid].verts_2x[k]].join(",");
+        if (!paths.has(path)) paths.set(path, []);
+        paths.get(path).push(nid);
+      });
+      const groups = [];
+      for (const nodes of paths.values()) {
+        if (nodes.length < 2) continue;
+        const anchors = nodes.filter(v => nodePinned[v]);
+        const free = nodes.filter(v => !nodePinned[v]);
+        const sides = nodes.map(v => new Set(nodesList[v].entries.map(e => passSide[e.tid])));
+        const common = [-1, 1].filter(side => sides.every(set => set.has(side)));
+        const side = common.length === 1 ? common[0] : 0;
+        const refs = anchors.length ? anchors : nodes;
+        groups.push({ side, shareZ: common.length > 0, refs, nodes, free });
+        if (common.length && free.length) {
+          const byTri = new Map();
+          for (const v of nodes) for (const { tid } of nodesList[v].entries) byTri.set(tid, v);
+          const mixed = nodes.filter((v, i) => sides[i].size > 1);
+          const seam = !anchors.length && mixed.length ? mixed : refs;
+          for (const [i, v] of byTri) {
+            const j = partners.get(i), w = byTri.get(j);
+            if (w !== undefined && w !== v) {
+              stripOrder.push({ v, w, gap: zStatBaseOf[i] - zStatBaseOf[j], seam, free });
+            }
+          }
+        }
+      }
+      packetFn = (final = false) => {
+        for (const { side, shareZ, refs, nodes, free } of groups) {
+          const x = refs.reduce((sum, v) => sum + pos[v][0], 0) / refs.length;
+          const y = refs.reduce((sum, v) => sum + pos[v][1], 0) / refs.length;
+          let z = refs.reduce((sum, v) => sum + (pos[v][2] - zVkMean[v]), 0) / refs.length;
+          if (final && side) {
+            const outer = side < 0 ? Math.min : Math.max;
+            z = outer(...nodes.map(v => pos[v][2] - zVkMean[v]));
+          }
+          for (const v of free) {
+            pos[v][0] = x;
+            pos[v][1] = y;
+            if (shareZ) pos[v][2] = z + zVkMean[v];
+          }
+        }
+      };
+    }
+    if (corridorMiter) {
+      // Match the Python solver's shared-node constraints. Pinned nodes
+      // supply reference positions and are never moved by this projection.
+      const paths = new Map(), landing = new Map();
+      function addNode(map, key, nid, side) {
+        if (!map.has(key)) map.set(key, { side, anchors: [], free: [] });
+        const group = map.get(key);
+        (nodePinned[nid] ? group.anchors : group.free).push(nid);
+      }
+      for (let nid = 0; nid < nodesList.length; nid++) {
+        const { tid, k } = nodesList[nid].entries[0];
+        const side = passSide[tid];
+        const end = [side, ...postState[tid].verts_2x[k]].join(",");
+        addNode(paths, [end, ...preState[tid].verts_2x[k]].join(","), nid, side);
+        addNode(landing, end, nid, side);
+      }
+      const active = ({ anchors, free }) => free.length && anchors.length + free.length > 1;
+      const packets = Array.from(paths.values()).filter(active);
+      // Keep the free layers on the shared edge without pulling them to a pinned endpoint.
+      const fine = d.subgrid > 1;
+      const targets = [], seams = [];
+      for (const { anchors, free } of Array.from(landing.values()).filter(active)) {
+        if (!anchors.length) {
+          targets.push([free, free]);
+        } else if (anchors.length > 1) {
+          const count = seams.length;
+          const neighbors = new Map();
+          for (const v of free) {
+            for (const { tid } of nodesList[v].entries) {
+              for (const end of postState[tid].verts_2x) {
+                const key = end.join(",");
+                if (!neighbors.has(key)) neighbors.set(key, new Set());
+                neighbors.get(key).add(triPosKey(postState[tid]));
+              }
+            }
+          }
+          for (const a of anchors) {
+            const edges = new Set();
+            for (const { tid } of nodesList[a].entries) {
+              postState[tid].verts_2x.forEach((end, k) => {
+                const b = nodeIdOf[tid * 3 + k];
+                const cells = neighbors.get(end.join(","));
+                if (!nodePinned[b] && cells && (cells.size > 1 || !cells.has(triPosKey(postState[tid])))) {
+                  edges.add(b);
+                }
+              });
+            }
+            if (edges.size === 1) seams.push([a, edges.values().next().value, free]);
+          }
+          // Fine cells slide along the rim to avoid stretching short edges to a pin.
+          if (!fine && seams.length === count) targets.push([anchors, free]);
+        } else if (!fine) {
+          targets.push([anchors, free]);
+        }
+      }
+      const thickness = Math.hypot(1 - 2 * s, sinT * cpStepScale);
+      // Preserve horizontal separation while packet layers exchange Z order.
+      const offsets = new Array(nodesList.length);
+      for (const { side, anchors, free } of packets) {
+        const refs = anchors.length ? anchors : free;
+        const { tid, k } = nodesList[free[0]].entries[0];
+        const [x, y] = vPreAll[tid][k];
+        const [ex, ey] = postState[tid].verts_2x[k];
+        const dx = gxFn(ex) - x, dy = gyFn(ey) - y;
+        const length = Math.hypot(dx, dy);
+        const nodes = anchors.concat(free);
+        const average = (v, fn) => {
+          const entries = nodesList[v].entries;
+          return entries.reduce((sum, e) => sum + fn(e.tid), 0) / entries.length;
+        };
+        const pre = nodes.map(v => average(v, i => hpFrame[i]));
+        const post = nodes.map(v => average(v, i => hqEff[i]));
+        const inverts = pre.some((a, i) => pre.some((b, j) =>
+          Math.abs(a - b) > 1e-9 && Math.abs(post[i] - post[j]) > 1e-9 &&
+          (a - b) * (post[i] - post[j]) < 0));
+        const rank = v => average(v, i => cache.zPreFn(preState[i]));
+        let gap = Infinity;
+        for (const v of free) {
+          for (const o of nodes) if (v !== o) gap = Math.min(gap, Math.abs(zVkMean[v] - zVkMean[o]));
+        }
+        const weight = inverts ? Math.max(0, 1 - gap / (layerStep * MC_CORRIDOR_GAP_FRAC)) : 0;
+        const mid = refs.reduce((sum, v) => sum + rank(v), 0) / refs.length;
+        for (const v of free) {
+          const dist = side * (rank(v) - mid) * layerStep * sinT * MC_CORRIDOR_NORMAL_FRAC;
+          offsets[v] = length ? [dx * dist / length, dy * dist / length, weight] : [0, 0, 0];
+        }
+      }
+      // Keep fine-grid face centers on the landing side of their aligned rim.
+      const rims = [];
+      if (fine) {
+        for (const i of [...movingIds].sort((a, b) => a - b)) {
+          const [a, b, v] = [0, 1, 2].map(k => nodeIdOf[i * 3 + k]);
+          if (!nodePinned[v]) {
+            const [[x, y], [xx, yy], [cx, cy]] = postState[i].verts_2x.map(([u, w]) => [gxFn(u), gyFn(w)]);
+            const sign = (xx - x) * (cy - y) > (yy - y) * (cx - x) ? 1 : -1;
+            rims.push([a, b, v, sign]);
+          }
+        }
+      }
+      const duration = MC_CORRIDOR_ALIGN_END - MC_CORRIDOR_ALIGN_START;
+      const start = fine ? MC_CORRIDOR_FINE_ALIGN_START : MC_CORRIDOR_ALIGN_START;
+      const u = Math.max(0, Math.min(1, (t - start) / duration));
+      const align = u * u * (3 - 2 * u);
+      const mean = (refs, j) => refs.reduce((sum, v) => sum + pos[v][j], 0) / refs.length;
+      // Let face centers clear the pocket before pulling them to a hinge.
+      const centers = new Set(movingIds.map(i => nodeIdOf[i * 3 + 2]));
+      const centerU = Math.max(0, Math.min(1, (t - MC_CORRIDOR_ALIGN_END) / duration));
+      const centerAlign = centerU * centerU * (3 - 2 * centerU);
+      // Hand off to packet constraints before the layers invert and land.
+      // On fine grids seed free vertices before rim alignment can trap a center.
+      const span = MC_CORRIDOR_FINE_SEED_END - MC_CORRIDOR_FINE_SEED_START;
+      const seedU = Math.max(0, Math.min(1, (t - MC_CORRIDOR_FINE_SEED_START) / span));
+      panelWeight = 1 - seedU * seedU * (3 - 2 * seedU);
+      if (fine) {
+        const seed = MC_CORRIDOR_FINE_SEED_FRAC * seedU * seedU * (3 - 2 * seedU);
+        for (let v = 0; v < nodesList.length; v++) {
+          if (nodePinned[v]) continue;
+          const { tid, k } = nodesList[v].entries[0];
+          const [x, y] = postState[tid].verts_2x[k];
+          pos[v][0] += seed * (gxFn(x) - pos[v][0]);
+          pos[v][1] += seed * (gyFn(y) - pos[v][1]);
+        }
+      }
+      packetFn = () => {
+        const shifts = [];
+        for (const { side, anchors, free } of packets) {
+          const refs = anchors.length ? anchors : free;
+          const x = mean(refs, 0), y = mean(refs, 1);
+          const base = refs.reduce((sum, v) => sum + zVkMean[v], 0) / refs.length;
+          let z;
+          if (anchors.length) {
+            z = mean(anchors, 2);
+          } else {
+            const outer = side < 0 ? Math.min : Math.max;
+            z = side < 0 ? Infinity : -Infinity;
+            for (const v of free) z = outer(z, pos[v][2] - (zVkMean[v] - base) * thickness);
+          }
+          // A shared hard floor or cap can erase the nominal Z gap.
+          let gap = Infinity;
+          const nodes = anchors.concat(free);
+          for (const v of free) {
+            for (const o of nodes) if (v !== o) gap = Math.min(gap, Math.abs(pos[v][2] - pos[o][2]));
+          }
+          for (const v of free) {
+            const weight = Math.max(offsets[v][2], 1 - gap / (layerStep * MC_CORRIDOR_CLAMP_FRAC));
+            if (weight > 0) shifts.push([v, weight * offsets[v][0], weight * offsets[v][1]]);
+            pos[v][0] = x;
+            pos[v][1] = y;
+            pos[v][2] = z + (zVkMean[v] - base) * thickness;
+          }
+        }
+        if (align) {
+          for (const [refs, free] of targets) {
+            const pull = refs !== free && centers.has(refs[0]) ? centerAlign : align;
+            for (let j = 0; j < 2; j++) {
+              const dest = mean(refs, j);
+              for (const v of free) pos[v][j] += pull * (dest - pos[v][j]);
+            }
+          }
+          const seamWeight = Math.min(1, MC_CORRIDOR_SEAM_ACCEL * align);
+          for (const [a, b, free] of seams) {
+            const [x, y] = pos[a];
+            const dx = pos[b][0] - x, dy = pos[b][1] - y;
+            const lengthSq = dx * dx + dy * dy;
+            if (lengthSq < MC_CORRIDOR_MIN_LENGTH_SQ) continue;
+            for (const v of free) {
+              const [px, py] = pos[v];
+              const along = ((px - x) * dx + (py - y) * dy) / lengthSq;
+              pos[v][0] += seamWeight * (x + along * dx - px);
+              pos[v][1] += seamWeight * (y + along * dy - py);
+            }
+          }
+          for (const [a, b, v, sign] of rims) {
+            const [x, y] = pos[a];
+            const dx = pos[b][0] - x, dy = pos[b][1] - y;
+            const lengthSq = dx * dx + dy * dy;
+            if (lengthSq < MC_CORRIDOR_MIN_LENGTH_SQ) continue;
+            const cross = dx * (pos[v][1] - y) - dy * (pos[v][0] - x);
+            if (sign * cross < 0) {
+              pos[v][0] += align * cross * dy / lengthSq;
+              pos[v][1] -= align * cross * dx / lengthSq;
+            }
+          }
+        }
+        for (const [v, dx, dy] of shifts) {
+          pos[v][0] += dx;
+          pos[v][1] += dy;
+        }
+      };
+    }
+
+    // Hand off to the late strain pass before Z bounds start rotating faces.
+    const repairFade = Math.min(1, Math.max(0, (t - 0.5) / (MC_POCKET_CAP_T_START - 0.5)));
+    const activePanels = !isCpCollapse && panels.length > 0 && panelWeight > 0;
     relaxMcVerticesPbdJS(pos, nodePinned, edgeList, fpList, fpDMax, {
-      iterations: hasAnyPocket ? MC_POCKET_PBD_ITERATIONS : MC_PBD_ITERATIONS,
+      panels,
+      rigidFaces: cache.rigidFaces,
+      panelOffsets: activePanels || stagedStrip ? zVkMean.map(z => layerOffW * z) : null,
+      panelWeight,
+      pocketContact,
+      panelRepairWeight: panelWeight * (1 - repairFade * repairFade * (3 - 2 * repairFade)),
+      panelPasses: isCpCollapse ? 1 : MC_PANEL_PASSES,
+      iterations: hasAnyPocket ? MC_POCKET_PBD_ITERATIONS : (activePanels ? MC_PANEL_ITERATIONS : MC_PBD_ITERATIONS),
       fpStiffness: (!isCpCollapse && hasAnyPocket) ? MC_POCKET_FP_STIFFNESS : MC_FOLD_PAIR_STIFFNESS,
       enforceFpXy: !isCpCollapse && hasZInfo,
       vAlwaysFloor,
@@ -4029,10 +4780,29 @@
       vLoweredCapCids: isCpCollapse ? vLoweredCapCids : null,
       liftDzCompFn: cpLiftDzCompFn,
       lowDzCompFn: cpLowDzCompFn,
-      pocketLateWeight: isCpCollapse ? 1.0 : null,
+      pocketLateWeight: isCpCollapse && !corridorMiter ? 1.0 : null,
+      packetFn,
+      stagedStrip,
       statProjFn: cpStatProjFn,
     });
 
+    if (stagedStrip && packetFn) {
+      packetFn(true);
+      if (cpStatProjFn) {
+        for (let i = 0; i < MC_CP_POST_GS_MAX_STAT_PASSES; i++) {
+          if (cpStatProjFn(1) <= MC_CP_POST_GS_STAT_PEN_TOL) break;
+        }
+      }
+      // Contact can invert a corner. Restore it relative to the seam,
+      // using the full ranked gap because staged strips set layerOffW to 1.
+      for (const { v, w, gap, seam, free } of stripOrder) {
+        const actual = gap + (pos[v][2] - zVkMean[v]) - (pos[w][2] - zVkMean[w]);
+        if (actual * gap <= 0) {
+          const z = seam.reduce((sum, u) => sum + (pos[u][2] - zVkMean[u]), 0) / seam.length;
+          for (const u of free) pos[u][2] = z + zVkMean[u];
+        }
+      }
+    }
     const rawMovVerts = new Array(numTris);
     for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
       const tid = movingIds[mIdx];
@@ -4045,8 +4815,17 @@
       rawMovVerts[tid] = ptsM;
     }
 
+    let hasPreStack = false;
+    if (isCpCollapse) {
+      for (let tid = 0; tid < numTris; tid++) {
+        if (hPre[tid] > 0) {
+          hasPreStack = true;
+          break;
+        }
+      }
+    }
     let zLift = 0.0;
-    if (hasBelowBase || mcLoweredIds.length > 0) {
+    if (hasBelowBase || mcLoweredIds.length > 0 || hasPreStack) {
       let minZ = baseHover;
       for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
         const ptsM = rawMovVerts[movingIds[mIdx]];
@@ -4084,7 +4863,7 @@
     const outPocketSide = new Int8Array(numTris);
     const movPts = [];
     for (let tid = 0; tid < numTris; tid++) {
-      const zEff = (1.0 - s) * hpEff[tid] + s * hqEff[tid];
+      const zEff = (1.0 - s) * hpFrame[tid] + s * hqEff[tid];
       if (!movingSet.has(tid)) {
         const zStat = zStatBaseOf[tid] + zLift;
         if (hasZInfo && mcLiftedSet.has(tid)) {
@@ -4125,8 +4904,22 @@
         outRanks[tid] = zEff;
         outNormals[tid] = null;
         outPlaneOffsets[tid] = null;
-        movPts.push(pts[0], pts[1], pts[2]);
       }
+      if (corridorMiter && t < MC_CORRIDOR_OPEN_END) {
+        // Establish monotone ranks with flat faces before opening the pockets.
+        const r = Math.min(1, 2 * t / MC_CORRIDOR_OPEN_END);
+        const rankW = r * r * (3 - 2 * r);
+        const u = Math.max(0, 2 * t / MC_CORRIDOR_OPEN_END - 1);
+        const w = u * u * (3 - 2 * u);
+        outRanks[tid] = hPre[tid] + rankW * (zEff - hPre[tid]);
+        const z0 = baseHover + outRanks[tid] * layerStep;
+        outVerts[tid] = outVerts[tid].map(([x, y, z], k) => {
+          const [x0, y0] = vPreAll[tid][k];
+          return [x0 + w * (x - x0), y0 + w * (y - y0), z0 + w * (z - z0)];
+        });
+        if (outPlaneOffsets[tid] !== null) outPlaneOffsets[tid] = outVerts[tid][0][2];
+      }
+      if (movingSet.has(tid)) movPts.push(...outVerts[tid]);
     }
     return {
       outVerts,
@@ -4141,6 +4934,13 @@
       hoverLift: 0.0,
       outPocketSide,
     };
+  }
+
+  const LOCKING_SWING_END = 0.90; // Match perspective3d.py.
+
+  function smoothRamp(t, start, end) {
+    const u = Math.min(1, Math.max(0, (t - start) / (end - start)));
+    return u * u * (3 - 2 * u);
   }
 
   function buildStep3DSceneJS(d, simStep, progress3d, flipBack = false) {
@@ -4167,10 +4967,6 @@
         : Math.max(0.0, Math.min(1.0, Number(progress3d)));
     }
     const s = 0.5 * (1.0 - Math.cos(Math.PI * t));
-    const sinT = Math.sin(Math.PI * t);
-    const uLate = Math.min(1.0, Math.max(0.0, (t - 0.5) / 0.38));
-    const sLate = uLate * uLate * (3.0 - 2.0 * uLate);
-
     let movingSet = new Set(isAction && step.moved_tri_ids ? step.moved_tri_ids : []);
     const hingeRaw = isAction ? getHingeLineGridJS(step) : null;
     const isHingedFold = Boolean(isAction && hingeRaw !== null && HINGED_FOLD_TYPES_3D.has(step.fold_type));
@@ -4224,6 +5020,7 @@
       if (hPre[i] > maxZAll) maxZAll = hPre[i];
       if (hPost[i] > maxZAll) maxZAll = hPost[i];
     }
+    const hingedLayerStep = Math.min(LAYER_STEP_3D, Math.max(0.020, 0.36 / maxZAll));
 
     let hinge = null;
     if (hingeRaw !== null) {
@@ -4233,6 +5030,12 @@
         hinge = hingeRaw;
       }
     }
+
+    const lockingPacket = isHingedFold && hinge !== null && movingSet.size > 0 &&
+      step.fold_type === "pocket_tuck" && step.compound_params?.locking_packet;
+    const swing = lockingPacket ? Math.min(1, t / LOCKING_SWING_END) : t;
+    const sinT = Math.sin(Math.PI * swing);
+    const sLate = lockingPacket ? smoothRamp(t, 0, LOCKING_SWING_END / 2) : smoothRamp(t, 0.5, 0.88);
 
     const preByPos = new Map();
     const postByPos = new Map();
@@ -4276,7 +5079,7 @@
     if (!Number.isFinite(baseZFloor)) baseZFloor = 0;
 
     const liftedPocketSet = new Set();
-    if (swingsUp && aboveDirect.size > 0 && step && ["weave_tuck", "pocket_tuck", "inside_reverse"].includes(step.fold_type)) {
+    if (!lockingPacket && swingsUp && aboveDirect.size > 0 && step && ["weave_tuck", "pocket_tuck", "inside_reverse"].includes(step.fold_type)) {
       let seedTris = [];
       aboveDirect.forEach((tid) => {
         if (zPreFn(preState[tid]) > baseZFloor) seedTris.push(tid);
@@ -4357,7 +5160,7 @@
         if (step && step.fold_type === "rotate" && rotInfo !== null) {
           const [phiTotal, cPre, cPost] = rotInfo;
           rFl = (1.0 - s) * hPre[tid] + s * hPost[tid];
-          zFl = BASE_HOVER_3D + rFl * LAYER_STEP_3D;
+          zFl = BASE_HOVER_3D + rFl * hingedLayerStep;
           const phiS = phiTotal * s;
           const cpR = Math.cos(phiS), spR = Math.sin(phiS);
           const cxS = (1.0 - s) * cPre[0] + s * cPost[0];
@@ -4371,7 +5174,7 @@
           const usePost = usePostFlat || Boolean(step && step.fold_type === "rotate" && t >= 0.5);
           const tsSrc = usePost ? postState[tid] : tsPre;
           rFl = usePost ? hPost[tid] : hPre[tid];
-          zFl = BASE_HOVER_3D + rFl * LAYER_STEP_3D;
+          zFl = BASE_HOVER_3D + rFl * hingedLayerStep;
           v3 = tsSrc.verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy), zFl]);
         }
         for (let k = 0; k < 3; k++) {
@@ -4451,7 +5254,7 @@
       };
     }
     const layerStep = (!isAction || isHingedFold)
-      ? LAYER_STEP_3D
+      ? hingedLayerStep
       : (0.032 + (0.14 * sinT) / Math.max(1.0, Math.min(maxZAll, 4.0)));
 
     let maxReach = 0.0;
@@ -4737,18 +5540,28 @@
       }
     }
 
-    const peelCurve = sinT > 0.0 ? (t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - sLate)) : 0.0;
     let peelAmp = 0.0;
-    if (swingsUp && liftedPocketSet.size > 0 && isAction) {
-      if (step.fold_type === "inside_reverse") peelAmp = 0.55 * peelCurve;
-      else peelAmp = (step.fold_type === "weave_tuck" ? 1.15 : 0.95) * peelCurve;
+    if (lockingPacket) {
+      // Measure depth in the direction of the swing. Flipping the view
+      // must open the same physical layers on the opposite side.
+      const roof = movingIds.reduce((z, tid) => Math.max(z, zDir * zPostFn(postState[tid])), -Infinity);
+      const settle = smoothRamp(t, LOCKING_SWING_END, 1);
+      postState.forEach((ts, tid) => {
+        if (zDir * zPostFn(ts) > roof) liftedPocketSet.add(tid);
+        const rank = zPostFn(ts) * maxZAll / Math.max(1, maxZPost);
+        hPost[tid] = (1 - settle) * rank + settle * hPost[tid];
+      });
+      peelAmp = maxReach * archZScale * sinT;
+    } else if (swingsUp && liftedPocketSet.size > 0 && isAction) {
+      const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - sLate);
+      peelAmp = (step.fold_type === "inside_reverse" ? 0.55 : step.fold_type === "weave_tuck" ? 1.15 : 0.95) * peelCurve;
     }
 
     const layerZ = (activeRank) => baseHover + activeRank * layerStep;
     const restZ = (zpVal, zqVal) => layerZ((1.0 - sLate) * zpVal + sLate * zqVal);
 
     const innerPocketMov = new Set();
-    if (swingsUp && liftedPocketSet.size > 0 && liftedAnchorEdge !== null && hinge !== null) {
+    if (!lockingPacket && swingsUp && liftedPocketSet.size > 0 && liftedAnchorEdge !== null && hinge !== null) {
       const liftedPreZs = new Set();
       liftedPocketSet.forEach((tid) => liftedPreZs.add(zPreFn(preState[tid])));
       const seeds = [];
@@ -4781,6 +5594,7 @@
     const evalLiftedPt = (px, py, zpVal, zqVal) => {
       const [ha, hb] = hinge;
       let z3 = restZ(zpVal, zqVal);
+      if (lockingPacket) return [px, py, z3 + zDir * peelAmp];
       if (peelAmp > 0.0) {
         if (liftedAnchorEdge !== null) {
           const [akind, aval] = liftedAnchorEdge;
@@ -4833,12 +5647,12 @@
       return [px, py, z3];
     };
 
-    const thetaH = Math.PI * t;
+    const thetaH = Math.PI * swing;
     const cosThH = Math.cos(thetaH);
     const sinThH = Math.sin(thetaH);
 
     let archAlpha = 1.0;
-    if (isHingedFold && hinge !== null && swingsUp && liftedPocketSet.size > 0 && t > 0.68 && sinThH > 1e-6) {
+    if (!lockingPacket && isHingedFold && hinge !== null && swingsUp && liftedPocketSet.size > 0 && t > 0.68 && sinThH > 1e-6) {
       const [haL, hbL] = hinge;
       const statCZ = new Float64Array(preState.length).fill(-1.0);
       for (let i = 0; i < preState.length; i++) {
@@ -5028,8 +5842,8 @@
       const tid = tsPre.tri_id;
       const isMov = movingSet.has(tid);
       const isInnerPocket = innerPocketMov.has(tid);
-      let isLifted = swingsUp && (liftedPocketSet.has(tid) || isInnerPocket);
-      let pocketSide = isLifted ? 1 : 0;
+      let isLifted = (lockingPacket || swingsUp) && (liftedPocketSet.has(tid) || isInnerPocket);
+      let pocketSide = isLifted ? zDir : 0;
 
       const vPreG = tsPre.verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
       preV2dAll.push(vPreG);
@@ -5156,7 +5970,7 @@
             planeNormal = [0.0, 0.0, 1.0];
             planeOffset = layerZ(stackRank);
           } else {
-            drawPass = (isLifted || (swingsUp && aboveDirect.has(tid))) ? 4 : 1;
+            drawPass = isLifted && !swingsUp ? -1 : (isLifted || (swingsUp && aboveDirect.has(tid))) ? 4 : 1;
             stackRank = zRestSort;
             if (isLifted && peelAmp > 0.0 && step.fold_type !== "inside_reverse") {
               const e1l = vSub3(verts3d[1], verts3d[0]);
@@ -6292,6 +7106,17 @@
   if (typeof globalThis !== "undefined" && globalThis.__FP_EXPORT_3D__) {
     globalThis.__FP_EXPORT_3D__ = {
       buildStep3DSceneJS,
+      // Test harness only. Both views use the same dense corner numbering.
+      matchRigidFaces,
+      getRigidFaces(d, si) {
+        const views = _MC_CACHE.get(getGuideStates(d)[si]).get(getGuideSteps(d)[si]);
+        return views.values().next().value.rigidFaces;
+      },
+      getPanelConstraints(d, si) {
+        const views = _MC_CACHE.get(getGuideStates(d)[si]).get(getGuideSteps(d)[si]);
+        return views.values().next().value.panels;
+      },
+      relaxMcVerticesPbdJS, MC_CORRIDOR_BOUND_PASSES, MC_CP_POST_GS_MAX_STAT_PASSES,
       sortSceneTrisJS,
       lookAtCameraJS,
       fitCamera3DJS,

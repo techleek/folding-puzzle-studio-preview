@@ -20,7 +20,8 @@ and non-crossing layer-assignment solving:
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+import copy
+from dataclasses import dataclass, field, replace
 import math
 import random
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
@@ -32,8 +33,11 @@ from .engine import (
     PuzzleDesign,
     SheetTopology,
     TriangleState,
+    _append_locking_folds,
+    _append_stage_folds,
     _build_design_from_steps,
     _d4_apply_pt_f,
+    _in_bounds,
     check_mesh_isometry,
     check_non_crossing,
     eval_side_4x,
@@ -109,6 +113,25 @@ class LayerOrderSolution:
     root_tri: int = 0
 
 
+@dataclass
+class PacketLayerOrderSolution:
+    """Physically valid flat-folded 3D packet state recovered by the subset CSP solver."""
+
+    state: List[TriangleState]
+    macro_mv: Dict[int, str]
+    folded_edges: FrozenSet[int]
+    macro_z_mode: str
+    macro_layer_z: List[int]
+    is_cyclic: bool
+    num_faces: int
+    compound_vertices: int
+    non_orthogonal_vertices: int
+    is_interlocked: bool
+    shift_grid: Tuple[int, int]
+    flip_orientation: bool
+    root_tri: int = 0
+
+
 def _edge_unit_dir_2x(p: Tuple[int, int], q: Tuple[int, int]) -> Tuple[int, int]:
     dx = q[0] - p[0]
     dy = q[1] - p[1]
@@ -128,6 +151,17 @@ def _has_diagonal_edges(topo: SheetTopology, folded_edges: FrozenSet[int]) -> bo
         if pa[0] != pb[0] and pa[1] != pb[1]:
             return True
     return False
+
+
+def occupied_virtual_tris(topo: SheetTopology, state: Sequence[TriangleState]) -> FrozenSet[int]:
+    """Return the set of virtual mesh triangle IDs currently occupied by `state`."""
+    pos4_to_vt = {topo.init_pos_4x[vt]: vt for vt in range(topo.num_tris)}
+    out: Set[int] = set()
+    for ts in state:
+        vt = pos4_to_vt.get(ts.pos_4x)
+        if vt is not None:
+            out.add(vt)
+    return frozenset(out)
 
 
 def edges_from_segments(
@@ -167,6 +201,19 @@ def edges_from_segments(
                 folded.add(eid)
                 break
     return frozenset(folded)
+
+
+def edges_from_segments_on_subset(
+    topo: SheetTopology,
+    segs_1x: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
+    active_tris: FrozenSet[int],
+) -> FrozenSet[int]:
+    """Map straight segments to collinear mesh edges strictly inside `active_tris`."""
+    return frozenset(
+        eid
+        for eid in edges_from_segments(topo, segs_1x)
+        if topo.edges[eid][0] in active_tris and topo.edges[eid][1] in active_tris
+    )
 
 
 def extract_folded_edges(topo: SheetTopology, state: Sequence[TriangleState]) -> FrozenSet[int]:
@@ -241,6 +288,95 @@ def check_maekawa(topo: SheetTopology, mv_assignment: Dict[int, str]) -> bool:
         if 0 < pa[0] < g2x and 0 < pa[1] < g2y:
             vert_counts[pa][slot] += 1
         if 0 < pb[0] < g2x and 0 < pb[1] < g2y:
+            vert_counts[pb][slot] += 1
+
+    for mc, vc in vert_counts.values():
+        if abs(mc - vc) != 2:
+            return False
+    return True
+
+
+def _interior_verts_on_subset(
+    topo: SheetTopology, active_tris: FrozenSet[int]
+) -> Set[Tuple[int, int]]:
+    """Return 2x vertices whose every incident mesh triangle belongs to `active_tris`."""
+    g2x = 2 * topo.grid_w
+    g2y = 2 * topo.grid_h
+    total_inc: Dict[Tuple[int, int], int] = defaultdict(int)
+    active_inc: Dict[Tuple[int, int], int] = defaultdict(int)
+    for tid in range(topo.num_tris):
+        in_act = tid in active_tris
+        for pt in topo.init_verts_2x[tid]:
+            if 0 < pt[0] < g2x and 0 < pt[1] < g2y:
+                total_inc[pt] += 1
+                if in_act:
+                    active_inc[pt] += 1
+    return {
+        pt for pt, tot in total_inc.items() if active_inc.get(pt, 0) == tot
+    }
+
+
+def check_kawasaki_on_subset(
+    topo: SheetTopology,
+    folded_edges: FrozenSet[int],
+    active_tris: Optional[FrozenSet[int]] = None,
+) -> bool:
+    """Verify Kawasaki's theorem on the full sheet or at interior vertices of `active_tris`."""
+    if active_tris is None:
+        return check_kawasaki(topo, folded_edges)
+    interior = _interior_verts_on_subset(topo, active_tris)
+    vert_angles: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for eid in folded_edges:
+        t1, t2 = topo.edges[eid]
+        if t1 not in active_tris or t2 not in active_tris:
+            return False
+        ia, ib = topo.edge_v_idx_t1[eid]
+        pa = topo.init_verts_2x[t1][ia]
+        pb = topo.init_verts_2x[t1][ib]
+        ux, uy = _edge_unit_dir_2x(pa, pb)
+        ang_ab = _VEC_ANGLE_DEG.get((ux, uy))
+        ang_ba = _VEC_ANGLE_DEG.get((-ux, -uy))
+        if ang_ab is None or ang_ba is None:
+            return False
+        if pa in interior:
+            vert_angles[pa].append(ang_ab)
+        if pb in interior:
+            vert_angles[pb].append(ang_ba)
+
+    for angles in vert_angles.values():
+        m = len(angles)
+        if m < 2 or m % 2 != 0:
+            return False
+        angles.sort()
+        diffs = [(angles[(i + 1) % m] - angles[i]) % 360 for i in range(m)]
+        if sum(diffs[0::2]) != 180 or sum(diffs[1::2]) != 180:
+            return False
+    return True
+
+
+def check_maekawa_on_subset(
+    topo: SheetTopology,
+    mv_assignment: Dict[int, str],
+    active_tris: Optional[FrozenSet[int]] = None,
+) -> bool:
+    """Verify Maekawa's theorem on the full sheet or at interior vertices of `active_tris`."""
+    if active_tris is None:
+        return check_maekawa(topo, mv_assignment)
+    interior = _interior_verts_on_subset(topo, active_tris)
+    vert_counts: Dict[Tuple[int, int], List[int]] = defaultdict(lambda: [0, 0])
+    for eid, pol in mv_assignment.items():
+        if pol not in ("M", "V"):
+            return False
+        t1, t2 = topo.edges[eid]
+        if t1 not in active_tris or t2 not in active_tris:
+            return False
+        ia, ib = topo.edge_v_idx_t1[eid]
+        pa = topo.init_verts_2x[t1][ia]
+        pb = topo.init_verts_2x[t1][ib]
+        slot = 0 if pol == "M" else 1
+        if pa in interior:
+            vert_counts[pa][slot] += 1
+        if pb in interior:
             vert_counts[pb][slot] += 1
 
     for mc, vc in vert_counts.values():
@@ -494,6 +630,319 @@ def _condense_rigid_faces(
         face_tris.append(comp)
         face_nz.append(nzs[t])
     return face_of, face_tris, face_nz
+
+
+def _condense_rigid_faces_on_subset(
+    topo: SheetTopology,
+    active_tris: FrozenSet[int],
+    folded_edges: FrozenSet[int],
+    nzs: Dict[int, int],
+) -> Tuple[Dict[int, int], List[List[int]], List[int]]:
+    """Deterministically group active triangles linked by unfolded edges into rigid faces."""
+    face_of: Dict[int, int] = {}
+    face_tris: List[List[int]] = []
+    face_nz: List[int] = []
+    for t in sorted(active_tris):
+        if t in face_of:
+            continue
+        fid = len(face_tris)
+        comp: List[int] = []
+        q = deque([t])
+        face_of[t] = fid
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            for v, eid in topo.adj[u]:
+                if v in active_tris and eid not in folded_edges and v not in face_of:
+                    face_of[v] = fid
+                    q.append(v)
+        face_tris.append(comp)
+        face_nz.append(nzs[t])
+    return face_of, face_tris, face_nz
+
+
+def fold_crease_pattern_2d_on_subset(
+    topo: SheetTopology,
+    folded_edges: FrozenSet[int],
+    *,
+    active_tris: FrozenSet[int],
+    root_tri: int,
+    flip_orientation: bool = False,
+    center_in_grid: bool = True,
+    shift_grid: Optional[Tuple[int, int]] = None,
+) -> Optional[
+    Tuple[
+        Dict[int, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
+        Dict[int, Tuple[int, int]],
+        Dict[int, int],
+        Tuple[int, int],
+    ]
+]:
+    """Fold `active_tris` strictly in 2D via exact integer Coxeter BFS holonomy."""
+    if not active_tris or root_tri not in active_tris:
+        return None
+    verts: Dict[int, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]] = {}
+    nzs: Dict[int, int] = {}
+    verts[root_tri] = topo.init_verts_2x[root_tri]
+    nzs[root_tri] = 1
+    q = deque([root_tri])
+
+    while q:
+        u = q.popleft()
+        uv = verts[u]
+        unz = nzs[u]
+        for v, eid in topo.adj[u]:
+            if v not in active_tris:
+                continue
+            t1, _ = topo.edges[eid]
+            if u == t1:
+                ua, ub = topo.edge_v_idx_t1[eid]
+                va, vb = topo.edge_v_idx_t2[eid]
+            else:
+                ua, ub = topo.edge_v_idx_t2[eid]
+                va, vb = topo.edge_v_idx_t1[eid]
+            vc = 3 - va - vb
+            A, B = uv[ua], uv[ub]
+            init_v = topo.init_verts_2x[v]
+            uA, uB, uC = init_v[va], init_v[vb], init_v[vc]
+            dux, duy = uB[0] - uA[0], uB[1] - uA[1]
+            dwx, dwy = uC[0] - uA[0], uC[1] - uA[1]
+            dvx, dvy = B[0] - A[0], B[1] - A[1]
+            len2 = dux * dux + duy * duy
+            dot_u = dwx * dux + dwy * duy
+            dot_p = dwx * (-duy) + dwy * dux
+            vnz = -unz if (eid in folded_edges) else unz
+            num_x = dot_u * dvx + vnz * dot_p * (-dvy)
+            num_y = dot_u * dvy + vnz * dot_p * dvx
+            if num_x % len2 != 0 or num_y % len2 != 0:
+                return None
+            C = (A[0] + num_x // len2, A[1] + num_y // len2)
+            nv_list: List[Optional[Tuple[int, int]]] = [None, None, None]
+            nv_list[va] = A
+            nv_list[vb] = B
+            nv_list[vc] = C
+            new_vt = (nv_list[0], nv_list[1], nv_list[2])
+            if v not in verts:
+                verts[v] = new_vt  # type: ignore[assignment]
+                nzs[v] = vnz
+                q.append(v)
+            elif verts[v] != new_vt or nzs[v] != vnz:
+                return None
+
+    if len(verts) != len(active_tris):
+        return None
+
+    gw = topo.grid_w
+    gh = topo.grid_h
+    gw2 = 2 * gw
+    gw4 = 4 * gw
+    gh4 = 4 * gh
+    pos4: Dict[int, Tuple[int, int]] = {
+        vt: (
+            (vt_pts[0][0] + vt_pts[1][0] + 2 * vt_pts[2][0]) // 2,
+            (vt_pts[0][1] + vt_pts[1][1] + 2 * vt_pts[2][1]) // 2,
+        )
+        for vt, vt_pts in verts.items()
+    }
+
+    if flip_orientation:
+        verts = {
+            vt: (
+                (gw2 - vt_pts[0][0], vt_pts[0][1]),
+                (gw2 - vt_pts[1][0], vt_pts[1][1]),
+                (gw2 - vt_pts[2][0], vt_pts[2][1]),
+            )
+            for vt, vt_pts in verts.items()
+        }
+        pos4 = {vt: (gw4 - p[0], p[1]) for vt, p in pos4.items()}
+        nzs = {vt: -z for vt, z in nzs.items()}
+
+    min_x = min(p[0] >> 2 for p in pos4.values())
+    max_x = max(p[0] >> 2 for p in pos4.values()) + 1
+    min_y = min(p[1] >> 2 for p in pos4.values())
+    max_y = max(p[1] >> 2 for p in pos4.values()) + 1
+    w = max_x - min_x
+    h = max_y - min_y
+    if w > gw or h > gh:
+        return None
+
+    if shift_grid is not None:
+        dx, dy = shift_grid
+    elif center_in_grid:
+        target_x0 = (gw - w) // 2
+        target_y0 = (gh - h) // 2
+        dx = target_x0 - min_x
+        dy = target_y0 - min_y
+    else:
+        dx, dy = 0, 0
+
+    if dx != 0 or dy != 0:
+        dx2, dy2 = 2 * dx, 2 * dy
+        dx4, dy4 = 4 * dx, 4 * dy
+        verts = {
+            vt: (
+                (vt_pts[0][0] + dx2, vt_pts[0][1] + dy2),
+                (vt_pts[1][0] + dx2, vt_pts[1][1] + dy2),
+                (vt_pts[2][0] + dx2, vt_pts[2][1] + dy2),
+            )
+            for vt, vt_pts in verts.items()
+        }
+        pos4 = {vt: (p[0] + dx4, p[1] + dy4) for vt, p in pos4.items()}
+
+    if any(p[0] < 0 or p[0] >= gw4 or p[1] < 0 or p[1] >= gh4 for p in pos4.values()):
+        return None
+
+    return verts, pos4, nzs, (dx, dy)
+
+
+def _extract_macro_folded_edges(
+    topo: SheetTopology, active_tris: FrozenSet[int], macro_nz: Dict[int, int]
+) -> FrozenSet[int]:
+    return frozenset(
+        eid
+        for eid, (t1, t2) in enumerate(topo.edges)
+        if t1 in active_tris and t2 in active_tris and macro_nz[t1] != macro_nz[t2]
+    )
+
+
+def _extract_macro_mv_assignment(
+    topo: SheetTopology,
+    macro_nz: Dict[int, int],
+    macro_z: Dict[int, int],
+    folded_edges: FrozenSet[int],
+) -> Dict[int, str]:
+    mv: Dict[int, str] = {}
+    for eid in folded_edges:
+        t1, t2 = topo.edges[eid]
+        nz1, nz2 = macro_nz[t1], macro_nz[t2]
+        if nz1 == nz2:
+            continue
+        pos_vt, neg_vt = (t1, t2) if nz1 > 0 else (t2, t1)
+        mv[eid] = "V" if macro_z[neg_vt] > macro_z[pos_vt] else "M"
+    return mv
+
+
+def _check_macro_non_crossing(
+    topo: SheetTopology,
+    active_tris: FrozenSet[int],
+    macro_verts: Dict[int, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
+    macro_pos4: Dict[int, Tuple[int, int]],
+    macro_z: Dict[int, int],
+) -> bool:
+    seen_pos_z: Dict[Tuple[int, int], Set[int]] = defaultdict(set)
+    for vt in active_tris:
+        p4 = macro_pos4[vt]
+        z = macro_z[vt]
+        zs = seen_pos_z[p4]
+        if z in zs:
+            return False
+        zs.add(z)
+
+    seg_bridges: Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[int, int]]] = defaultdict(list)
+    seg_hinges_neg: Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[int, int]]] = defaultdict(list)
+    seg_hinges_pos: Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[Tuple[int, int]]] = defaultdict(list)
+
+    for eid, (t1, t2) in enumerate(topo.edges):
+        if t1 not in active_tris or t2 not in active_tris:
+            continue
+        ia, ib = topo.edge_v_idx_t1[eid]
+        va, vb = macro_verts[t1][ia], macro_verts[t1][ib]
+        a, b = (va, vb) if va < vb else (vb, va)
+        ax4, ay4 = 2 * a[0], 2 * a[1]
+        dx, dy = 2 * b[0] - ax4, 2 * b[1] - ay4
+        p1, p2 = macro_pos4[t1], macro_pos4[t2]
+        c1 = dx * (p1[1] - ay4) - dy * (p1[0] - ax4)
+        c2 = dx * (p2[1] - ay4) - dy * (p2[0] - ax4)
+        s1 = 1 if c1 > 0 else -1
+        s2 = 1 if c2 > 0 else -1
+        z1, z2 = macro_z[t1], macro_z[t2]
+        if s1 == s2:
+            zlo, zhi = (z1, z2) if z1 < z2 else (z2, z1)
+            if s1 < 0:
+                seg_hinges_neg[(a, b)].append((zlo, zhi))
+            else:
+                seg_hinges_pos[(a, b)].append((zlo, zhi))
+        else:
+            z_neg = z1 if s1 < 0 else z2
+            z_pos = z2 if s1 < 0 else z1
+            seg_bridges[(a, b)].append((z_neg, z_pos))
+
+    all_segs = set(seg_bridges.keys()) | set(seg_hinges_neg.keys()) | set(seg_hinges_pos.keys())
+    for seg in all_segs:
+        bridges = seg_bridges.get(seg, [])
+        h_neg = seg_hinges_neg.get(seg, [])
+        h_pos = seg_hinges_pos.get(seg, [])
+        if len(bridges) > 1:
+            bridges.sort()
+            for i in range(len(bridges) - 1):
+                if bridges[i][1] >= bridges[i + 1][1]:
+                    return False
+        for hinges in (h_neg, h_pos):
+            if len(hinges) > 1:
+                hinges.sort(key=lambda x: (x[0], -x[1]))
+                for i in range(len(hinges)):
+                    lo1, hi1 = hinges[i]
+                    for j in range(i + 1, len(hinges)):
+                        lo2, hi2 = hinges[j]
+                        if lo2 >= hi1:
+                            break
+                        if hi2 > hi1:
+                            return False
+        if bridges and h_neg:
+            for z_neg, _ in bridges:
+                for zlo, zhi in h_neg:
+                    if zlo < z_neg < zhi:
+                        return False
+        if bridges and h_pos:
+            for _, z_pos in bridges:
+                for zlo, zhi in h_pos:
+                    if zlo < z_pos < zhi:
+                        return False
+    return True
+
+
+def lift_packet_macro_state(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    macro_verts: Dict[int, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
+    macro_pos4: Dict[int, Tuple[int, int]],
+    macro_nz: Dict[int, int],
+    macro_z: Dict[int, int],
+) -> Optional[List[TriangleState]]:
+    """Lift a virtual packet CP solution onto the physical laminated sheet triangles of `prev_state`."""
+    pos4_to_vt = {topo.init_pos_4x[vt]: vt for vt in range(topo.num_tris)}
+    max_pz = max((ts.z for ts in prev_state), default=0)
+    span = max_pz + 2
+    raw_verts: List[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]] = []
+    raw_pos4: List[Tuple[int, int]] = []
+    raw_nz: List[int] = []
+    raw_z: List[int] = []
+    for ts in prev_state:
+        vt = pos4_to_vt.get(ts.pos_4x)
+        if vt is None or vt not in macro_verts or vt not in macro_pos4 or vt not in macro_nz or vt not in macro_z:
+            return None
+        uv = topo.init_verts_2x[vt]
+        mv = macro_verts[vt]
+        try:
+            nv = (
+                mv[uv.index(ts.verts_2x[0])],
+                mv[uv.index(ts.verts_2x[1])],
+                mv[uv.index(ts.verts_2x[2])],
+            )
+        except ValueError:
+            return None
+        mnz = macro_nz[vt]
+        sub_z = ts.z if mnz > 0 else (max_pz - ts.z)
+        raw_verts.append(nv)
+        raw_pos4.append(macro_pos4[vt])
+        raw_nz.append(ts.nz * mnz)
+        raw_z.append(macro_z[vt] * span + sub_z)
+    uniq = sorted(set(raw_z))
+    z_rank = {zv: idx for idx, zv in enumerate(uniq)}
+    return [
+        TriangleState(ts.tri_id, raw_verts[i], raw_pos4[i], z_rank[raw_z[i]], raw_nz[i])
+        for i, ts in enumerate(prev_state)
+    ]
 
 
 def solve_layer_order(
@@ -1001,6 +1450,602 @@ def solve_layer_order(
     return combined[:max_solutions]
 
 
+def solve_packet_layer_order(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    folded_edges: FrozenSet[int],
+    *,
+    root_tri: Optional[int] = None,
+    flip_orientation: bool = False,
+    fixed_mv: Optional[Dict[int, str]] = None,
+    require_top_nz: Optional[int] = 1,
+    require_bottom_nz: Optional[int] = -1,
+    allow_cyclic: bool = True,
+    prefer_cyclic: bool = False,
+    max_solutions: int = 6,
+    node_limit: int = 35000,
+    work_limit: int = 2_000_000,
+    rng: Optional[random.Random] = None,
+) -> List[PacketLayerOrderSolution]:
+    """Solve valid 3D non-crossing layer orderings for a CreasePattern folded onto `prev_state`."""
+    if not folded_edges or len(prev_state) != topo.num_tris:
+        return []
+    if not (
+        check_mesh_isometry(topo, prev_state)
+        and check_non_crossing(topo, prev_state)
+        and _in_bounds(prev_state, topo.grid_w, topo.grid_h)
+    ):
+        return []
+
+    active_tris = occupied_virtual_tris(topo, prev_state)
+    if len(active_tris) < 2:
+        return []
+    orig_folded_edges: Set[int] = set()
+    for eid in folded_edges:
+        if isinstance(eid, bool) or not isinstance(eid, int) or not (0 <= eid < len(topo.edges)):
+            return []
+        orig_folded_edges.add(eid)
+    orig_edges_frozen = frozenset(orig_folded_edges)
+    folded_edges = frozenset(
+        eid
+        for eid in orig_edges_frozen
+        if topo.edges[eid][0] in active_tris and topo.edges[eid][1] in active_tris
+    )
+    if not folded_edges:
+        return []
+    if fixed_mv is not None:
+        if not isinstance(fixed_mv, dict):
+            return []
+        projected_mv: Dict[int, str] = {}
+        for raw_eid, pol in fixed_mv.items():
+            if isinstance(raw_eid, bool) or not isinstance(raw_eid, int):
+                return []
+            if raw_eid not in orig_edges_frozen or pol not in ("M", "V"):
+                return []
+            if raw_eid in folded_edges:
+                projected_mv[raw_eid] = pol
+        fixed_mv = projected_mv if projected_mv else None
+
+    pos4_to_vt = {topo.init_pos_4x[vt]: vt for vt in range(topo.num_tris)}
+    sheet_vt = [pos4_to_vt[ts.pos_4x] for ts in prev_state]
+    active_edge_pairs: Set[Tuple[int, int]] = set()
+    for eid in folded_edges:
+        t1, t2 = topo.edges[eid]
+        active_edge_pairs.add((t1, t2))
+        active_edge_pairs.add((t2, t1))
+    if not any((sheet_vt[st1], sheet_vt[st2]) in active_edge_pairs for st1, st2 in topo.edges):
+        return []
+
+    if root_tri is None:
+        root_tri = min(active_tris)
+    elif root_tri not in active_tris:
+        return []
+
+    if not check_kawasaki_on_subset(topo, folded_edges, active_tris):
+        return []
+
+    folded_2d = fold_crease_pattern_2d_on_subset(
+        topo,
+        folded_edges,
+        active_tris=active_tris,
+        root_tri=root_tri,
+        flip_orientation=flip_orientation,
+        center_in_grid=True,
+    )
+    if folded_2d is None:
+        return []
+    verts, pos4, nzs, shift_grid = folded_2d
+
+    # Compute top/bottom printed polarity per virtual triangle in prev_state
+    by_vt: Dict[int, List[TriangleState]] = defaultdict(list)
+    for ts in prev_state:
+        by_vt[sheet_vt[ts.tri_id]].append(ts)
+    vt_top_nz: Dict[int, int] = {}
+    vt_bot_nz: Dict[int, int] = {}
+    for vt, grp in by_vt.items():
+        vt_top_nz[vt] = max(grp, key=lambda item: item.z).nz
+        vt_bot_nz[vt] = min(grp, key=lambda item: item.z).nz
+
+    face_of, face_tris, face_nz = _condense_rigid_faces_on_subset(topo, active_tris, folded_edges, nzs)
+    num_faces = len(face_tris)
+    if num_faces < 2:
+        return []
+
+    stacks_vt: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for vt in sorted(active_tris):
+        stacks_vt[pos4[vt]].append(vt)
+
+    unique_stacks: List[Tuple[Tuple[int, bool, bool], ...]] = []
+    seen_st: Set[Tuple[Tuple[int, bool, bool], ...]] = set()
+    for vt_list in stacks_vt.values():
+        flist = [face_of[vt] for vt in vt_list]
+        if len(set(flist)) != len(flist):
+            return []
+        st_items: List[Tuple[int, bool, bool]] = []
+        has_top = False
+        has_bot = False
+        for vt in vt_list:
+            f = face_of[vt]
+            fnz = face_nz[f]
+            top_out = vt_top_nz[vt] if fnz > 0 else -vt_bot_nz[vt]
+            bot_out = vt_bot_nz[vt] if fnz > 0 else -vt_top_nz[vt]
+            can_top = require_top_nz is None or top_out == require_top_nz
+            can_bot = require_bottom_nz is None or bot_out == require_bottom_nz
+            if can_top:
+                has_top = True
+            if can_bot:
+                has_bot = True
+            st_items.append((f, can_top, can_bot))
+        if require_top_nz is not None and not has_top:
+            return []
+        if require_bottom_nz is not None and not has_bot:
+            return []
+        if len(st_items) > 1:
+            st_key = tuple(sorted(st_items))
+            if st_key not in seen_st:
+                seen_st.add(st_key)
+                unique_stacks.append(st_key)
+
+    seg_hinges: Dict[Tuple[Tuple[Tuple[int, int], Tuple[int, int]], int], Set[Tuple[int, int]]] = defaultdict(set)
+    seg_bridges: Dict[Tuple[Tuple[int, int], Tuple[int, int]], Set[int]] = defaultdict(set)
+    folded_face_edges: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    edge_pair_list: List[Tuple[int, int, int]] = []
+
+    for eid, (t1, t2) in enumerate(topo.edges):
+        if t1 not in active_tris or t2 not in active_tris:
+            continue
+        va, vb = topo.edge_v_idx_t1[eid]
+        a, b = verts[t1][va], verts[t1][vb]
+        if b < a:
+            a, b = b, a
+        ax4, ay4 = 2 * a[0], 2 * a[1]
+        dx, dy = 2 * b[0] - ax4, 2 * b[1] - ay4
+        c1 = dx * (pos4[t1][1] - ay4) - dy * (pos4[t1][0] - ax4)
+        c2 = dx * (pos4[t2][1] - ay4) - dy * (pos4[t2][0] - ax4)
+        s1 = 1 if c1 > 0 else -1
+        s2 = 1 if c2 > 0 else -1
+        f1, f2 = face_of[t1], face_of[t2]
+        if s1 == s2:
+            seg_hinges[((a, b), s1)].add((f1, f2) if f1 < f2 else (f2, f1))
+        else:
+            seg_bridges[(a, b)].add(f1)
+        if eid in folded_edges and f1 != f2:
+            lo, hi = (f1, f2) if f1 < f2 else (f2, f1)
+            folded_face_edges[(lo, hi)].append(eid)
+            f_pos, f_neg = (f1, f2) if face_nz[f1] > 0 else (f2, f1)
+            edge_pair_list.append((eid, f_pos, f_neg))
+
+    interior_verts = _interior_verts_on_subset(topo, active_tris)
+    vert_edges: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+    for eid, f_pos, f_neg in edge_pair_list:
+        t1, _ = topo.edges[eid]
+        ia, ib = topo.edge_v_idx_t1[eid]
+        pa = topo.init_verts_2x[t1][ia]
+        pb = topo.init_verts_2x[t1][ib]
+        if pa in interior_verts:
+            vert_edges[pa].append((f_pos, f_neg))
+        if pb in interior_verts:
+            vert_edges[pb].append((f_pos, f_neg))
+
+    verts_by_pair: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    vert_inc_list: List[List[Tuple[int, int]]] = []
+    for inc in vert_edges.values():
+        vid = len(vert_inc_list)
+        vert_inc_list.append(inc)
+        seen_vp: Set[Tuple[int, int]] = set()
+        for f_pos, f_neg in inc:
+            p = (f_pos, f_neg) if f_pos < f_neg else (f_neg, f_pos)
+            if p not in seen_vp:
+                seen_vp.add(p)
+                verts_by_pair[p].append(vid)
+
+    eq_adj: Dict[Tuple[int, int], Set[Tuple[Tuple[int, int], int]]] = defaultdict(set)
+    hh_pairs: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
+    active_pairs: Set[Tuple[int, int]] = set()
+
+    for st_items in unique_stacks:
+        m = len(st_items)
+        for i in range(m):
+            for j in range(i + 1, m):
+                fi, fj = st_items[i][0], st_items[j][0]
+                active_pairs.add((fi, fj) if fi < fj else (fj, fi))
+    active_pairs.update(folded_face_edges.keys())
+
+    def _norm_pair(u: int, v: int) -> Tuple[int, int, int]:
+        return (u, v, 1) if u < v else (v, u, -1)
+
+    for (seg, _), hinges in seg_hinges.items():
+        hlist = sorted(hinges)
+        for i in range(len(hlist)):
+            a, b = hlist[i]
+            for j in range(i + 1, len(hlist)):
+                c, d = hlist[j]
+                if len({a, b, c, d}) == 4:
+                    hh_pairs.add((hlist[i], hlist[j]))
+        for c in seg_bridges.get(seg, ()):
+            for a, b in hlist:
+                if c != a and c != b:
+                    p1, q1, s1 = _norm_pair(a, c)
+                    p2, q2, s2 = _norm_pair(b, c)
+                    sgn = s1 * s2
+                    eq_adj[(p1, q1)].add(((p2, q2), sgn))
+                    eq_adj[(p2, q2)].add(((p1, q1), sgn))
+                    active_pairs.add((p1, q1))
+                    active_pairs.add((p2, q2))
+
+    hh_list = list(hh_pairs)
+    hh_by_pair: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for idx, ((a, b), (c, d)) in enumerate(hh_list):
+        for u, v in ((a, b), (c, d), (a, c), (a, d), (b, c), (b, d)):
+            p, q, _ = _norm_pair(u, v)
+            hh_by_pair[(p, q)].append(idx)
+            active_pairs.add((p, q))
+
+    stacks_by_pair: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    triples_by_pair: Dict[Tuple[int, int], List[Tuple[int, int, int]]] = defaultdict(list)
+    seen_triples: Set[Tuple[int, int, int]] = set()
+    for s_idx, st_items in enumerate(unique_stacks):
+        st = tuple(sorted(item[0] for item in st_items))
+        m = len(st)
+        expand_triples = m <= 24
+        for i in range(m):
+            for j in range(i + 1, m):
+                stacks_by_pair[(st[i], st[j])].append(s_idx)
+                if not expand_triples:
+                    continue
+                for k in range(j + 1, m):
+                    t3 = (st[i], st[j], st[k])
+                    if t3 not in seen_triples:
+                        seen_triples.add(t3)
+                        triples_by_pair[(t3[0], t3[1])].append(t3)
+                        triples_by_pair[(t3[1], t3[2])].append(t3)
+                        triples_by_pair[(t3[0], t3[2])].append(t3)
+
+    val = [[0] * num_faces for _ in range(num_faces)]
+    trail: List[Tuple[int, int]] = []
+    work = [0]
+    budget_hit = [False]
+
+    def _assign(a: int, b: int, v: int) -> bool:
+        cur = val[a][b]
+        if cur != 0:
+            return cur == v
+        val[a][b] = v
+        val[b][a] = -v
+        trail.append((a, b))
+        return True
+
+    def _propagate(start_idx: int) -> bool:
+        idx = start_idx
+        while idx < len(trail):
+            work[0] += 1
+            if work[0] >= work_limit:
+                budget_hit[0] = True
+                return False
+            u, v = trail[idx]
+            idx += 1
+            a, b = (u, v) if u < v else (v, u)
+            ab = val[a][b]
+
+            eqs = eq_adj.get((a, b), ())
+            work[0] += len(eqs)
+            for (p, q), sgn in eqs:
+                if not _assign(p, q, ab * sgn):
+                    return False
+
+            tlist = triples_by_pair.get((a, b), ())
+            work[0] += len(tlist)
+            for x, y, z in tlist:
+                xy, yz, xz = val[x][y], val[y][z], val[x][z]
+                if xy and yz and xy == yz and not _assign(x, z, xy):
+                    return False
+                if xy and xz and xy == -xz and not _assign(y, z, xz):
+                    return False
+                if yz and xz and yz == -xz and not _assign(x, y, xz):
+                    return False
+
+            h_idxs = hh_by_pair.get((a, b), ())
+            work[0] += len(h_idxs)
+            for h_idx in h_idxs:
+                (ha, hb), (hc, hd) = hh_list[h_idx]
+                for A, B, C, D in ((ha, hb, hc, hd), (hc, hd, ha, hb)):
+                    ac, cb = val[A][C], val[C][B]
+                    ad, db = val[A][D], val[D][B]
+                    bc_known = bool(ac and cb)
+                    bd_known = bool(ad and db)
+                    if bc_known and bd_known:
+                        if (ac == cb) != (ad == db):
+                            return False
+                    elif bc_known:
+                        want_between = ac == cb
+                        if ad:
+                            if not _assign(D, B, ad if want_between else -ad):
+                                return False
+                        elif db:
+                            if not _assign(A, D, db if want_between else -db):
+                                return False
+                    elif bd_known:
+                        want_between = ad == db
+                        if ac:
+                            if not _assign(C, B, ac if want_between else -ac):
+                                return False
+                        elif cb:
+                            if not _assign(A, C, cb if want_between else -cb):
+                                return False
+
+            for s_idx in stacks_by_pair.get((a, b), ()):
+                st_items = unique_stacks[s_idx]
+                work[0] += len(st_items)
+                if work[0] >= work_limit:
+                    budget_hit[0] = True
+                    return False
+                if require_top_nz is not None:
+                    top_cands: List[int] = []
+                    for f, can_top, _ in st_items:
+                        if can_top:
+                            work[0] += len(st_items)
+                            if work[0] >= work_limit:
+                                budget_hit[0] = True
+                                return False
+                            if not any(val[f][g] == 1 for g, _, _ in st_items if g != f):
+                                top_cands.append(f)
+                                if len(top_cands) >= 2:
+                                    break
+                    if not top_cands:
+                        return False
+                    if len(top_cands) == 1:
+                        w = top_cands[0]
+                        for g, _, _ in st_items:
+                            if g != w and not _assign(g, w, 1):
+                                return False
+                if require_bottom_nz is not None:
+                    bot_cands: List[int] = []
+                    for f, _, can_bot in st_items:
+                        if can_bot:
+                            work[0] += len(st_items)
+                            if work[0] >= work_limit:
+                                budget_hit[0] = True
+                                return False
+                            if not any(val[g][f] == 1 for g, _, _ in st_items if g != f):
+                                bot_cands.append(f)
+                                if len(bot_cands) >= 2:
+                                    break
+                    if not bot_cands:
+                        return False
+                    if len(bot_cands) == 1:
+                        w = bot_cands[0]
+                        for g, _, _ in st_items:
+                            if g != w and not _assign(w, g, 1):
+                                return False
+
+            vids = verts_by_pair.get((a, b), ())
+            work[0] += len(vids)
+            for vid in vids:
+                inc = vert_inc_list[vid]
+                m_cnt = 0
+                v_cnt = 0
+                all_set = True
+                for fp, fn in inc:
+                    rel = val[fp][fn]
+                    if rel == 0:
+                        all_set = False
+                        break
+                    if rel > 0:
+                        v_cnt += 1
+                    else:
+                        m_cnt += 1
+                if all_set and abs(m_cnt - v_cnt) != 2:
+                    return False
+
+        return True
+
+    def _undo(mark: int) -> None:
+        while len(trail) > mark:
+            a, b = trail.pop()
+            val[a][b] = 0
+            val[b][a] = 0
+
+    for st_items in unique_stacks:
+        if require_top_nz is not None:
+            pos = [f for f, can_top, _ in st_items if can_top]
+            if len(pos) == 1:
+                w = pos[0]
+                for g, _, _ in st_items:
+                    if g != w and not _assign(g, w, 1):
+                        return []
+        if require_bottom_nz is not None:
+            neg = [f for f, _, can_bot in st_items if can_bot]
+            if len(neg) == 1:
+                w = neg[0]
+                for g, _, _ in st_items:
+                    if g != w and not _assign(w, g, 1):
+                        return []
+
+    if fixed_mv:
+        for eid, pol in fixed_mv.items():
+            if eid not in folded_edges or pol not in ("M", "V"):
+                return []
+            t1, t2 = topo.edges[eid]
+            f1, f2 = face_of[t1], face_of[t2]
+            if f1 == f2:
+                return []
+            f_pos, f_neg = (f1, f2) if face_nz[f1] > 0 else (f2, f1)
+            want = 1 if pol == "V" else -1
+            if not _assign(f_pos, f_neg, want):
+                return []
+
+    if not _propagate(0):
+        return []
+
+    ordered_pairs = sorted(
+        active_pairs,
+        key=lambda p: -(
+            len(eq_adj.get(p, ())) * 4
+            + len(hh_by_pair.get(p, ())) * 2
+            + len(triples_by_pair.get(p, ())) * 2
+            + len(verts_by_pair.get(p, ()))
+        ),
+    )
+
+    comp_v, non_orth_v = count_crease_vertices(topo, folded_edges)
+    sorted_active = sorted(active_tris)
+
+    cyclic_solutions: List[PacketLayerOrderSolution] = []
+    acyclic_solutions: List[PacketLayerOrderSolution] = []
+    seen_layouts: Set[Tuple[FrozenSet[int], FrozenSet[int], bool]] = set()
+    nodes = [0]
+
+    def _extract_candidate() -> Optional[PacketLayerOrderSolution]:
+        indeg = [0] * num_faces
+        adj: List[List[int]] = [[] for _ in range(num_faces)]
+        for a, b in active_pairs:
+            v = val[a][b]
+            if v == 1:
+                adj[a].append(b)
+                indeg[b] += 1
+            elif v == -1:
+                adj[b].append(a)
+                indeg[a] += 1
+
+        q = deque(f for f in range(num_faces) if indeg[f] == 0)
+        z_face = [0] * num_faces
+        rank = 0
+        while q:
+            u = q.popleft()
+            z_face[u] = rank
+            rank += 1
+            for w in adj[u]:
+                indeg[w] -= 1
+                if indeg[w] == 0:
+                    q.append(w)
+
+        is_cyclic = rank != num_faces
+        if is_cyclic and not allow_cyclic:
+            return None
+        if not is_cyclic and prefer_cyclic and len(acyclic_solutions) >= max_solutions:
+            return None
+
+        if not is_cyclic:
+            macro_z = {vt: z_face[face_of[vt]] for vt in sorted_active}
+            z_mode = "face"
+            macro_layer_z = list(z_face)
+        else:
+            macro_z = {}
+            for vt_list in stacks_vt.values():
+                flist = [face_of[vt] for vt in vt_list]
+                order = sorted(
+                    flist,
+                    key=lambda f: (sum(1 for g in flist if g != f and val[g][f] == 1), f),
+                )
+                rk_map = {f: idx for idx, f in enumerate(order)}
+                for vt in vt_list:
+                    macro_z[vt] = rk_map[face_of[vt]]
+            z_mode = "tri"
+            macro_layer_z = [macro_z[vt] for vt in sorted_active]
+
+        if not _check_macro_non_crossing(topo, active_tris, verts, pos4, macro_z):
+            return None
+        macro_mv = _extract_macro_mv_assignment(topo, nzs, macro_z, folded_edges)
+        if len(macro_mv) != len(folded_edges) or not check_maekawa_on_subset(topo, macro_mv, active_tris):
+            return None
+        if fixed_mv:
+            for eid, pol in fixed_mv.items():
+                if macro_mv.get(eid) != pol:
+                    return None
+
+        lifted = lift_packet_macro_state(topo, prev_state, verts, pos4, nzs, macro_z)
+        if lifted is None:
+            return None
+        if not (
+            check_mesh_isometry(topo, lifted)
+            and check_non_crossing(topo, lifted)
+            and _in_bounds(lifted, topo.grid_w, topo.grid_h)
+        ):
+            return None
+
+        lifted_stacks: Dict[Tuple[int, int], List[TriangleState]] = defaultdict(list)
+        for ts in lifted:
+            lifted_stacks[ts.pos_4x].append(ts)
+        top_tris: Set[int] = set()
+        bot_tris: Set[int] = set()
+        for stk in lifted_stacks.values():
+            top_ts = max(stk, key=lambda item: item.z)
+            bot_ts = min(stk, key=lambda item: item.z)
+            if require_top_nz is not None and top_ts.nz != require_top_nz:
+                return None
+            if require_bottom_nz is not None and bot_ts.nz != require_bottom_nz:
+                return None
+            top_tris.add(top_ts.tri_id)
+            bot_tris.add(bot_ts.tri_id)
+
+        lsig = (frozenset(top_tris), frozenset(bot_tris), is_cyclic)
+        if lsig in seen_layouts:
+            return None
+        seen_layouts.add(lsig)
+
+        interlocked = bool(is_cyclic or non_orth_v >= 2 or (comp_v >= 4 and len(folded_edges) >= 32))
+        return PacketLayerOrderSolution(
+            state=lifted,
+            macro_mv=macro_mv,
+            folded_edges=folded_edges,
+            macro_z_mode=z_mode,
+            macro_layer_z=macro_layer_z,
+            is_cyclic=is_cyclic,
+            num_faces=num_faces,
+            compound_vertices=comp_v,
+            non_orthogonal_vertices=non_orth_v,
+            is_interlocked=interlocked,
+            shift_grid=shift_grid,
+            flip_orientation=flip_orientation,
+            root_tri=root_tri,
+        )
+
+    def _done_collecting() -> bool:
+        if prefer_cyclic:
+            return len(cyclic_solutions) >= max_solutions
+        return (len(cyclic_solutions) + len(acyclic_solutions)) >= max_solutions
+
+    def _dfs() -> None:
+        if _done_collecting() or nodes[0] >= node_limit or budget_hit[0]:
+            return
+        nodes[0] += 1
+        work[0] += 1
+        if work[0] >= work_limit:
+            budget_hit[0] = True
+            return
+
+        pick: Optional[Tuple[int, int]] = None
+        for a, b in ordered_pairs:
+            if val[a][b] == 0:
+                pick = (a, b)
+                break
+        if pick is None:
+            sol = _extract_candidate()
+            if sol is not None:
+                if sol.is_cyclic:
+                    cyclic_solutions.append(sol)
+                else:
+                    acyclic_solutions.append(sol)
+            return
+
+        a, b = pick
+        choices = (1, -1) if (rng is None or rng.random() < 0.5) else (-1, 1)
+        for ch in choices:
+            mark = len(trail)
+            if _assign(a, b, ch) and _propagate(mark):
+                _dfs()
+            _undo(mark)
+            if _done_collecting() or nodes[0] >= node_limit or budget_hit[0]:
+                return
+
+    _dfs()
+    if prefer_cyclic:
+        combined = cyclic_solutions + acyclic_solutions
+    else:
+        combined = acyclic_solutions + cyclic_solutions
+    return combined[:max_solutions]
+
+
 def build_cp_collapse_step(
     topo: SheetTopology,
     prev_state: Sequence[TriangleState],
@@ -1070,7 +2115,67 @@ def build_cp_collapse_step(
     )
 
 
-def _describe_cp_collapse(cp_name: str, sol: LayerOrderSolution) -> str:
+def build_packet_cp_collapse_step(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    sol: PacketLayerOrderSolution,
+    cp_name: str,
+    step_index: int = 1,
+    subgrid: int = 1,
+    cp_template: Optional[str] = None,
+) -> FoldStep:
+    """Package a subset PacketLayerOrderSolution into a verifiable packet_collapse FoldStep."""
+    sorted_eids = sorted(sol.folded_edges)
+    mv_str = "".join(sol.macro_mv[eid] for eid in sorted_eids)
+    cp_params: Dict[str, object] = {
+        "stage_mode": "packet_collapse",
+        "cp_name": cp_name,
+        "folded_edges": sorted_eids,
+        "mv_str": mv_str,
+        "is_cyclic": sol.is_cyclic,
+        "flip_orientation": sol.flip_orientation,
+        "root_tri": sol.root_tri,
+        "shift_grid": [sol.shift_grid[0], sol.shift_grid[1]],
+        "z_mode": sol.macro_z_mode,
+        "layer_z": list(sol.macro_layer_z),
+        "num_faces": sol.num_faces,
+        "compound_vertices": sol.compound_vertices,
+    }
+    if cp_template:
+        cp_params["cp_template"] = cp_template
+    segs = extract_merged_crease_segments(topo, sol.macro_mv, subgrid=subgrid)
+    moved_ids = tuple(
+        t
+        for t in range(topo.num_tris)
+        if (
+            sol.state[t].verts_2x != prev_state[t].verts_2x
+            or sol.state[t].nz != prev_state[t].nz
+            or sol.state[t].z != prev_state[t].z
+        )
+    )
+    if not moved_ids:
+        moved_ids = tuple(range(topo.num_tris))
+
+    desc = _describe_cp_collapse(cp_name, sol)
+    return FoldStep(
+        step_index=step_index,
+        kind="MULTI",
+        param=0,
+        move_sign=1,
+        valley=True,
+        is_subset=False,
+        moved_tri_ids=moved_ids,
+        description=desc,
+        fold_type="cp_collapse",
+        tuck_after_z=None,
+        compound_params=cp_params,
+        crease_segments=segs,
+    )
+
+
+def _describe_cp_collapse(
+    cp_name: str, sol: Union[LayerOrderSolution, PacketLayerOrderSolution]
+) -> str:
     if sol.is_cyclic:
         return (
             f"Cyclic {cp_name} collapse: simultaneously interlock all {sol.num_faces} faces "
@@ -1094,6 +2199,9 @@ def verify_cp_collapse_step(
     if not step.compound_params:
         return None
     cp = step.compound_params
+    stage_mode = str(cp.get("stage_mode", "from_flat"))
+    if stage_mode not in ("from_flat", "packet_collapse"):
+        return None
     try:
         sorted_eids = [int(e) for e in cp["folded_edges"]]  # type: ignore[index]
         mv_str = str(cp["mv_str"])
@@ -1112,11 +2220,6 @@ def verify_cp_collapse_step(
     sh = sim_grid if sim_h is None else sim_h
     if topo.grid_w != sim_grid or topo.grid_h != sh or len(prev_state) != topo.num_tris:
         return None
-    if not (0 <= root_tri < topo.num_tris):
-        return None
-    # Verify prev_state matches the unfolded Coxeter triangulation (up to z rank 0)
-    if any(prev_state[t].verts_2x != topo.init_verts_2x[t] or prev_state[t].nz != 1 for t in range(topo.num_tris)):
-        return None
     if len(sorted_eids) != len(mv_str) or not sorted_eids:
         return None
     if sorted_eids != sorted(set(sorted_eids)) or any(e < 0 or e >= len(topo.edges) for e in sorted_eids):
@@ -1124,6 +2227,123 @@ def verify_cp_collapse_step(
 
     folded_edges = frozenset(sorted_eids)
     mv_dict = dict(zip(sorted_eids, mv_str))
+
+    if stage_mode == "packet_collapse":
+        if not (
+            check_mesh_isometry(topo, prev_state)
+            and check_non_crossing(topo, prev_state)
+            and _in_bounds(prev_state, sim_grid, sh)
+        ):
+            return None
+        active_tris = occupied_virtual_tris(topo, prev_state)
+        if root_tri not in active_tris:
+            return None
+        if any(
+            topo.edges[e][0] not in active_tris or topo.edges[e][1] not in active_tris
+            for e in sorted_eids
+        ):
+            return None
+        if not check_kawasaki_on_subset(topo, folded_edges, active_tris) or not check_maekawa_on_subset(
+            topo, mv_dict, active_tris
+        ):
+            return None
+
+        folded_2d_sub = fold_crease_pattern_2d_on_subset(
+            topo,
+            folded_edges,
+            active_tris=active_tris,
+            root_tri=root_tri,
+            flip_orientation=flip_orient,
+            center_in_grid=False,
+            shift_grid=(sx, sy),
+        )
+        if folded_2d_sub is None:
+            return None
+        verts_m, pos4_m, nzs_m, _ = folded_2d_sub
+
+        face_of_m, face_tris_m, _ = _condense_rigid_faces_on_subset(topo, active_tris, folded_edges, nzs_m)
+        num_faces = len(face_tris_m)
+        if num_faces < 2:
+            return None
+        if z_mode == "face":
+            if is_cyclic or len(layer_z) != num_faces:
+                return None
+            macro_z = {vt: layer_z[face_of_m[vt]] for vt in active_tris}
+        elif z_mode == "tri":
+            sorted_active = sorted(active_tris)
+            if not is_cyclic or len(layer_z) != len(sorted_active):
+                return None
+            macro_z = dict(zip(sorted_active, layer_z))
+            pos_stacks_m: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+            for vt in sorted_active:
+                pos_stacks_m[pos4_m[vt]].append((macro_z[vt], face_of_m[vt]))
+            face_adj_m: List[Set[int]] = [set() for _ in range(num_faces)]
+            indeg_m = [0] * num_faces
+            for items in pos_stacks_m.values():
+                items.sort(key=lambda item: item[0])
+                for idx_item in range(len(items) - 1):
+                    z_lo, f_lo = items[idx_item]
+                    z_hi, f_hi = items[idx_item + 1]
+                    if z_lo == z_hi or f_lo == f_hi:
+                        return None
+                    if f_hi not in face_adj_m[f_lo]:
+                        face_adj_m[f_lo].add(f_hi)
+                        indeg_m[f_hi] += 1
+            qm = deque(f for f in range(num_faces) if indeg_m[f] == 0)
+            visited_m = 0
+            while qm:
+                um = qm.popleft()
+                visited_m += 1
+                for wm in face_adj_m[um]:
+                    indeg_m[wm] -= 1
+                    if indeg_m[wm] == 0:
+                        qm.append(wm)
+            if (visited_m != num_faces) != is_cyclic:
+                return None
+        else:
+            return None
+
+        if not _check_macro_non_crossing(topo, active_tris, verts_m, pos4_m, macro_z):
+            return None
+        if _extract_macro_folded_edges(topo, active_tris, nzs_m) != folded_edges:
+            return None
+        if _extract_macro_mv_assignment(topo, nzs_m, macro_z, folded_edges) != mv_dict:
+            return None
+
+        nxt_state = lift_packet_macro_state(topo, prev_state, verts_m, pos4_m, nzs_m, macro_z)
+        if nxt_state is None:
+            return None
+        if not (
+            check_mesh_isometry(topo, nxt_state)
+            and check_non_crossing(topo, nxt_state)
+            and _in_bounds(nxt_state, sim_grid, sh)
+        ):
+            return None
+
+        expected_moved = {
+            t
+            for t in range(topo.num_tris)
+            if (
+                nxt_state[t].verts_2x != prev_state[t].verts_2x
+                or nxt_state[t].nz != prev_state[t].nz
+                or nxt_state[t].z != prev_state[t].z
+            )
+        }
+        if not expected_moved:
+            expected_moved = set(range(topo.num_tris))
+        if set(step.moved_tri_ids) != expected_moved:
+            return None
+        expected_segs = extract_merged_crease_segments(topo, mv_dict, subgrid=subgrid)
+        if step.crease_segments != expected_segs:
+            return None
+        return nxt_state
+
+    if not (0 <= root_tri < topo.num_tris):
+        return None
+    # Verify prev_state matches the unfolded Coxeter triangulation (up to z rank 0)
+    if any(prev_state[t].verts_2x != topo.init_verts_2x[t] or prev_state[t].nz != 1 for t in range(topo.num_tris)):
+        return None
+
     if not check_kawasaki(topo, folded_edges) or not check_maekawa(topo, mv_dict):
         return None
 
@@ -1517,6 +2737,21 @@ def _cp_asymmetric_chimera_segs(
     return sorted(out)
 
 
+def _master_chevron_pleats() -> List[Tuple[str, List[Tuple[Tuple[float, float], Tuple[float, float]]]]]:
+    """Join integer half-molecules to a chevron wrap on an 8x8 sheet."""
+    variants = []
+    for variant, rims in (("double", (0,)), ("swivel", (8,)), ("band", (0, 8))):
+        segments = _cp_asymmetric_chimera_segs(8, variant)
+        assert segments is not None
+        # Each pair meets the wrap at x=6, one unit inside the rim. The
+        # double and band junctions also intersect a horizontal pleat.
+        for rim in rims:
+            apex = (6, 1 if rim == 0 else 7)
+            segments.extend([((5, rim), apex), (apex, (7, rim))])
+        variants.append((variant, segments))
+    return variants
+
+
 def _synthesize_asymmetric_cp_variants(
     sim_grid: int,
     rng: random.Random,
@@ -1691,6 +2926,220 @@ def _fujimoto_diamond_folded_edges(
     return frozenset(eid for eid, (t1, t2) in enumerate(topo.edges) if nzs[t1] != nzs[t2])
 
 
+def _is_flat_sheet_state(topo: SheetTopology, state: Sequence[TriangleState]) -> bool:
+    return len(state) == topo.num_tris and all(
+        ts.verts_2x == topo.init_verts_2x[ts.tri_id] and ts.nz == 1 and ts.z == 0
+        for ts in state
+    )
+
+
+def _resolve_cp_edges_spec(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    segments_or_edges: Any,
+    *,
+    cp_name: str = "custom",
+    fixed_mv: Optional[Dict[int, str]] = None,
+) -> Optional[Tuple[FrozenSet[int], Optional[Dict[int, str]], str, bool]]:
+    """Resolve CreasePattern, edge IDs, or segments onto flat or packet `prev_state`."""
+    is_flat = _is_flat_sheet_state(topo, prev_state)
+    active_tris = occupied_virtual_tris(topo, prev_state) if not is_flat else frozenset(range(topo.num_tris))
+    resolved_mv = fixed_mv
+    resolved_name = cp_name
+
+    if isinstance(segments_or_edges, CreasePattern):
+        cp_gh = segments_or_edges.grid_size if segments_or_edges.grid_h is None else segments_or_edges.grid_h
+        if segments_or_edges.grid_size != topo.grid_w or cp_gh != topo.grid_h:
+            return None
+        raw_edges = [int(e) for e in segments_or_edges.folded_edges]
+        if any(e < 0 or e >= len(topo.edges) for e in raw_edges):
+            return None
+        orig_edges = frozenset(raw_edges)
+        folded_edges = (
+            orig_edges
+            if is_flat
+            else frozenset(
+                e for e in orig_edges if topo.edges[e][0] in active_tris and topo.edges[e][1] in active_tris
+            )
+        )
+        if resolved_mv is None and segments_or_edges.mv_assignment:
+            resolved_mv = segments_or_edges.mv_assignment
+        if resolved_name == "custom" and segments_or_edges.name:
+            resolved_name = segments_or_edges.name
+    elif isinstance(segments_or_edges, (set, frozenset)):
+        raw_edges = [int(e) for e in segments_or_edges]
+        if any(e < 0 or e >= len(topo.edges) for e in raw_edges):
+            return None
+        orig_edges = frozenset(raw_edges)
+        folded_edges = (
+            orig_edges
+            if is_flat
+            else frozenset(
+                e for e in orig_edges if topo.edges[e][0] in active_tris and topo.edges[e][1] in active_tris
+            )
+        )
+    elif (
+        isinstance(segments_or_edges, Sequence)
+        and not isinstance(segments_or_edges, (str, bytes))
+        and len(segments_or_edges) > 0
+        and isinstance(segments_or_edges[0], int)
+    ):
+        raw_edges = [int(e) for e in segments_or_edges]
+        if any(e < 0 or e >= len(topo.edges) for e in raw_edges):
+            return None
+        orig_edges = frozenset(raw_edges)
+        folded_edges = (
+            orig_edges
+            if is_flat
+            else frozenset(
+                e for e in orig_edges if topo.edges[e][0] in active_tris and topo.edges[e][1] in active_tris
+            )
+        )
+    else:
+        orig_edges = edges_from_segments(topo, segments_or_edges)
+        folded_edges = (
+            orig_edges
+            if is_flat
+            else frozenset(
+                e for e in orig_edges if topo.edges[e][0] in active_tris and topo.edges[e][1] in active_tris
+            )
+        )
+
+    if not folded_edges or any(e < 0 or e >= len(topo.edges) for e in folded_edges):
+        return None
+    if resolved_mv is not None:
+        if not isinstance(resolved_mv, dict):
+            return None
+        projected_mv: Dict[int, str] = {}
+        for raw_eid, pol in resolved_mv.items():
+            if isinstance(raw_eid, bool) or not isinstance(raw_eid, int):
+                return None
+            if raw_eid not in orig_edges or pol not in ("M", "V"):
+                return None
+            if raw_eid in folded_edges:
+                projected_mv[raw_eid] = pol
+        resolved_mv = projected_mv if projected_mv else None
+    return folded_edges, resolved_mv, resolved_name, not is_flat
+
+
+def _parse_strict_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
+def _preset_cp_segments_for_stage(
+    topo: SheetTopology,
+    prev_state: Sequence[TriangleState],
+    spec: Dict[str, Any],
+    *,
+    subgrid: int = 1,
+) -> Optional[List[Tuple[Tuple[float, float], Tuple[float, float]]]]:
+    preset = str(spec.get("preset", "")).strip().lower()
+    if not preset:
+        return None
+    sub = max(1, subgrid)
+    xs = [x for ts in prev_state for x, _ in ts.verts_2x]
+    ys = [y for ts in prev_state for _, y in ts.verts_2x]
+    bx0, bx1 = min(xs) // 2, max(xs) // 2
+    by0, by1 = min(ys) // 2, max(ys) // 2
+    bw = bx1 - bx0
+    bh = by1 - by0
+    if bw <= 0 or bh <= 0:
+        return None
+    if preset in ("blintz", "blintz_cross"):
+        if bw != bh or bw < 4 or bw % 4 != 0:
+            return None
+        local_segs = _cp_blintz_cross_segs(bw, half_blintz=bool(spec.get("half_blintz", False)))
+        fx0, fy0 = float(bx0), float(by0)
+        return [
+            ((ax + fx0, ay + fy0), (bx + fx0, by + fy0))
+            for (ax, ay), (bx, by) in local_segs
+        ]
+
+    has_tw_key = any(k in spec for k in ("target_w", "target_size", "target"))
+    if has_tw_key:
+        raw_tw = _parse_strict_int(spec.get("target_w", spec.get("target_size", spec.get("target"))))
+        if raw_tw is None or raw_tw <= 0:
+            return None
+        tw = raw_tw * sub
+    else:
+        tw = max(1, bw // 2)
+
+    if "target_h" in spec:
+        raw_th = _parse_strict_int(spec.get("target_h"))
+        if raw_th is None or raw_th <= 0:
+            return None
+        th = raw_th * sub
+    elif has_tw_key:
+        th = tw
+    else:
+        th = max(1, bh // 2)
+
+    if "ox" in spec:
+        raw_ox = _parse_strict_int(spec.get("ox"))
+        if raw_ox is None:
+            return None
+        ox = raw_ox * sub
+    else:
+        ox = bx0 + max(0, (bw - tw) // 2)
+
+    if "oy" in spec:
+        raw_oy = _parse_strict_int(spec.get("oy"))
+        if raw_oy is None:
+            return None
+        oy = raw_oy * sub
+    else:
+        oy = by0 + max(0, (bh - th) // 2)
+
+    if tw <= 0 or th <= 0 or ox < 0 or oy < 0 or ox + tw > topo.grid_w or oy + th > topo.grid_h:
+        return None
+
+    if preset in ("pinwheel", "cyclic_pinwheel"):
+        return _cp_cyclic_pinwheel_segs(topo.grid_w, ox, oy, tw, sim_h=topo.grid_h, sim_th=th)
+    if preset in ("miter2", "miter_2"):
+        return _cp_miter_windmill_segs(topo.grid_w, ox, oy, tw, corners=2, sim_h=topo.grid_h, sim_th=th)
+    if preset in ("miter4", "miter_windmill"):
+        return _cp_miter_windmill_segs(topo.grid_w, ox, oy, tw, corners=4, sim_h=topo.grid_h, sim_th=th)
+    return None
+
+
+def _design_prefers_cyclic_selection(
+    found: List[PuzzleDesign],
+    prefer_cyclic: bool,
+) -> PuzzleDesign:
+    if prefer_cyclic:
+        cyc_found = [
+            d
+            for d in found
+            if any(
+                s.fold_type == "cp_collapse" and s.compound_params and s.compound_params.get("is_cyclic")
+                for s in d.steps
+            )
+        ]
+        if cyc_found:
+            found = cyc_found
+    else:
+        acyc_found = [
+            d
+            for d in found
+            if not any(
+                s.fold_type == "cp_collapse" and s.compound_params and s.compound_params.get("is_cyclic")
+                for s in d.steps
+            )
+        ]
+        if acyc_found:
+            found = acyc_found
+    return max(
+        found,
+        key=lambda d: (
+            d.metrics.front_islands > 1,
+            round(d.metrics.score, 6),
+            d.metrics.front_islands,
+        ),
+    )
+
+
 def generate_puzzle_from_crease_pattern(
     grid_size: int,
     target_size: int,
@@ -1713,8 +3162,10 @@ def generate_puzzle_from_crease_pattern(
     grid_h: Optional[int] = None,
     target_h: Optional[int] = None,
     cp_template: Optional[str] = None,
+    preliminary_folds: Sequence[Any] = (),
+    locking_folds: Sequence[Any] = (),
 ) -> Optional[PuzzleDesign]:
-    """Generate and verify a complete single-step PuzzleDesign from a 2D Crease Pattern."""
+    """Generate and verify a PuzzleDesign from a 2D Crease Pattern with optional preliminary/locking folds."""
     gh = grid_size if grid_h is None else grid_h
     th = target_size if target_h is None else target_h
     if grid_size < 1 or gh < 1 or target_size < 1 or th < 1 or target_size > grid_size or th > gh:
@@ -1727,96 +3178,331 @@ def generate_puzzle_from_crease_pattern(
     topo = get_topology(sim_grid, sim_h)
     init_state = initial_sheet_state(sim_grid, sim_h)
 
-    if isinstance(segments_or_edges, CreasePattern):
-        cp_gh = segments_or_edges.grid_size if segments_or_edges.grid_h is None else segments_or_edges.grid_h
-        if segments_or_edges.grid_size != sim_grid or cp_gh != sim_h:
+    pre_steps: List[FoldStep] = []
+    pre_states: List[List[TriangleState]] = [init_state]
+    if preliminary_folds:
+        if not _append_stage_folds(topo, pre_steps, pre_states, preliminary_folds, sub):
             return None
-        folded_edges = frozenset(segments_or_edges.folded_edges)
-        if fixed_mv is None and segments_or_edges.mv_assignment:
-            fixed_mv = segments_or_edges.mv_assignment
-        if cp_name == "custom" and segments_or_edges.name:
-            cp_name = segments_or_edges.name
-    elif isinstance(segments_or_edges, (set, frozenset)):
-        folded_edges = frozenset(int(e) for e in segments_or_edges)
-    elif (
-        isinstance(segments_or_edges, Sequence)
-        and not isinstance(segments_or_edges, (str, bytes))
-        and len(segments_or_edges) > 0
-        and isinstance(segments_or_edges[0], int)
-    ):
-        folded_edges = frozenset(int(e) for e in segments_or_edges)  # type: ignore[arg-type]
-    else:
-        folded_edges = edges_from_segments(topo, segments_or_edges)  # type: ignore[arg-type]
 
-    if not folded_edges or any(e < 0 or e >= len(topo.edges) for e in folded_edges):
+    prev_cp_state = pre_states[-1]
+    resolved = _resolve_cp_edges_spec(
+        topo, prev_cp_state, segments_or_edges, cp_name=cp_name, fixed_mv=fixed_mv
+    )
+    if resolved is None:
         return None
+    folded_edges, resolved_mv, resolved_name, use_packet = resolved
 
     rng = random.Random(seed)
     flips = [flip_orientation] if flip_orientation is not None else [False, True]
+    req_pairs: List[Tuple[Optional[int], Optional[int]]] = [(1, -1)]
+    if locking_folds:
+        req_pairs.append((None, None))
+    max_sols = 8 if locking_folds else 4
+
     found: List[PuzzleDesign] = []
-    for flp in flips:
-        sols = solve_layer_order(
-            topo,
-            folded_edges,
-            root_tri=0,
-            flip_orientation=flp,
-            fixed_mv=fixed_mv,
-            require_top_nz=1,
-            require_bottom_nz=-1,
-            allow_cyclic=True,
-            prefer_cyclic=prefer_cyclic,
-            max_solutions=4,
-            node_limit=25000,
-            work_limit=work_limit,
-            rng=rng,
-        )
-        for sol in sols:
-            term = evaluate_terminal_state(sol.state, sim_target, sim_th)
-            if term is None:
-                continue
-            step = build_cp_collapse_step(
-                topo, init_state, sol, folded_edges, cp_name, step_index=1, subgrid=sub, cp_template=cp_template
-            )
+    for req_top, req_bot in req_pairs:
+        if found:
+            break
+        for flp in flips:
+            if use_packet:
+                sols: Sequence[Any] = solve_packet_layer_order(
+                    topo,
+                    prev_cp_state,
+                    folded_edges,
+                    root_tri=None,
+                    flip_orientation=flp,
+                    fixed_mv=resolved_mv,
+                    require_top_nz=req_top,
+                    require_bottom_nz=req_bot,
+                    allow_cyclic=True,
+                    prefer_cyclic=prefer_cyclic,
+                    max_solutions=max_sols,
+                    node_limit=35000,
+                    work_limit=work_limit,
+                    rng=rng,
+                )
+            else:
+                sols = solve_layer_order(
+                    topo,
+                    folded_edges,
+                    root_tri=0,
+                    flip_orientation=flp,
+                    fixed_mv=resolved_mv,
+                    require_top_nz=req_top,
+                    require_bottom_nz=req_bot,
+                    allow_cyclic=True,
+                    prefer_cyclic=prefer_cyclic,
+                    max_solutions=max_sols,
+                    node_limit=25000,
+                    work_limit=work_limit,
+                    rng=rng,
+                )
+            for sol in sols:
+                step_idx = len(pre_steps) + 1
+                if use_packet:
+                    cp_step = build_packet_cp_collapse_step(
+                        topo,
+                        prev_cp_state,
+                        sol,
+                        resolved_name,
+                        step_index=step_idx,
+                        subgrid=sub,
+                        cp_template=cp_template,
+                    )
+                else:
+                    cp_step = build_cp_collapse_step(
+                        topo,
+                        prev_cp_state,
+                        sol,
+                        folded_edges,
+                        resolved_name,
+                        step_index=step_idx,
+                        subgrid=sub,
+                        cp_template=cp_template,
+                    )
+                cur_steps = list(pre_steps) + [cp_step]
+                cur_states = list(pre_states) + [sol.state]
+                if locking_folds:
+                    if not _append_locking_folds(topo, cur_steps, cur_states, locking_folds, sub):
+                        continue
+                term = evaluate_terminal_state(cur_states[-1], sim_target, sim_th)
+                if term is None:
+                    continue
+                design = _build_design_from_steps(
+                    topo,
+                    grid_size,
+                    target_size,
+                    difficulty,
+                    seed,
+                    cur_steps,
+                    cur_states,
+                    subgrid=sub,
+                    grid_h=gh,
+                    target_h=th,
+                )
+                if design is not None and verify_puzzle(design):
+                    found.append(design)
+    if not found:
+        return None
+    return _design_prefers_cyclic_selection(found, prefer_cyclic)
+
+
+def generate_multistage_cp_puzzle(
+    grid_size: int,
+    target_size: int,
+    stages: Sequence[Any],
+    *,
+    subgrid: int = 1,
+    difficulty: str = "master",
+    seed: int = 1,
+    work_limit: int = 2_000_000,
+    grid_h: Optional[int] = None,
+    target_h: Optional[int] = None,
+) -> Optional[PuzzleDesign]:
+    """Generate and verify a multi-stage PuzzleDesign composing fold, compound, and cp_collapse stages."""
+    gh = grid_size if grid_h is None else grid_h
+    th = target_size if target_h is None else target_h
+    if (
+        not stages
+        or grid_size < 1
+        or gh < 1
+        or target_size < 1
+        or th < 1
+        or target_size > grid_size
+        or th > gh
+    ):
+        return None
+    sub = max(1, subgrid)
+    sim_grid = grid_size * sub
+    sim_h = gh * sub
+    sim_target = target_size * sub
+    sim_th = th * sub
+    topo = get_topology(sim_grid, sim_h)
+    init_state = initial_sheet_state(sim_grid, sim_h)
+    rng = random.Random(seed)
+    found: List[PuzzleDesign] = []
+    any_prefer_cyclic = any(
+        isinstance(st, dict) and bool(st.get("prefer_cyclic", False)) for st in stages
+    )
+
+    def _search(
+        stage_idx: int,
+        cur_steps: List[FoldStep],
+        cur_states: List[List[TriangleState]],
+    ) -> None:
+        if len(found) >= 6:
+            return
+        if stage_idx == len(stages):
+            if evaluate_terminal_state(cur_states[-1], sim_target, sim_th) is None:
+                return
             design = _build_design_from_steps(
                 topo,
                 grid_size,
                 target_size,
                 difficulty,
                 seed,
-                [step],
-                [init_state, sol.state],
+                cur_steps,
+                cur_states,
                 subgrid=sub,
                 grid_h=gh,
                 target_h=th,
             )
             if design is not None and verify_puzzle(design):
                 found.append(design)
+            return
+
+        spec = stages[stage_idx]
+        is_cp_stage = False
+        is_fold_group = False
+        if isinstance(spec, dict):
+            st_kind = str(spec.get("stage", spec.get("stage_type", ""))).strip().lower()
+            ft_kind = str(spec.get("fold_type", spec.get("type", ""))).strip().lower()
+            if (
+                st_kind in ("cp", "cp_collapse", "packet_collapse")
+                or ft_kind in ("cp", "cp_collapse", "packet_collapse")
+                or any(k in spec for k in ("crease_pattern", "segments", "edges", "preset"))
+            ):
+                is_cp_stage = True
+            elif "folds" in spec and isinstance(spec["folds"], (tuple, list)):
+                is_fold_group = True
+            elif st_kind not in ("", "fold", "compound"):
+                return
+        elif not isinstance(spec, (tuple, list)):
+            return
+
+        if not is_cp_stage:
+            next_steps = list(cur_steps)
+            next_states = list(cur_states)
+            fold_list = list(spec["folds"]) if is_fold_group else [spec]
+            if not _append_stage_folds(topo, next_steps, next_states, fold_list, sub):
+                return
+            _search(stage_idx + 1, next_steps, next_states)
+            return
+
+        assert isinstance(spec, dict)
+        prev_state = cur_states[-1]
+        cp_spec = spec.get("crease_pattern", spec.get("segments", spec.get("edges")))
+        if cp_spec is None and "preset" in spec:
+            cp_spec = _preset_cp_segments_for_stage(topo, prev_state, spec, subgrid=sub)
+        if cp_spec is None:
+            return
+        cp_name = str(spec.get("cp_name", spec.get("name", f"Stage {stage_idx + 1} CP Collapse")))
+        cp_template = spec.get("cp_template", spec.get("template"))
+        if cp_template is not None:
+            cp_template = str(cp_template)
+        fixed_mv = spec.get("fixed_mv")
+        prefer_cyc = bool(spec.get("prefer_cyclic", False))
+        allow_cyc = bool(spec.get("allow_cyclic", True))
+        flp_arg = spec.get("flip_orientation")
+        flips = [bool(flp_arg)] if flp_arg is not None else [False, True]
+        raw_max_sols = _parse_strict_int(spec.get("max_solutions", 4))
+        raw_node_limit = _parse_strict_int(spec.get("node_limit", 25000))
+        if raw_max_sols is None or raw_node_limit is None:
+            return
+        max_sols = max(1, min(8, raw_max_sols))
+        node_limit = max(500, raw_node_limit)
+
+        resolved = _resolve_cp_edges_spec(
+            topo, prev_state, cp_spec, cp_name=cp_name, fixed_mv=fixed_mv
+        )
+        if resolved is None:
+            return
+        folded_edges, resolved_mv, resolved_name, use_packet = resolved
+
+        is_last_stage = stage_idx == len(stages) - 1
+        if "require_top_nz" in spec or "require_bottom_nz" in spec:
+            req_top_val = spec.get("require_top_nz")
+            req_bot_val = spec.get("require_bottom_nz")
+            if (req_top_val is not None and (isinstance(req_top_val, bool) or req_top_val not in (-1, 1))) or (
+                req_bot_val is not None and (isinstance(req_bot_val, bool) or req_bot_val not in (-1, 1))
+            ):
+                return
+            req_pairs: List[Tuple[Optional[int], Optional[int]]] = [
+                (req_top_val, req_bot_val)
+            ]
+        elif is_last_stage:
+            req_pairs = [(1, -1)]
+        else:
+            req_pairs = [(1, -1), (None, None)]
+
+        found_before_stage = len(found)
+        for req_top, req_bot in req_pairs:
+            if len(found) > found_before_stage:
+                break
+            for flp in flips:
+                if len(found) >= 6:
+                    break
+                if use_packet:
+                    sols: Sequence[Any] = solve_packet_layer_order(
+                        topo,
+                        prev_state,
+                        folded_edges,
+                        root_tri=None,
+                        flip_orientation=flp,
+                        fixed_mv=resolved_mv,
+                        require_top_nz=req_top,
+                        require_bottom_nz=req_bot,
+                        allow_cyclic=allow_cyc,
+                        prefer_cyclic=prefer_cyc,
+                        max_solutions=max_sols,
+                        node_limit=max(node_limit, 35000),
+                        work_limit=work_limit,
+                        rng=rng,
+                    )
+                else:
+                    sols = solve_layer_order(
+                        topo,
+                        folded_edges,
+                        root_tri=0,
+                        flip_orientation=flp,
+                        fixed_mv=resolved_mv,
+                        require_top_nz=req_top,
+                        require_bottom_nz=req_bot,
+                        allow_cyclic=allow_cyc,
+                        prefer_cyclic=prefer_cyc,
+                        max_solutions=max_sols,
+                        node_limit=node_limit,
+                        work_limit=work_limit,
+                        rng=rng,
+                    )
+                for sol in sols:
+                    if len(found) >= 6:
+                        break
+                    step_idx = len(cur_steps) + 1
+                    if use_packet:
+                        cp_step = build_packet_cp_collapse_step(
+                            topo,
+                            prev_state,
+                            sol,
+                            resolved_name,
+                            step_index=step_idx,
+                            subgrid=sub,
+                            cp_template=cp_template,
+                        )
+                    else:
+                        cp_step = build_cp_collapse_step(
+                            topo,
+                            prev_state,
+                            sol,
+                            folded_edges,
+                            resolved_name,
+                            step_index=step_idx,
+                            subgrid=sub,
+                            cp_template=cp_template,
+                        )
+                    _search(
+                        stage_idx + 1,
+                        cur_steps + [cp_step],
+                        cur_states + [sol.state],
+                    )
+
+    _search(0, [], [init_state])
     if not found:
         return None
-    if prefer_cyclic:
-        cyc_found = [
-            d
-            for d in found
-            if d.steps[0].compound_params and d.steps[0].compound_params.get("is_cyclic")
-        ]
-        if cyc_found:
-            found = cyc_found
-    else:
-        acyc_found = [
-            d
-            for d in found
-            if not (d.steps[0].compound_params and d.steps[0].compound_params.get("is_cyclic"))
-        ]
-        if acyc_found:
-            found = acyc_found
-    return max(
-        found,
-        key=lambda d: (
-            d.metrics.front_islands > 1,
-            round(d.metrics.score, 6),
-            d.metrics.front_islands,
-        ),
-    )
+    return _design_prefers_cyclic_selection(found, any_prefer_cyclic)
+
+
+_MULTISTAGE_CP_CANONICAL_CACHE: Dict[Tuple[int, int, str], Optional[PuzzleDesign]] = {}
 
 
 def generate_cp_candidates(
@@ -2114,5 +3800,104 @@ def generate_cp_candidates(
                 node_limit=2500,
                 cp_template=f"relayer:{_candidate_motif_family(src_design)}",
             )
+
+    # Rotate a verified layer order with the creases. Solving again after
+    # rotation can change the opening wrap and overstretch the swivel.
+    if (difficulty == "master" and allow_diagonal and subgrid == 1
+            and sim_grid == sh == 8 and sim_target == sth == 4):
+        # Vary the family and sheet symmetry, but keep the layer order
+        # checked in both 3D views. Other orders can clip during collapse.
+        variant, segments = rng.choice(_master_chevron_pleats())
+        canonical = generate_puzzle_from_crease_pattern(
+            sim_grid, sim_target, segments, difficulty=difficulty, seed=1,
+            cp_name=f"Asymmetric Chevron {variant.title()}-Pleat",
+            cp_template=f"asym_chevron_{variant}",
+        )
+        if canonical is not None:
+            design = transform_design_d4(
+                replace(canonical, seed=seed),
+                rng.choice((False, True)), rng.choice((False, True)), rng.choice((False, True)),
+            )
+            sig = (subgrid, frozenset(design.front_tri_to_target), frozenset(design.back_tri_ids))
+            if sig not in seen_signatures:
+                seen_signatures.add(sig)
+                results.append(design)
+
+    if allow_diagonal and subgrid == 1 and difficulty in ("expert", "master"):
+        ms_rng = random.Random(seed ^ 0x5A17)
+
+        def _emit_ms_d4(canonical: Optional[PuzzleDesign]) -> None:
+            if canonical is None or canonical.metrics.front_islands <= 1:
+                return
+            tr_m = ms_rng.choice((False, True)) if allow_transpose else False
+            fx_m = ms_rng.choice((False, True))
+            fy_m = ms_rng.choice((False, True))
+            isolated = replace(copy.deepcopy(canonical), seed=seed)
+            design_m = transform_design_d4(isolated, tr_m, fx_m, fy_m)
+            sig_m = (
+                subgrid,
+                frozenset(design_m.front_tri_to_target),
+                frozenset(design_m.back_tri_ids),
+            )
+            if sig_m not in seen_signatures:
+                seen_signatures.add(sig_m)
+                results.append(design_m)
+
+        if sim_grid == sh == 8 and sim_target == sth == 2:
+            cache_key = (sim_grid, sim_target, difficulty)
+            if cache_key not in _MULTISTAGE_CP_CANONICAL_CACHE:
+                _MULTISTAGE_CP_CANONICAL_CACHE[cache_key] = generate_multistage_cp_puzzle(
+                    8,
+                    2,
+                    [
+                        {
+                            "stage": "cp_collapse",
+                            "preset": "pinwheel",
+                            "target_w": 4,
+                            "target_h": 4,
+                            "cp_name": "Pinwheel 4x4 Stage 1",
+                            "cp_template": "ms_chained_pinwheel_8_4_2",
+                        },
+                        {
+                            "stage": "cp_collapse",
+                            "preset": "pinwheel",
+                            "target_w": 2,
+                            "target_h": 2,
+                            "cp_name": "Pinwheel 2x2 Stage 2",
+                            "cp_template": "ms_chained_pinwheel_8_4_2",
+                        },
+                    ],
+                    difficulty=difficulty,
+                    seed=1,
+                )
+            _emit_ms_d4(_MULTISTAGE_CP_CANONICAL_CACHE[cache_key])
+        elif sim_grid == sh == 12 and sim_target == sth == 4:
+            cache_key = (sim_grid, sim_target, difficulty)
+            if cache_key not in _MULTISTAGE_CP_CANONICAL_CACHE:
+                _MULTISTAGE_CP_CANONICAL_CACHE[cache_key] = generate_multistage_cp_puzzle(
+                    12,
+                    4,
+                    [
+                        {
+                            "stage": "cp_collapse",
+                            "preset": "pinwheel",
+                            "target_w": 8,
+                            "target_h": 8,
+                            "cp_name": "Pinwheel 8x8 Stage 1",
+                            "cp_template": "ms_chained_pinwheel_12_8_4",
+                        },
+                        {
+                            "stage": "cp_collapse",
+                            "preset": "pinwheel",
+                            "target_w": 4,
+                            "target_h": 4,
+                            "cp_name": "Pinwheel 4x4 Stage 2",
+                            "cp_template": "ms_chained_pinwheel_12_8_4",
+                        },
+                    ],
+                    difficulty=difficulty,
+                    seed=1,
+                )
+            _emit_ms_d4(_MULTISTAGE_CP_CANONICAL_CACHE[cache_key])
 
     return results
