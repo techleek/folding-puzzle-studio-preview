@@ -2012,6 +2012,97 @@ def _decompose_sequential_cp_prefix(
     )
 
 
+def _strip_waypoints(
+    before: Sequence[TriangleState], after: Sequence[TriangleState], moving: Sequence[int],
+) -> dict[str, list[list[tuple[int, int]]]] | None:
+    """Find a short sequence of rigid half-turns for a small staged pleat."""
+    # Coincident layers following the same chord must stay together. An
+    # extra brace across each unchanged edge prevents folding a rigid face.
+    if not moving or len(moving) > 256:
+        return None
+    index = {}
+    edges = set()
+    opposite = defaultdict(list)
+    for i in moving:
+        tri = [index.setdefault(pair, len(index)) for pair in zip(before[i].verts_2x, after[i].verts_2x)]
+        for k, v in enumerate(tri):
+            edge = tuple(sorted((tri[k-1], tri[k-2])))
+            edges.add(edge)
+            opposite[edge].append((v, before[i].nz * after[i].nz))
+    for group in opposite.values():
+        for a, sign in group:
+            for b, other in group:
+                if a < b and sign == other:
+                    edges.add((a, b))
+    start, end = zip(*index)
+    links = defaultdict(list)
+    for a, b in sorted(edges):
+        links[a].append(b)
+        links[b].append(a)
+
+    def squared(a, b):
+        return (a[0] - b[0])**2 + (a[1] - b[1])**2
+
+    # Place one vertex at a time from its known neighbors. Restrict the
+    # search to grid isometries, falling back to the general solver when
+    # the strip is underconstrained or the frontier grows too large.
+    known = {v for v, (a, b) in enumerate(index) if a == b}
+    todo = set(range(len(index))) - known
+    poses = [list(start)]
+    while todo:
+        v = max(sorted(todo), key=lambda i: sum(j in known for j in links[i]))
+        refs = [j for j in links[v] if j in known]
+        if len(refs) < 2:
+            return None
+        u = refs[0]
+        dx, dy = (a - b for a, b in zip(start[v], start[u]))
+        offsets = sorted({(sx * x, sy * y) for x, y in ((dx, dy), (dy, dx)) for sx in (-1, 1) for sy in (-1, 1)})
+        frontier = []
+        for pose in poses:
+            for x, y in offsets:
+                point = pose[u][0] + x, pose[u][1] + y
+                if all(squared(point, pose[j]) == squared(start[v], start[j]) for j in refs):
+                    candidate = pose.copy()
+                    candidate[v] = point
+                    frontier.append(candidate)
+                    # Mirrored bands can branch temporarily before the
+                    # opposite rim eliminates incompatible placements.
+                    if len(frontier) > 512:
+                        return None
+        poses = frontier
+        known.add(v)
+        todo.remove(v)
+
+    def compatible(a, b):
+        # A semicircle per vertex preserves every edge iff its endpoints
+        # move along parallel chords in the same direction (or stay put).
+        delta = [(x - u, y - v) for (x, y), (u, v) in zip(a, b)]
+        for i, j in edges:
+            x, y = delta[i]
+            u, v = delta[j]
+            if x * v != y * u or x * u + y * v < 0:
+                return False
+        return True
+
+    # Bound the quadratic transition search separately.
+    if len(poses) > 128:
+        return None
+    queue = [[list(start)]]
+    poses.remove(list(start))
+    for path in queue:
+        if compatible(path[-1], end):
+            return {
+                str(i): [[pose[index[pair]] for pair in zip(before[i].verts_2x, after[i].verts_2x)]
+                         for pose in path[1:]]
+                for i in moving
+            }
+        for pose in poses.copy():
+            if compatible(path[-1], pose):
+                poses.remove(pose)
+                queue.append(path + [pose])
+    return None
+
+
 def _finish_cp_prefix(
     topo: SheetTopology, design: PuzzleDesign, fe: FrozenSet[int], aligned_state: Sequence[TriangleState],
     mv_aligned: Dict[int, str], steps: List[FoldStep], states: List[List[TriangleState]],
@@ -2033,9 +2124,12 @@ def _finish_cp_prefix(
     segs = _extract_folded_crease_segments(topo, cur_state, active_mv, 1, split_overlaps=stage_strip)
     if not segs:
         return None
+    rem_mov = tuple(sorted(rem_after)) if rem_after else tuple(range(topo.num_tris))
     if stage_strip:
         orig_compound_params = {**(orig_compound_params or {}), "staged_strip": True}
-    rem_mov = tuple(sorted(rem_after)) if rem_after else tuple(range(topo.num_tris))
+        waypoints = _strip_waypoints(cur_state, aligned_state, rem_mov)
+        if waypoints:
+            orig_compound_params["strip_waypoints"] = waypoints
     tw = design.target_w if step_target_w is None else step_target_w
     th = design.target_h if step_target_h is None else step_target_h
     steps.append(

@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 import heapq
 import math
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from PIL import Image, ImageDraw
 
@@ -83,6 +83,7 @@ _MC_STRIP_RECOVERY_SPAN = 0.02
 _MC_STRIP_RECOVERY_MIN = 0.95
 _MC_FIT_EDGE_STIFFNESS = 0.3
 _MC_FIT_WEIGHT = 0.5
+_MC_ANCHORED_FIT_WEIGHT = 0.6  # Stronger rest-shape pull before pocket constraints engage
 _MC_FIT_STRIP_WEIGHT = 0.2
 _MC_FIT_PERIOD = 3
 _MC_FIT_SETTLE = 6
@@ -145,6 +146,9 @@ _MC_GS_EDGE_STRAIN_MIN = 0.92  # Lower edge/rest-length deadband bound for post-
 _MC_GS_EDGE_STRAIN_MAX = 1.15  # Upper edge/rest-length deadband bound for post-PBD Z-GS strain limiting
 _MC_BELOW_LIFT_MAX_FRAC = 0.22  # Grid-scaled maximum downward clearance floor for -Z pocketed layers below base
 _MC_FP_XY_MAX = 0.08  # Max XY separation permitted across folded non-CP crease vertex pairs
+_MC_SINK_OPEN_START = 0.35  # Finish packet alignment before bending the receiver
+_MC_SINK_ORDER_START = 0.48  # Delay the layer swap until the packet is nearly vertical
+_MC_SINK_LANDING = 0.60  # Finish the common hinge rotation
 _MC_POCKET_CAP_T_START = 0.55  # Progress where late pocket Z caps/floors begin smoothly blending in
 _MC_POCKET_CAP_T_END = 0.75  # Progress where late pocket Z caps/floors reach full target weight
 _MC_PEEL_REFRESH_STRIDE = 10  # Refresh nearest-segment pocket peel offsets periodically + final iter
@@ -1362,6 +1366,160 @@ class _MCPanel(NamedTuple):
 _RigidFace = List[Tuple[Tuple[_MCVKey, ...], float, float]]
 
 
+class _PanelMotion(NamedTuple):
+    nodes: List[_MCVKey]
+    rest: List[Vec2]
+    modes: List[List[float]]
+    frames: List[Tuple[List[float], List[float]]]
+
+
+def _panel_motion(
+    panels: Sequence[_MCPanel],
+    faces: Sequence[_RigidFace],
+    pinned: Set[_MCVKey],
+    v_tris: Mapping[_MCVKey, Sequence[Tuple[int, int]]],
+    v_pre_all: Sequence[Sequence[Vec2]],
+    post_state: Sequence[TriangleState],
+) -> Optional[_PanelMotion]:
+    """Condense shared midpoint constraints into independent sheet displacements."""
+    nodes = sorted(set(v_tris) - pinned)
+    if not nodes or not faces:
+        return None
+    pivots = {}
+    # Repeated layers tracing the same chord share a motion before layer offsets.
+    shared = {}
+    equations = [[(p.a, 1), (p.b, 1), (p.c, -1), (p.d, -1)] for p in panels]
+    for v in sorted(v_tris):
+        i, k = v_tris[v][0]
+        path = (v_pre_all[i][k], post_state[i].verts_2x[k])
+        u = shared.setdefault(path, v)
+        if u != v:
+            equations.append([(u, 1), (v, -1)])
+    for equation in equations:
+        row = {}
+        for v, w in equation:
+            if v not in pinned:
+                row[v] = row.get(v, 0.0) + w
+        while row:
+            v = min(row)
+            scale = row.pop(v)
+            if abs(scale) < 1e-10:
+                continue
+            if v not in pivots:
+                pivots[v] = {k: -w / scale for k, w in row.items()}
+                break
+            for k, w in pivots[v].items():
+                row[k] = row.get(k, 0.0) + scale * w
+    free = [v for v in nodes if v not in pivots]
+    # Bound the dense solve to 36 unknowns. Larger patterns keep the
+    # existing sparse panel and contact projections.
+    if not free or len(free) > 12:
+        return None
+    # Orthonormal modes make projection independent of pivot choice.
+    modes = []
+    for f in free:
+        values = {v: float(v == f) for v in free}
+        for v in sorted(pivots, reverse=True):
+            values[v] = sum(w * values[k] for k, w in pivots[v].items())
+        mode = [values[v] for v in nodes]
+        for other in modes:
+            dot = sum(x * y for x, y in zip(mode, other))
+            mode = [x - dot * y for x, y in zip(mode, other)]
+        length = math.sqrt(sum(x * x for x in mode))
+        modes.append([x / length for x in mode])
+    by_node = dict(zip(nodes, zip(*modes)))
+    frames = []
+    # Invert each centered rest covariance once, so the fitted axes are
+    # linear in the mode coordinates at every animation frame.
+    for face in faces:
+        xx = sum(x * x for _, x, y in face)
+        yy = sum(y * y for _, x, y in face)
+        xy = sum(x * y for _, x, y in face)
+        det = xx * yy - xy * xy
+        if det < 1e-12:
+            return None
+        a, b = [0.0] * len(free), [0.0] * len(free)
+        for group, x, y in face:
+            for k, w in enumerate(by_node.get(group[0], ())):
+                a[k] += w * (yy * x - xy * y) / det
+                b[k] += w * (xx * y - xy * x) / det
+        frames.append((a, b))
+    rest = [v_pre_all[i][k] for v in nodes for i, k in v_tris[v][:1]]
+    return _PanelMotion(nodes, rest, modes, frames)
+
+
+def _fit_panel_motion(motion: _PanelMotion, delta: List[Vec3], side: int, refine: bool) -> List[Vec3]:
+    """Fit orthogonal unit axes without releasing any shared hinge."""
+    n = 3 * len(motion.modes)
+    q = [sum(w * p[c] for w, p in zip(mode, delta)) for mode in motion.modes for c in range(3)]
+    # A strip can approach a singular pose with several hinges vertical.
+    # Retry with stronger initial damping only when its axes still stretch.
+    seed = q.copy()
+    best_error = math.inf
+    best = seed
+    for iteration in range(35 if side < 0 else 24 if refine else 10):
+        damping = 0.0001 if iteration <= 10 else max(1e-7, 0.01 * 0.4 ** (iteration - 11))
+        if refine and iteration >= 10:
+            damping = 1e-8
+        residual = 0.0
+        # Damped Gauss-Newton for the two lengths and included angle per panel.
+        system = [[0.0] * (n + 1) for _ in range(n)]
+        for i in range(n):
+            system[i][i] = damping
+        for frame in motion.frames:
+            axes = [
+                [float(c == j) + sum(w * q[3 * k + c] for k, w in enumerate(row)) for c in range(3)]
+                for j, row in enumerate(frame)
+            ]
+            for a, b in ((0, 0), (1, 1), (0, 1)):
+                err = float(a == b) - _v_dot(axes[a], axes[b])
+                residual = max(residual, abs(err))
+                grad = [x * axes[b][c] + y * axes[a][c] for x, y in zip(frame[a], frame[b]) for c in range(3)]
+                for i, g in enumerate(grad):
+                    row = system[i]
+                    row[n] += g * err
+                    for j in range(i, n):
+                        row[j] += g * grad[j]
+        if side < 0:
+            if residual < best_error:
+                best, best_error = q.copy(), residual
+            if residual < 1e-9:
+                break
+            if iteration == 10:
+                if best_error < 1e-5:
+                    break
+                # Back off the horizontal travel to leave the singular pose.
+                q = [x if k % 3 == 2 else x * 0.9 for k, x in enumerate(seed)]
+                continue
+        # Positive damping keeps the symmetric system definite at flat poses.
+        for i in range(n):
+            row = system[i]
+            for j in range(i + 1, n):
+                ratio = row[j] / row[i]
+                for k in range(j, n + 1):
+                    system[j][k] -= ratio * row[k]
+        step = [0.0] * n
+        for i in range(n - 1, -1, -1):
+            row = system[i]
+            step[i] = (row[n] - sum(row[j] * step[j] for j in range(i + 1, n))) / row[i]
+            q[i] += step[i]
+        if side:
+            for row in zip(*motion.modes):
+                depth = sum(w * q[k * 3 + 2] for k, w in enumerate(row))
+                if depth * side < -1e-9:
+                    scale = depth / sum(w * w for w in row)
+                    for k, w in enumerate(row):
+                        q[k * 3 + 2] -= w * scale
+        if max(map(abs, step)) < 1e-9:
+            break
+    if side < 0:
+        q = best
+    return [
+        tuple(sum(w * q[3 * k + c] for k, w in enumerate(weights)) for c in range(3))
+        for weights in zip(*motion.modes)
+    ]
+
+
 def _rigid_faces(
     neighbors: Mapping[int, Sequence[int]],
     vkey_of: Sequence[_MCVKey],
@@ -1865,6 +2023,10 @@ def _relax_mc_vertices_pbd(
     packet_fn: Optional[Callable[[], None]] = None,
     stat_proj_fn: Optional[Callable[[float], float]] = None,
     panel_offsets: Optional[Dict[_MCVKey, float]] = None,
+    sheet_offsets: Optional[Dict[_MCVKey, float]] = None,
+    sheet_weight: float = 1.0,
+    seam_weight: float = 0.0,
+    landing_rays: Sequence[Sequence[Tuple[_MCVKey, _MCVKey]]] = (),
     panels: Sequence[_MCPanel] = (),
     panel_passes: int = 1,
     panel_weight: float = 1.0,
@@ -1887,7 +2049,9 @@ def _relax_mc_vertices_pbd(
     With multiple panel sweeps, pocket_contact skips intermediate edge pulls
     and widens the final strain band to preserve stationary pocket clearance.
     When supplied for panel finishing or rigid fitting (including staged
-    strips), panel_offsets must cover every node in pos.
+    strips), panel_offsets must cover every node in pos. The rigid fit
+    uses sheet_offsets instead when supplied, removing the full rank
+    and pin clearance even while rendered layers are still separating.
     Reconcile rendered bends with edge lengths and refreshed pocket bounds,
     restore fold pairs and progressively settle moving layers.
     Staged strips end with packet clearance instead.
@@ -1965,6 +2129,26 @@ def _relax_mc_vertices_pbd(
                 pb[0] -= dx * corr
                 pb[1] -= dy * corr
                 pb[2] -= dz * corr
+
+    def _align_rays() -> None:
+        # Keep the distance along the seam free so each layer can
+        # retain its own slope. A fixed edge determines the direction.
+        for ray in landing_rays:
+            refs = [(b, a) for b, a in ray if b in pinned] or ray
+            x = sum(pos[b][0] - pos[a][0] for b, a in refs)
+            y = sum(pos[b][1] - pos[a][1] for b, a in refs)
+            r = x * x + y * y
+            if r < 1e-10:
+                continue
+            for b, a in ray:
+                if b in pinned:
+                    continue
+                dx, dy = pos[b][0] - pos[a][0], pos[b][1] - pos[a][1]
+                # Ignore divergent paths and nearly edge-on projections.
+                cosine = (dx * x + dy * y) / max(1e-8, math.sqrt(r * (dx * dx + dy * dy)))
+                shift = seam_weight * _smooth_ramp(cosine, 0.7, 0.95) * (x * dy - y * dx) / r
+                pos[b][0] += shift * y
+                pos[b][1] -= shift * x
 
     def _project_bend(points: Dict[_MCVKey, List[float]], strength: float) -> None:
         # Remove out-of-plane error independently of in-plane strain.
@@ -2178,6 +2362,13 @@ def _relax_mc_vertices_pbd(
                 p[2] -= dz * weight
 
     fit_weight = _MC_FIT_STRIP_WEIGHT if panel_passes <= 1 else _MC_FIT_WEIGHT
+    fit_offsets = sheet_offsets if sheet_offsets is not None else panel_offsets
+    fit_strength = fit_weight * panel_weight
+    if sheet_offsets is not None:
+        fit_strength += (_MC_ANCHORED_FIT_WEIGHT - fit_weight) * sheet_weight * panel_repair_weight
+        if panel_offsets is not None and sheet_weight < 1:
+            fit_offsets = {v: sheet_weight * z + (1 - sheet_weight) * panel_offsets[v]
+                           for v, z in sheet_offsets.items()}
     fit_faces = faces and (panel_passes > 1 or (panel_passes == 1 and staged_strip and packet_fn is not None))
 
     for it in range(iterations):
@@ -2190,15 +2381,15 @@ def _relax_mc_vertices_pbd(
             # Give shared hinges two local passes between fits and reserve
             # the last six iterations for edge and pocket constraints.
             if fit_faces and it < iterations - _MC_FIT_SETTLE and it % _MC_FIT_PERIOD == 0:
-                # Fit rendered surfaces without perturbing pinned solver heights.
-                surface = pos if panel_offsets is None else {
-                    v: [x, y, z - panel_offsets[v]] for v, (x, y, z) in pos.items()
+                # Fit the physical sheet, then return to contact coordinates.
+                surface = pos if fit_offsets is None else {
+                    v: [x, y, z - fit_offsets[v]] for v, (x, y, z) in pos.items()
                 }
-                _match_rigid_faces(surface, faces, pinned, fit_weight * panel_weight)
-                if panel_offsets is not None:
+                _match_rigid_faces(surface, faces, pinned, fit_strength)
+                if fit_offsets is not None:
                     for v, (x, y, z) in surface.items():
                         if v not in pinned:
-                            pos[v][:] = x, y, z + panel_offsets[v]
+                            pos[v][:] = x, y, z + fit_offsets[v]
                 # Reconcile stretched hinge edges before the midpoint sweeps.
                 if panel_passes > 1 and fp_list and not pocket_contact:
                     _project_edges(_MC_FIT_EDGE_STIFFNESS * panel_weight,
@@ -2297,6 +2488,8 @@ def _relax_mc_vertices_pbd(
                 _project_fp()
             _project_mm_z(False, w_late)
             _apply_z_clamps(True, w_late, guide=True)
+            if landing_rays:
+                _align_rays()
             for v, (x, y, z) in pos.items():
                 surface[v][:] = x, y, z - panel_offsets[v]
 
@@ -2794,6 +2987,43 @@ def _corridor_pre_scale(t: float) -> float:
     return 1 - (1 - _MC_CORRIDOR_PRE_SCALE) * u * u * (3 - 2 * u)
 
 
+def _sink_receiver_map(
+    chords: Iterable[Tuple[Vec2, Vec2]], angle: float, side: int, sub: int,
+) -> Callable[[Vec3], Vec3]:
+    """Tilt the receiving strip about the sink hinge, easing back to flat beyond the tip."""
+    # The longest reflection chord gives the inward normal, a point on
+    # the hinge and the full insertion depth, including in underside view.
+    (x, y), (ex, ey) = max(chords, key=lambda pair: math.dist(*pair))
+    length = math.hypot(ex - x, ey - y)
+    if length == 0:
+        return lambda pt: pt
+    nx, ny = (ex - x) / length, (ey - y) / length
+    depth = length / 2
+    # Turn the tangent by at most 15 degrees per mesh row. Integrating
+    # unit tangents preserves strip length and moves the far sheet rigidly.
+    pitch = max(abs(nx), abs(ny)) / sub
+    reach = math.ceil(depth / pitch - 1e-9) * pitch
+    bands = [(reach, math.cos(angle) - 1, side * math.sin(angle))]
+    for j in range(5, 0, -1):
+        a = angle * j / 6
+        bands.append((pitch, math.cos(a) - 1, side * math.sin(a)))
+
+    def bend(pt: Vec3) -> Vec3:
+        px, py, pz = pt
+        remaining = (px - x) * nx + (py - y) * ny - depth
+        shift = 0.0
+        for width, dx, dz in bands:
+            if remaining <= 0:
+                break
+            run = min(width, remaining)
+            shift += run * dx
+            pz += run * dz
+            remaining -= run
+        return px + shift * nx, py + shift * ny, pz
+
+    return bend
+
+
 def _solve_multi_crease_3d(
     design: PuzzleDesign,
     pre_state: Sequence[TriangleState],
@@ -2813,6 +3043,9 @@ def _solve_multi_crease_3d(
     is_cp_collapse: bool = False,
     corridor_miter: bool = False,
     staged_strip: bool = False,
+    strip_waypoints: dict[str, list[list[tuple[int, int]]]] | None = None,
+    is_sink: bool = False,
+    fold_type: str = "",
 ) -> MultiCreaseSolveResult:
     """Compute 3D triangle geometry and layering metadata for multi-crease collapses.
 
@@ -2864,6 +3097,8 @@ def _solve_multi_crease_3d(
         gh,
         sub,
         moving_tup,
+        fold_type,
+        staged_strip,
         gx_fn(0),
         gx_fn(2 * sub),
         gy_fn(0),
@@ -3387,7 +3622,22 @@ def _solve_multi_crease_3d(
                     free=[(node, w / denom * stiffness) for node, w in free],
                 ))
 
+        # A root can have several render ranks. Only the stationary
+        # triangles in the same incoming layer define its hinge height.
+        hinge_refs = defaultdict(list)
+        if not is_cp_collapse and not has_below_base and not mc_lifted_set and not mc_lowered_set:
+            for i in sorted(stat_set):
+                for k in range(3):
+                    root, rank, _ = vkey_of[3 * i + k]
+                    hinge_refs[root, rank].append(i)
+
+        faces = _rigid_faces(neighbors, vkey_of, v_pre_all, pinned)
+        mechanism = None
+        if (fold_type in ("swivel", "waterbomb", "twist", "miter_squash") and not corridor_miter) or staged_strip:
+            mechanism = _panel_motion(panels, faces, pinned, v_tris, v_pre_all, post_state)
         step_cache = {
+            "mechanism": mechanism,
+            "hinge_refs": hinge_refs,
             "v_pre_all": v_pre_all,
             "hp_eff": hp_eff,
             "hq_eff": hq_eff,
@@ -3398,7 +3648,7 @@ def _solve_multi_crease_3d(
             "sorted_v_keys": sorted_v_keys,
             "pinned": pinned,
             "panels": panels,
-            "faces": _rigid_faces(neighbors, vkey_of, v_pre_all, pinned),
+            "faces": faces,
             "edge_list": edge_list,
             "raw_fp": raw_fp,
             "has_below_base": has_below_base,
@@ -3477,10 +3727,28 @@ def _solve_multi_crease_3d(
     def _vkey(tid: int, k: int) -> _MCVKey:
         return vkey_of[tid * 3 + k]
 
+    # A reflected packet with one common hinge can follow a single arc.
+    # Leave mixed motions and opposing passes to the general solver.
+    sink_arc = False
+    sink_weight = 0.0
+    if is_sink and moving_ids and (mc_lifted_set or mc_lowered_set):
+        first = moving_ids[0]
+        (a, b, c, dd), (tx, ty) = motions[first]
+        sink_arc = (
+            a * dd - b * c == -1 and (1 + a) * tx + b * ty == 0 and c * tx + (1 + dd) * ty == 0
+            and all(motions[i] == motions[first] and pass_side[i] == pass_side[first] for i in moving_ids)
+        )
+    rank_mix = ease_s
+    if sink_arc:
+        # Once the receiver and packet are parallel their separation
+        # comes from layer ranks alone. Finish ordering before overlap.
+        rank_mix += (1 - rank_mix) * _smooth_ramp(progress_t, _MC_SINK_ORDER_START, 0.5)
+        sink_weight = _smooth_ramp(progress_t, 0.5, _MC_SINK_LANDING)
+
     mc_stack_groups: List[List[int]] = []
     if is_cp_collapse or not has_below_base:
         mc_stack_meta = _compute_mc_stack_meta(
-            moving_ids, pre_state, motions, hp_eff, hq_eff, ease_s, layer_step, base_hover, out_groups=mc_stack_groups
+            moving_ids, pre_state, motions, hp_eff, hq_eff, rank_mix, layer_step, base_hover, out_groups=mc_stack_groups
         )
     else:
         pos_ids = [tid for tid in moving_ids if pass_side[tid] > 0]
@@ -3488,15 +3756,15 @@ def _solve_multi_crease_3d(
         mc_stack_meta = {}
         if pos_ids:
             mc_stack_meta.update(
-                _compute_mc_stack_meta(pos_ids, pre_state, motions, hp_eff, hq_eff, ease_s, layer_step, base_hover)
+                _compute_mc_stack_meta(pos_ids, pre_state, motions, hp_eff, hq_eff, rank_mix, layer_step, base_hover)
             )
         if neg_ids:
             mc_stack_meta.update(
-                _compute_mc_stack_meta(neg_ids, pre_state, motions, hp_eff, hq_eff, ease_s, layer_step, base_hover)
+                _compute_mc_stack_meta(neg_ids, pre_state, motions, hp_eff, hq_eff, rank_mix, layer_step, base_hover)
             )
 
     z_stat_base_of = [
-        base_hover + ((1.0 - ease_s) * hp_eff[tid] + ease_s * hq_eff[tid]) * layer_step
+        base_hover + ((1.0 - rank_mix) * hp_eff[tid] + rank_mix * hq_eff[tid]) * layer_step
         for tid in range(num_tris)
     ]
 
@@ -3532,9 +3800,18 @@ def _solve_multi_crease_3d(
     else:
         arch_sign_by_tid = [float(pass_side[tid]) for tid in range(num_tris)]
 
+    # Stop peeling the receiver as the miter passes vertical at t=0.30.
+    if step_cache["mechanism"] and fold_type == "miter_squash":
+        sin_progress *= 1 - _smooth_ramp(progress_t, 0.30, 0.42)
+    if step_cache["mechanism"] and staged_strip:
+        sin_progress = 0.
     peel_slope = _MC_POCKET_PEEL_SLOPE * sin_progress
-    max_l_up = (_MC_POCKET_MAX_PEEL * sin_progress) if has_pin_fp_lift else math.inf
-    max_l_dn = (_MC_POCKET_MAX_PEEL * sin_progress) if has_pin_fp_low else math.inf
+    peel_limit = _MC_POCKET_MAX_PEEL * sin_progress
+    if sink_arc:
+        # Reserve the normal pocket clearance even for an unpaired hinge pin.
+        peel_limit = min(peel_limit / sub, layer_step * (1 - _MC_POCKET_Z_SEP_FRAC))
+    max_l_up = peel_limit if sink_arc or has_pin_fp_lift else math.inf
+    max_l_dn = peel_limit if sink_arc or has_pin_fp_low else math.inf
 
     def _lift_dz(px: float, py: float) -> float:
         raw = (_MC_POCKET_FALLBACK_LIFT * sin_progress) if not lift_segs else peel_slope * _dist_pt_to_segs(px, py, lift_segs)
@@ -3592,7 +3869,7 @@ def _solve_multi_crease_3d(
     else:
         u_t = (progress_t - _MC_POCKET_CAP_T_START) / (_MC_POCKET_CAP_T_END - _MC_POCKET_CAP_T_START)
         late_weight = u_t * u_t * (3.0 - 2.0 * u_t)
-    layer_off_w = 1.0 if staged_strip else late_weight
+    layer_off_w = 1.0 if staged_strip or sink_arc else late_weight
 
     # During PBD, pos[vk][2] operates in mean-centered Z space rather than world Z so
     # multiple moving layers sharing a crease node can relax coherently before fanning out
@@ -3849,12 +4126,21 @@ def _solve_multi_crease_3d(
                 v_always_floor.append((vk, below_tbl_limit - min_off_vk))
             pos[vk] = [px_v, py_v, pz_v]
 
+    # In a one-sided miter the opening flap must not start beneath its
+    # own fixed rim. Release to the destination ranks after vertical.
+    if fold_type == "miter_squash" and step_cache["hinge_refs"]:
+        hold = _smooth_ramp(progress_t, 0., 0.3) * (1 - _smooth_ramp(progress_t, 0.5, 0.65))
+        for v in pinned:
+            refs = step_cache["hinge_refs"].get(v[:2])
+            if refs:
+                pos[v][2] += hold * max(0., max(z_stat_base_of[i] for i in refs) - pos[v][2])
+
     fold_pairs: Dict[Tuple[_MCVKey, _MCVKey], float] = {}
     min_fp_dist = layer_step * 0.8
     for ek, t1, t2 in raw_fp:
         target_d = abs(
-            ((1.0 - ease_s) * hp_eff[t1] + ease_s * hq_eff[t1])
-            - ((1.0 - ease_s) * hp_eff[t2] + ease_s * hq_eff[t2])
+            ((1.0 - rank_mix) * hp_eff[t1] + rank_mix * hq_eff[t1])
+            - ((1.0 - rank_mix) * hp_eff[t2] + rank_mix * hq_eff[t2])
         ) * layer_step
         d_req = min_fp_dist if min_fp_dist > target_d else target_d
         if ek not in fold_pairs:
@@ -4454,76 +4740,260 @@ def _solve_multi_crease_3d(
 
         packet_fn = _project_packets
 
+    # Earlier alignment fights the opening arc and can create new
+    # crossings. Wait until the pocket clamps are nearly settled.
+    seam_weight = _smooth_ramp(late_weight, 0.85, 1.0)
+    landing_rays = defaultdict(dict)
+    # At a swivel or waterbomb tip, several edges converge on a single
+    # projected seam.
+    if fold_type in ("swivel", "waterbomb") and seam_weight:
+        for i in moving_ids:
+            for k in range(3):
+                a = _vkey(i, k)
+                if a in pinned:
+                    for j in range(3):
+                        if j != k:
+                            landing_rays[post_state[i].verts_2x[k], post_state[i].verts_2x[j]][_vkey(i, j)] = a
     has_any_pocket = has_below_base or pocket_contact
     active_panels = not is_cp_collapse and bool(step_cache["panels"]) and panel_weight > 0
     iterations = _MC_PANEL_ITERATIONS if active_panels else _MC_PBD_ITERATIONS
     # Hand off to the late strain pass before Z bounds start rotating faces.
     fade = min(1.0, max(0.0, (progress_t - 0.5) / (_MC_POCKET_CAP_T_START - 0.5)))
-    _relax_mc_vertices_pbd(
-        pos,
-        pinned,
-        edge_list,
-        fp_list,
-        panel_offsets={v: layer_off_w * z_vk_mean[v] for v in pos} if active_panels or staged_strip else None,
-        panels=step_cache["panels"],
-        faces=step_cache["faces"],
-        panel_weight=panel_weight,
-        pocket_contact=pocket_contact,
-        panel_repair_weight=panel_weight * (1 - fade * fade * (3 - 2 * fade)),
-        panel_passes=1 if is_cp_collapse else _MC_PANEL_PASSES,
-        iterations=_MC_POCKET_PBD_ITERATIONS if has_any_pocket else iterations,
-        fp_stiffness=_MC_POCKET_FP_STIFFNESS if (not is_cp_collapse and has_any_pocket) else _MC_FOLD_PAIR_STIFFNESS,
-        enforce_fp_xy=(not is_cp_collapse) and has_z_info,
-        v_always_floor=v_always_floor,
-        v_always_cap=v_always_cap,
-        v_late_floor=v_late_floor,
-        v_late_cap=v_late_cap,
-        v_lifted_late_cap_base=v_lifted_late_cap_base,
-        v_lifted_always_floor_base=v_lifted_always_floor_base,
-        v_lowered_late_floor_base=v_lowered_late_floor_base,
-        v_lowered_always_cap_base=v_lowered_always_cap_base,
-        lift_dz_fn=_lift_dz,
-        low_dz_fn=_low_dz,
-        mm_corner_pairs=mm_list,
-        late_weight=late_weight,
-        xy_align_w=xy_align_w,
-        z_gs_iters=_MC_MOV_MOV_Z_GS_ITERS,
-        v_lifted_cap_cids=v_lifted_cap_cids if is_cp_collapse else None,
-        v_lifted_flr_cids=v_lifted_flr_cids if is_cp_collapse else None,
-        v_lowered_flr_cids=v_lowered_flr_cids if is_cp_collapse else None,
-        v_lowered_cap_cids=v_lowered_cap_cids if is_cp_collapse else None,
-        lift_dz_comp_fn=cp_lift_dz_comp_fn,
-        low_dz_comp_fn=cp_low_dz_comp_fn,
-        pocket_late_weight=1.0 if is_cp_collapse and not corridor_miter else None,
-        stat_proj_fn=cp_stat_proj_fn,
-        packet_fn=packet_fn,
-        staged_strip=staged_strip,
-    )
+    # Fixed pins carry display-only pocket lift in addition to layer
+    # height. Free vertices retain their physical travel above the sheet.
+    sheet_offsets = None
+    # Opposing passes need separate heights as the pocket closes.
+    # Hand off to the contact frame around vertical, before caps engage.
+    sheet_weight = 1 - _smooth_ramp(progress_t, 0.45, _MC_POCKET_CAP_T_START) if has_below_base else 1.
+    if active_panels and pinned and sheet_weight:
+        sheet_offsets = {v: pos[v][2] if v in pinned else z_vk_mean[v] for v in pos}
+    mechanism = step_cache["mechanism"]
+    analytic = staged_strip or fold_type in ("waterbomb", "miter_squash", "twist")
+    # Analytic chords replace every free vertex and reset every pin.
+    if mechanism is None or not analytic:
+        _relax_mc_vertices_pbd(
+            pos,
+            pinned,
+            edge_list,
+            fp_list,
+            sheet_offsets=sheet_offsets,
+            sheet_weight=sheet_weight,
+            panel_offsets={v: layer_off_w * z_vk_mean[v] for v in pos} if active_panels or staged_strip else None,
+            seam_weight=seam_weight,
+            landing_rays=[tuple(ray.items()) for ray in landing_rays.values() if len(ray) > 1],
+            panels=step_cache["panels"],
+            faces=step_cache["faces"],
+            panel_weight=panel_weight,
+            pocket_contact=pocket_contact,
+            panel_repair_weight=panel_weight * (1 - fade * fade * (3 - 2 * fade)),
+            panel_passes=1 if is_cp_collapse else _MC_PANEL_PASSES,
+            iterations=_MC_POCKET_PBD_ITERATIONS if has_any_pocket else iterations,
+            fp_stiffness=_MC_POCKET_FP_STIFFNESS if (not is_cp_collapse and has_any_pocket) else _MC_FOLD_PAIR_STIFFNESS,
+            enforce_fp_xy=(not is_cp_collapse) and has_z_info,
+            v_always_floor=v_always_floor,
+            v_always_cap=v_always_cap,
+            v_late_floor=v_late_floor,
+            v_late_cap=v_late_cap,
+            v_lifted_late_cap_base=v_lifted_late_cap_base,
+            v_lifted_always_floor_base=v_lifted_always_floor_base,
+            v_lowered_late_floor_base=v_lowered_late_floor_base,
+            v_lowered_always_cap_base=v_lowered_always_cap_base,
+            lift_dz_fn=_lift_dz,
+            low_dz_fn=_low_dz,
+            mm_corner_pairs=mm_list,
+            late_weight=late_weight,
+            xy_align_w=xy_align_w,
+            z_gs_iters=_MC_MOV_MOV_Z_GS_ITERS,
+            v_lifted_cap_cids=v_lifted_cap_cids if is_cp_collapse else None,
+            v_lifted_flr_cids=v_lifted_flr_cids if is_cp_collapse else None,
+            v_lowered_flr_cids=v_lowered_flr_cids if is_cp_collapse else None,
+            v_lowered_cap_cids=v_lowered_cap_cids if is_cp_collapse else None,
+            lift_dz_comp_fn=cp_lift_dz_comp_fn,
+            low_dz_comp_fn=cp_low_dz_comp_fn,
+            pocket_late_weight=sink_weight if sink_arc else (1.0 if is_cp_collapse and not corridor_miter else None),
+            stat_proj_fn=cp_stat_proj_fn,
+            packet_fn=packet_fn,
+            staged_strip=staged_strip,
+        )
 
-    if staged_strip:
-        _project_strip(final=True)
-        # Joining a seam can move the opposite face into a stationary
-        # pocket. Give contact the last pass, without snapping it back.
-        if cp_stat_proj_fn is not None:
-            for _ in range(_MC_CP_POST_GS_MAX_STAT_PASSES):
-                if cp_stat_proj_fn(1.0) <= _MC_CP_POST_GS_STAT_PEN_TOL:
-                    break
-        # Contact can displace just one corner. Restore the relative
-        # height only where it inverted, keeping the seam as reference.
-        # Strips use layer_off_w == 1, so the full ranked gap applies.
-        for v, w, gap, seam, free in strip_order:
-            actual = gap + (pos[v][2] - z_vk_mean[v]) - (pos[w][2] - z_vk_mean[w])
-            if actual * gap <= 0:
-                z = sum(pos[u][2] - z_vk_mean[u] for u in seam) / len(seam)
-                for u in free:
-                    pos[u][2] = z + z_vk_mean[u]
+        if staged_strip:
+            _project_strip(final=True)
+            # Joining a seam can move the opposite face into a stationary
+            # pocket. Give contact the last pass, without snapping it back.
+            if cp_stat_proj_fn is not None:
+                for _ in range(_MC_CP_POST_GS_MAX_STAT_PASSES):
+                    if cp_stat_proj_fn(1.0) <= _MC_CP_POST_GS_STAT_PEN_TOL:
+                        break
+            # Contact can displace just one corner. Restore the relative
+            # height only where it inverted, keeping the seam as reference.
+            # Strips use layer_off_w == 1, so the full ranked gap applies.
+            for v, w, gap, seam, free in strip_order:
+                actual = gap + (pos[v][2] - z_vk_mean[v]) - (pos[w][2] - z_vk_mean[w])
+                if actual * gap <= 0:
+                    z = sum(pos[u][2] - z_vk_mean[u] for u in seam) / len(seam)
+                    for u in free:
+                        pos[u][2] = z + z_vk_mean[u]
+    if mechanism is None and fold_type == "miter_squash" and not is_cp_collapse and seam_weight:
+        # At a fixed rim the receiver, rather than the other moving
+        # layers, defines the seam. Only remove transverse drift.
+        fixed_edges = {tuple(sorted((ts.verts_2x[k], ts.verts_2x[k-1])))
+                       for ts in post_state if ts.tri_id not in moving_set for k in range(3)}
+        for i in moving_ids:
+            verts = post_state[i].verts_2x
+            for k in range(3):
+                a = _vkey(i, k)
+                if a not in pinned:
+                    continue
+                for j in range(3):
+                    b = _vkey(i, j)
+                    if b in pinned or tuple(sorted((verts[k], verts[j]))) not in fixed_edges:
+                        continue
+                    x, y = gx_fn(verts[j][0]) - pos[a][0], gy_fn(verts[j][1]) - pos[a][1]
+                    dx, dy = pos[b][0] - pos[a][0], pos[b][1] - pos[a][1]
+                    r = x * x + y * y
+                    if dx * x + dy * y <= 0 or r < 1e-10:
+                        continue
+                    # Scale by rest length. Allow more correction on a
+                    # foreshortened edge and fade out on divergent paths.
+                    error = (x * dy - y * dx) / r
+                    limit = min(0.05, 0.005 + 0.25 * max(0., 1 - (dx * x + dy * y) / r))
+                    shift = seam_weight * (1 - _smooth_ramp(abs(error), limit, limit + 0.015)) * error
+                    pos[b][0] += shift * y
+                    pos[b][1] -= shift * x
+    bend = None
+    if sink_arc:
+        # Keep all three coordinates on the same trajectory. Restoring
+        # intermediate PBD heights after landing would reopen the packet.
+        theta = math.pi * (progress_t + (1 - progress_t) * sink_weight)
+        along = (1 - math.cos(theta)) / 2
+        height = pass_side[moving_ids[0]] * math.sin(theta) / 2
+        if _MC_SINK_OPEN_START < progress_t < _MC_SINK_LANDING:
+            # Open before the stack arrives. Once vertical, match its angle
+            # so the existing peel and layer offsets separate parallel faces.
+            opening = _smooth_ramp(progress_t, _MC_SINK_OPEN_START, 0.5)
+            angle = math.pi / 2 * opening if progress_t < 0.5 else math.pi - theta
+            chords = ((v_pre_all[i][k], (gx_fn(x), gy_fn(y)))
+                      for i in moving_ids for k, (x, y) in enumerate(post_state[i].verts_2x))
+            bend = _sink_receiver_map(chords, angle, pass_side[moving_ids[0]], sub)
+        for vk, pt in pos.items():
+            # The entire packet, including the pinned row, follows the
+            # same rotation. Only the receiver carries the pocket lift.
+            i, k = v_tris[vk][0]
+            x, y = v_pre_all[i][k]
+            ex, ey = post_state[i].verts_2x[k]
+            dx, dy = gx_fn(ex) - x, gy_fn(ey) - y
+            pt[:] = x + along * dx, y + along * dy, z_vk_mean[vk] + height * math.hypot(dx, dy)
+
+    if mechanism is not None:
+        miter = fold_type == "miter_squash"
+        twist = fold_type == "twist"
+        planned = strip_waypoints if staged_strip else None
+        # Keep a common sheet until the last half-turn reaches the pocket.
+        if staged_strip:
+            separate = _smooth_ramp(progress_t, 0.46, 0.50)
+        elif miter:
+            separate = _smooth_ramp(progress_t, 0.60, 0.625)
+        elif twist:
+            separate = _smooth_ramp(progress_t, 0.62, 0.68)
+        else:
+            separate = _smooth_ramp(progress_t, 0.84, 0.94)
+        separate = max(1 - _smooth_ramp(progress_t, 0.0, 0.12), separate)
+        if planned:
+            count = len(next(iter(planned.values()))) + 1
+            phase = min(1.0, progress_t / 0.46) * count
+            stage = min(int(phase), count - 1)
+            angle = math.pi * (phase - stage)
+        else:
+            landing = 0.46 if staged_strip else 0.60 if miter or twist else 0.85
+            angle = math.pi * _smooth_ramp(progress_t, 0.0, landing)
+        along = (1 - math.cos(angle)) / 2
+        height = (-1 if staged_strip else 1) * math.sin(angle) / 2
+        settle = _smooth_ramp(progress_t, 0.6, 0.85)
+        delta = []
+        for v, (x, y) in zip(mechanism.nodes, mechanism.rest):
+            i, k = v_tris[v][0]
+            a, b = post_state[i].verts_2x[k]
+            if analytic:
+                sx, sy = x, y
+                if planned:
+                    points = planned[str(i)]
+                    if stage:
+                        u, w = points[stage - 1][k]
+                        sx, sy = gx_fn(u), gy_fn(w)
+                    if stage < len(points):
+                        a, b = points[stage][k]
+                dx, dy = gx_fn(a) - sx, gy_fn(b) - sy
+                # Opposing twist arms need opposite heights to select
+                # the same rotation branch on both sides of vertical.
+                dz = (dx if twist else math.hypot(dx, dy)) * height
+                delta.append((sx - x + dx * along, sy - y + dy * along, dz))
+            else:
+                px, py, pz = pos[v]
+                delta.append((
+                    px + settle * (gx_fn(a) - px) - x,
+                    py + settle * (gy_fn(b) - py) - y,
+                    (1 - settle) * (pz - z_vk_mean[v]),
+                ))
+        side = -1 if staged_strip else int(fold_type in ("swivel", "waterbomb"))
+        joined = False
+        if miter:
+            # Opposing layers covering the same facet must travel together.
+            upper = {(pre_state[i].pos_4x, post_state[i].pos_4x) for i in moving_ids if pass_side[i] > 0}
+            joined = any((pre_state[i].pos_4x, post_state[i].pos_4x) in upper for i in moving_ids if pass_side[i] < 0)
+            side = 1
+        shifts = delta if planned else _fit_panel_motion(mechanism, delta, side, analytic and not staged_strip)
+        rise = 0.0 if pinned else max(0.0, -min(dz for _, _, dz in shifts))
+        top = (
+            max((z for i, z in enumerate(z_stat_base_of) if i not in moving_set), default=base_hover)
+            if miter
+            else base_hover
+        )
+        if has_below_base:
+            top = min(top, base_hover + (2 + 3 * _smooth_ramp(progress_t, 0.5, 0.56)) * layer_step)
+        # Choose the side once for the entire arc. A deep packet has to
+        # swing above the base to stay inside the table clearance budget.
+        below = (
+            joined
+            and sum(pass_side[i] for i in moving_ids) < 0
+            and all(
+                math.dist(a, b) <= 4 * sub * _MC_BELOW_LIFT_MAX_FRAC * max(gw, gh)
+                for i in moving_ids
+                for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
+            )
+        )
+        if joined and progress_t <= 0.5:
+            top = min(top, base_hover + (1 + 2 * rank_mix) * layer_step)
+
+        def sheet_z(v: _MCVKey) -> float:
+            i = v_tris[v][0][0]
+            level = top if pass_side[i] > 0 else (top - 0.001 if joined else base_hover)
+            if below:
+                level = base_hover + (0.001 if pass_side[i] > 0 else 0)
+            return level + separate * (z_vk_mean[v] - level)
+
+        for v in pinned:
+            i, k = v_tris[v][0]
+            pos[v][:] = (*v_pre_all[i][k], sheet_z(v))
+        for v, (x, y), (dx, dy, dz) in zip(mechanism.nodes, mechanism.rest, shifts):
+            i = v_tris[v][0][0]
+            direction = -1 if below else pass_side[i] if miter and not joined else 1
+            pos[v][:] = x + dx, y + dy, sheet_z(v) + rise + direction * dz
+        layer_off_w = separate
+        if staged_strip:
+            skin = dict.fromkeys(moving_ids, 0.001)
+            for i, j in partners.items():
+                skin[i if z_stat_base_of[i] < z_stat_base_of[j] else j] += 0.001
+
     raw_mov_verts: Dict[int, List[Vec3]] = {}
     for tid in moving_ids:
         pts_m: List[Vec3] = []
         for k in range(3):
             vk = _vkey(tid, k)
             pv = pos[vk]
-            pts_m.append((pv[0], pv[1], pv[2] + _corner_z_off(tid, vk)))
+            z = pv[2] + _corner_z_off(tid, vk)
+            if mechanism and staged_strip:
+                z -= (1 - separate) * skin[tid]
+            pts_m.append((pv[0], pv[1], z))
         raw_mov_verts[tid] = pts_m
 
     z_lift = 0.0
@@ -4553,7 +5023,7 @@ def _solve_multi_crease_3d(
     out_tris = []
     mov_pts = []
     for tid in range(num_tris):
-        z_eff = (1.0 - ease_s) * hp_eff[tid] + ease_s * hq_eff[tid]
+        z_eff = (1.0 - rank_mix) * hp_eff[tid] + rank_mix * hq_eff[tid]
         if tid not in moving_set:
             z_stat = z_stat_base_of[tid] + z_lift
             if has_z_info and tid in mc_lifted_set:
@@ -4640,6 +5110,18 @@ def _solve_multi_crease_3d(
             )
         if tid in moving_set:
             mov_pts.extend(out_tris[-1].verts_3d)
+
+    if bend is not None:
+        for i, tri in enumerate(out_tris):
+            if i not in moving_set:
+                out_tris[i] = replace(tri, verts_3d=tuple(map(bend, tri.verts_3d)),
+                                      plane_normal=None, plane_offset=None)
+        # A downward bend can carry the far edge below the table.
+        lift = base_hover - min(z for tri in out_tris for _, _, z in tri.verts_3d)
+        if lift > 0:
+            out_tris = [replace(tri, verts_3d=tuple((x, y, z + lift) for x, y, z in tri.verts_3d))
+                        for tri in out_tris]
+            mov_pts = [pt for i in moving_ids for pt in out_tris[i].verts_3d]
 
     return MultiCreaseSolveResult(tris=out_tris, moving_pts=mov_pts, hover_lift=0.0)
 
@@ -4935,6 +5417,9 @@ def build_step_3d_scene(
         else:
             azimuth_deg = 26.0
         elevation_deg = 38.0 if abs(mdy) > 0.25 >= abs(mdx) else 34.0
+    elif step.fold_type == "swivel":
+        azimuth_deg = 155.0
+        elevation_deg = 38.0
     elif step.fold_type in ("twist", "cp_collapse"):
         azimuth_deg = -24.0
         elevation_deg = 42.0
@@ -5407,6 +5892,9 @@ def build_step_3d_scene(
                     z_post_fn=_z_post,
                     z_pre_fn=_z_pre,
                     is_cp_collapse=step.fold_type == "cp_collapse",
+                    is_sink=step.fold_type == "sink",
+                    fold_type=step.fold_type,
+                    strip_waypoints=(step.compound_params or {}).get("strip_waypoints"),
                     staged_strip=bool((step.compound_params or {}).get("staged_strip")),
                     corridor_miter=bool((step.compound_params or {}).get("use_cp_pockets")),
                 )
