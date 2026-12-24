@@ -3046,6 +3046,7 @@ def _solve_multi_crease_3d(
     strip_waypoints: dict[str, list[list[tuple[int, int]]]] | None = None,
     is_sink: bool = False,
     fold_type: str = "",
+    swivel_sides: Sequence[int] | None = None,
 ) -> MultiCreaseSolveResult:
     """Compute 3D triangle geometry and layering metadata for multi-crease collapses.
 
@@ -3739,6 +3740,9 @@ def _solve_multi_crease_3d(
             and all(motions[i] == motions[first] and pass_side[i] == pass_side[first] for i in moving_ids)
         )
     rank_mix = ease_s
+    if swivel_sides:
+        # Establish landing order while the panels are still in flight.
+        rank_mix = _smooth_ramp(progress_t, 0.12, 0.40)
     if sink_arc:
         # Once the receiver and packet are parallel their separation
         # comes from layer ranks alone. Finish ordering before overlap.
@@ -3769,8 +3773,7 @@ def _solve_multi_crease_3d(
     ]
 
     if staged_strip:
-        # A single opening strip creates at most two layers. Keep a thin
-        # visible gap even at the instant their interpolated ranks coincide.
+        # Keep co-moving layers separated as their ranks change.
         first_layer = {}
         partners = {}
         for i in moving_ids:
@@ -4889,7 +4892,14 @@ def _solve_multi_crease_3d(
         twist = fold_type == "twist"
         planned = strip_waypoints if staged_strip else None
         # Keep a common sheet until the last half-turn reaches the pocket.
-        if staged_strip:
+        if swivel_sides:
+            # Keep a thin ordered stack around the receiving plane while
+            # turning. Expand the display spacing only once the fold is flat.
+            separate = max(0.008 / max(layer_step * max(hq_eff.values()), 0.008),
+                           _smooth_ramp(progress_t, 0.90, 1.0))
+            receiver = next(z for i, z in enumerate(z_stat_base_of) if i not in moving_set)
+            view = -1 if gx_fn(0) > gx_fn(2) else 1
+        elif staged_strip:
             separate = _smooth_ramp(progress_t, 0.46, 0.50)
         elif miter:
             separate = _smooth_ramp(progress_t, 0.60, 0.625)
@@ -4900,9 +4910,11 @@ def _solve_multi_crease_3d(
         separate = max(1 - _smooth_ramp(progress_t, 0.0, 0.12), separate)
         if planned:
             count = len(next(iter(planned.values()))) + 1
-            phase = min(1.0, progress_t / 0.46) * count
+            phase = min(1.0, progress_t / (0.90 if swivel_sides else 0.46)) * count
             stage = min(int(phase), count - 1)
-            angle = math.pi * (phase - stage)
+            u = phase - stage
+            # Come to rest at the change of hinge and at pocket entry.
+            angle = math.pi * (u**3 * (10 + u * (-15 + 6 * u)) if swivel_sides else u)
         else:
             landing = 0.46 if staged_strip else 0.60 if miter or twist else 0.85
             angle = math.pi * _smooth_ramp(progress_t, 0.0, landing)
@@ -4926,6 +4938,8 @@ def _solve_multi_crease_3d(
                 # Opposing twist arms need opposite heights to select
                 # the same rotation branch on both sides of vertical.
                 dz = (dx if twist else math.hypot(dx, dy)) * height
+                if swivel_sides:
+                    dz *= view * (-swivel_sides[int(dx == 0)] if stage else 1)
                 delta.append((sx - x + dx * along, sy - y + dy * along, dz))
             else:
                 px, py, pz = pos[v]
@@ -4969,6 +4983,8 @@ def _solve_multi_crease_3d(
             level = top if pass_side[i] > 0 else (top - 0.001 if joined else base_hover)
             if below:
                 level = base_hover + (0.001 if pass_side[i] > 0 else 0)
+            if swivel_sides:
+                level = receiver
             return level + separate * (z_vk_mean[v] - level)
 
         for v in pinned:
@@ -4981,8 +4997,19 @@ def _solve_multi_crease_3d(
         layer_off_w = separate
         if staged_strip:
             skin = dict.fromkeys(moving_ids, 0.001)
-            for i, j in partners.items():
-                skin[i if z_stat_base_of[i] < z_stat_base_of[j] else j] += 0.001
+            if swivel_sides:
+                # A folded-back pleat can have three coincident layers.
+                # Space the entire stack symmetrically around its path.
+                stacks = {}
+                for i in moving_ids:
+                    stacks.setdefault(partners.get(i, i), []).append(i)
+                for stack in stacks.values():
+                    stack.sort(key=z_stat_base_of.__getitem__)
+                    for rank, i in enumerate(stack):
+                        skin[i] = 0.001 * ((len(stack) - 1) / 2 - rank)
+            else:
+                for i, j in partners.items():
+                    skin[i if z_stat_base_of[i] < z_stat_base_of[j] else j] += 0.001
 
     raw_mov_verts: Dict[int, List[Vec3]] = {}
     for tid in moving_ids:
@@ -5907,6 +5934,7 @@ def build_step_3d_scene(
                     is_cp_collapse=step.fold_type == "cp_collapse",
                     is_sink=step.fold_type == "sink",
                     fold_type=step.fold_type,
+                    swivel_sides=(step.compound_params or {}).get("swivel_sides"),
                     strip_waypoints=(step.compound_params or {}).get("strip_waypoints"),
                     staged_strip=bool((step.compound_params or {}).get("staged_strip")),
                     corridor_miter=bool((step.compound_params or {}).get("use_cp_pockets")),

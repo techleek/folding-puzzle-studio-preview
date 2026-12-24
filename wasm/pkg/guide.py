@@ -2035,11 +2035,90 @@ def _stage_pleat_strip(
             best = c
     if best is None:
         return None
-    return _finish_cp_prefix(
+    plan = _finish_cp_prefix(
         topo, design, fe, aligned_state, target_mv, [best.step(warn_reversal=True)],
         [list(init_state), list(best.state)], best, orig_compound_params, step_target_w, step_target_h,
         stage_strip=True,
     )
+    if plan is not None:
+        steps, states = plan
+        if len(steps) == 2:
+            split = _split_strip_turns(topo, steps[0], states[0], states[1], steps[1], states[2])
+            if split:
+                return split[0], [states[0], *split[1]]
+    return plan
+
+
+def _split_strip_turns(
+    topo: SheetTopology, opening: FoldStep, flat: list[TriangleState], before: list[TriangleState],
+    step: FoldStep, target: list[TriangleState],
+) -> tuple[list[FoldStep], list[list[TriangleState]]] | None:
+    """Reach the swivel's pleated pose directly with two replayable parallel folds."""
+    paths = (step.compound_params or {}).get("strip_waypoints")
+    if not paths or opening.kind not in ("H", "V") or len(next(iter(paths.values()))) != 3:
+        return None
+    axis, sign = opening.kind, opening.move_sign
+    goal = extract_mv_assignment(topo, target)
+    lines = [p for k, p in _pending_lines(topo, flat, frozenset(goal)) if k == axis]
+    pose = [tuple(paths[str(i)][1]) if str(i) in paths else t.verts_2x for i, t in enumerate(before)]
+    # Avoid doubling the strip over itself and then reversing a trapped layer.
+    # Fold the wider strip first and bring just its exposed edge back.
+    for inner in lines:
+        ids = tuple(t.tri_id for t in flat if eval_side_4x(axis, inner, *t.pos_4x) * sign > 0)
+        if not set(opening.moved_tri_ids) < set(ids):
+            continue
+        wrap = apply_fold_to_subset(flat, ids, axis, inner, opening.valley)
+        for line in lines:
+            if not min(opening.param, line) < inner < max(opening.param, line):
+                continue
+            flaps = _compute_subset_flap_candidates_for_valleys(topo, wrap, axis, line, -sign, (opening.valley,))
+            if (True, opening.moved_tri_ids) not in flaps[opening.valley]:
+                continue
+            pleat = apply_fold_to_subset(wrap, opening.moved_tri_ids, axis, line, opening.valley)
+            if [t.verts_2x for t in pleat] != pose:
+                continue
+            last = _remaining_cp_tris(pleat, target)
+            if (last != set(step.moved_tri_ids) or not _non_moving_order_matches(topo, pleat, target, last)
+                    or not all(check_mesh_isometry(topo, st) and check_non_crossing(topo, st)
+                               and _in_bounds(st, topo.grid_w, topo.grid_h) for st in (wrap, pleat))):
+                continue
+
+            old = extract_mv_assignment(topo, pleat)
+            if not old.keys() <= goal.keys():
+                continue
+            changed = {e: pol for e, pol in goal.items() if old.get(e) != pol}
+            marks = _extract_folded_crease_segments(topo, pleat, changed, 1, split_overlaps=True)
+            direction = "forward" if opening.valley else "behind"
+            warning = ", even where the marks reverse" if any(e in old for e in changed) else ""
+            first = replace(opening, param=inner, moved_tri_ids=ids,
+                            description=f"Fold the {_side_word(axis, sign)} strip {direction} across "
+                                        f"{_line_label(axis, inner, 1)}{warning}.")
+            second = replace(opening, param=line, move_sign=-sign, fold_type="flap", is_subset=True,
+                             description=f"Fold just the exposed flap back along {_line_label(axis, line, 1)} "
+                                         "to form a pleat. Leave the sheet underneath in place.")
+            # All vertices moving along the same axis in the last turn
+            # share one rotation direction, including the tucked layers.
+            fixed = {t.pos_4x: t.z for t in target if t.tri_id not in last}
+            # The renderer needs one stationary plane and axis-aligned
+            # closing chords. Keep the original plan for other mechanisms.
+            if (len(set(fixed.values())) != 1 or any(target[i].pos_4x not in fixed for i in last)
+                    or any(p[0] != q[0] and p[1] != q[1] for i in last
+                           for p, q in zip(paths[str(i)][2], target[i].verts_2x))):
+                continue
+            votes = [0, 0]
+            for i in last:
+                t = target[i]
+                for p, q in zip(paths[str(i)][2], t.verts_2x):
+                    if p != q:
+                        votes[int(p[0] == q[0])] += 1 if t.z > fixed[t.pos_4x] else -1
+                        break
+            close = replace(step, crease_segments=marks,
+                            compound_params={**step.compound_params, "swivel_sides": [1 if v > 0 else -1 for v in votes],
+                                             "strip_waypoints": {i: path[2:] for i, path in paths.items()}},
+                            description="Swivel both diagonal corners inward, then close the linked flaps "
+                                        "together along the remaining marks.")
+            return [first, second, close], [wrap, pleat, target]
+    return None
 
 
 def _decompose_sequential_cp_prefix(

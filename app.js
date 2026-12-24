@@ -71,7 +71,8 @@
       const isCyc = Boolean(st.compound_params && st.compound_params.is_cyclic);
       return {
         cls: "cp_collapse",
-        tag: isCyc ? "CYCLIC CP" : "CP COLLAPSE",
+        tag: st.compound_params?.swivel_sides ? "SWIVEL & CLOSE" :
+          isCyc ? "CYCLIC CP" : "CP COLLAPSE",
         stroke: "#0369A1",
         tint: "rgba(14, 165, 233, 0.09)",
         dash: [12, 7],
@@ -3880,7 +3881,9 @@
         && movingIds.every(i => mot[i].key === key && passSide[i] === passSide[first]);
     }
     const sinkOrder = sinkArc ? smoothRamp(t, MC_SINK_ORDER_START, 0.5) : 0;
-    const rankMix = s + (1 - s) * sinkOrder;
+    const swivelSides = stagedStrip && step.compound_params.swivel_sides;
+    // Establish landing order while the panels are still in flight.
+    const rankMix = swivelSides ? smoothRamp(t, 0.12, 0.40) : s + (1 - s) * sinkOrder;
     if (sinkArc) sinkWeight = smoothRamp(t, 0.5, MC_SINK_LANDING);
     const mcMeta = new Array(numTris).fill(null);
     for (let gIdx = 0; gIdx < mcStackGroups.length; gIdx++) {
@@ -5148,15 +5151,18 @@
       const twist = step.fold_type === "twist";
       const planned = stagedStrip && step.compound_params.strip_waypoints;
       const separate = Math.max(1-smoothRamp(t, 0, 0.12),
+        swivelSides ? Math.max(0.008 / Math.max(layerStep * Math.max(...hqEff), 0.008), smoothRamp(t, 0.90, 1)) :
         stagedStrip ? smoothRamp(t, 0.46, 0.50) :
         miter ? smoothRamp(t, 0.60, 0.625) :
         twist ? smoothRamp(t, 0.62, 0.68) : smoothRamp(t, 0.84, 0.94));
       let angle, stage;
       if (planned) {
         const count = planned[movingIds[0]].length + 1;
-        const phase = Math.min(1, t / 0.46) * count;
+        const phase = Math.min(1, t / (swivelSides ? 0.90 : 0.46)) * count;
         stage = Math.min(Math.floor(phase), count - 1);
-        angle = Math.PI * (phase - stage);
+        const u = phase - stage;
+        // Come to rest at the change of hinge and at pocket entry.
+        angle = Math.PI * (swivelSides ? u**3 * (10 + u * (-15 + 6*u)) : u);
       } else {
         const landing = stagedStrip ? 0.46 : miter || twist ? 0.60 : 0.85;
         angle = Math.PI * smoothRamp(t, 0, landing);
@@ -5180,7 +5186,8 @@
             if (stage < points.length) [a, b] = points[stage][k];
           }
           const dx = gxFn(a)-sx, dy = gyFn(b)-sy;
-          const dz = (twist ? dx : Math.hypot(dx, dy)) * height;
+          let dz = (twist ? dx : Math.hypot(dx, dy)) * height;
+          if (swivelSides) dz *= (undersideView ? -1 : 1) * (stage ? -swivelSides[Number(dx === 0)] : 1);
           return [sx-x + dx * along, sy-y + dy * along, dz];
         }
         const [px, py, pz] = pos[v];
@@ -5205,10 +5212,12 @@
           return Math.hypot(a - x, b - y) <= maxChord;
         }));
       if (joined && t <= 0.5) top = Math.min(top, baseHover + (1 + 2*rankMix)*layerStep);
+      const receiver = swivelSides && zStatBaseOf.find((z, i) => !movingSet.has(i));
       function sheetZ(v) {
         const upper = passSide[nodesList[v].entries[0].tid] > 0;
         let level = upper ? top : (joined ? top - 0.001 : baseHover);
         if (below) level = baseHover + (upper ? 0.001 : 0);
+        if (swivelSides) level = receiver;
         return level + separate * (zVkMean[v] - level);
       }
       const rise = nodePinned.some(Boolean) ? 0 : Math.max(0, ...shifts.map(p => -p[2]));
@@ -5225,7 +5234,19 @@
       layerOffW = separate;
     }
     const skin = new Map();
-    if (mechanism && stagedStrip) {
+    if (mechanism && swivelSides) {
+      // A folded-back pleat can have three coincident layers.
+      const stacks = new Map();
+      for (const i of movingIds) {
+        const key = partners.get(i) ?? i;
+        if (!stacks.has(key)) stacks.set(key, []);
+        stacks.get(key).push(i);
+      }
+      for (const stack of stacks.values()) {
+        stack.sort((a,b) => zStatBaseOf[a] - zStatBaseOf[b]);
+        stack.forEach((i, rank) => skin.set(i, 0.001 * ((stack.length - 1) / 2 - rank)));
+      }
+    } else if (mechanism && stagedStrip) {
       for (const [i, j] of partners) {
         const lower = zStatBaseOf[i] < zStatBaseOf[j] ? i : j;
         skin.set(lower, (skin.get(lower) ?? 0.001) + 0.001);
@@ -5238,7 +5259,7 @@
       for (let k = 0; k < 3; k++) {
         const nid = nodeIdOf[tid * 3 + k];
         const pv = pos[nid];
-        const gap = mechanism && stagedStrip ? (1-layerOffW)*(skin.get(tid) || 0.001) : 0;
+        const gap = mechanism && stagedStrip ? (1-layerOffW)*(skin.get(tid) ?? 0.001) : 0;
         ptsM[k] = [pv[0], pv[1], pv[2] + cornerZOff(tid, nid) - gap];
       }
       rawMovVerts[tid] = ptsM;
