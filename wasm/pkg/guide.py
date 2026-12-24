@@ -945,6 +945,91 @@ def _decompose_miter_windmill(
     return steps, states
 
 
+def _blintz_tip_step(
+    topo: SheetTopology,
+    before: Sequence[TriangleState],
+    after: Sequence[TriangleState],
+    ids: tuple[int, ...],
+    kind: str,
+    par: int,
+    sign: int,
+    sub: int,
+) -> FoldStep | None:
+    """Find a replay of the tip with exactly the requested landing order."""
+    side = _side_word(kind, sign)
+    line = _line_label(kind, par, sub)
+    for valley in (True, False):
+        if _states_match_by_stack(apply_fold_to_subset(before, ids, kind, par, valley), after):
+            direction = "forward" if valley else "behind"
+            return FoldStep(0, kind, par, sign, valley, False, ids, f"Fold the {side} tip {direction} across {line}.")
+
+    # A reverse preserves the two layers' order. An ordinary swing exchanges
+    # them. The halves share a spine, so only the combined pose is a step.
+    axis = 0 if kind == "H" else 1
+    mid = 2 * (topo.grid_w if kind == "H" else topo.grid_h)
+    for half_sign in (0, -1, 1):
+        reverse = tuple(i for i in ids if not half_sign or (before[i].pos_4x[axis] - mid) * half_sign > 0)
+        outer = set(ids) - set(reverse)
+        if half_sign and len(reverse) != len(outer):
+            continue
+        for z in sorted({before[i].z for i in reverse}):
+            tucked = apply_fold_to_subset(before, reverse, kind, par, True, "inside_reverse", z)
+            if not outer:
+                if _states_match_by_stack(tucked, after) and verify_inside_reverse(topo, before, after, set(ids), z):
+                    desc = f"Open the {side} tip at {line} and push it between the two layers."
+                    return FoldStep(0, kind, par, sign, True, False, ids, desc, "inside_reverse", tuck_after_z=z)
+                continue
+            for valley in (True, False):
+                replay = apply_fold_to_subset(tucked, outer, kind, par, valley)
+                if not _states_match_by_stack(replay, after):
+                    continue
+                half = _side_word("V" if axis == 0 else "H", half_sign)
+                direction = "forward" if valley else "behind"
+                desc = (f"Fold the {side} tip {direction} across {line}. "
+                        f"Tuck its {half} half between the layers and leave the other half outside.")
+                old = extract_mv_assignment(topo, before, extract_folded_edges(topo, before))
+                new = extract_mv_assignment(topo, after, extract_folded_edges(topo, after))
+                segs = _extract_folded_crease_segments(
+                    topo, before, {e: v for e, v in new.items() if old.get(e) != v}, sub, split_overlaps=True,
+                )
+                return FoldStep(0, kind, par, sign, valley, False, ids, desc, "weave_tuck",
+                                compound_params={"split_tip": True}, crease_segments=segs)
+    return None
+
+
+def _split_blintz_tips(
+    topo: SheetTopology,
+    base: list[TriangleState],
+    target: Sequence[TriangleState],
+    lines: Sequence[tuple[str, int, int]],
+    sub: int,
+) -> tuple[list[FoldStep], list[list[TriangleState]]] | None:
+    """Fold independent double-layer tips, including tips with only one half tucked."""
+    steps: list[FoldStep] = []
+    states = [base]
+    for kind, par, sign in lines:
+        before = states[-1]
+        ids = tuple(t.tri_id for t in before if eval_side_4x(kind, par, *t.pos_4x) * sign > 0)
+        if not ids:
+            return None
+        landing = {target[i].pos_4x for i in ids}
+        # Only settle complete stacks. If another tip shares this landing,
+        # replay below cannot match it and the joint collapse is retained.
+        after = [target[i] if target[i].pos_4x in landing else t for i, t in enumerate(before)]
+        if not (check_mesh_isometry(topo, after) and check_non_crossing(topo, after)):
+            return None
+
+        step = _blintz_tip_step(topo, before, after, ids, kind, par, sign, sub)
+        if step is None:
+            return None
+        steps.append(step)
+        states.append(after)
+    if not _states_match_by_stack(states[-1], target):
+        return None
+    states[-1] = list(target)
+    return steps, states[1:]
+
+
 def _decompose_blintz_cross(
     topo: SheetTopology,
     design: PuzzleDesign,
@@ -1175,6 +1260,8 @@ def _decompose_blintz_cross(
         return _search_subset(0, start_state)
 
     box_res = _try_box_sequence(cur_state)
+    if box_res is None and len(diags) == 4:
+        box_res = _split_blintz_tips(topo, cur_state, aligned_state, box_lines, sub)
     if box_res is not None:
         b_steps, b_states = box_res
         steps.extend(b_steps)

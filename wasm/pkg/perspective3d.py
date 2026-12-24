@@ -5253,7 +5253,8 @@ def build_step_3d_scene(
     lifted_pocket_set: Set[int] = set()
     locking_packet = (step.fold_type == "pocket_tuck" and moving_set and hinge is not None
                       and (step.compound_params or {}).get("locking_packet"))
-    if not locking_packet and above_direct and step.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse"):
+    split_tip = step.fold_type == "weave_tuck" and (step.compound_params or {}).get("split_tip")
+    if not locking_packet and not split_tip and above_direct and step.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse"):
         seed_tris = [t for t in above_direct if _z_pre(pre_state[t]) > base_z_floor]
         if not seed_tris:
             seed_tris = list(above_direct)
@@ -5615,7 +5616,11 @@ def build_step_3d_scene(
 
     swing = t
     h_post_eff: Mapping[int, float] = h_post
-    if locking_packet:
+    if split_tip:
+        # Only the triangular cover over the tucked half opens.
+        lifted_pocket_set = above_direct
+        peel_amp = arch_z_scale * sin_t
+    elif locking_packet:
         # Lift the receiving layers together above the packet's entire arc.
         # A local corner peel would leave the far end of this wide strip pinned.
         roof = max(_z_post(post_state[i]) for i in moving_set)
@@ -5665,6 +5670,11 @@ def build_step_3d_scene(
         assert hinge is not None
         ha, hb = hinge
         z3 = _rest_z(zp_val, zq_val)
+        if split_tip:
+            along = abs(px - gw / 2) if step.kind == "H" else abs(py - gh / 2)
+            inward = abs(_project_point_to_line(px, py, ha, hb)[2])
+            free = max(0.0, max_reach - along - inward)
+            return (px, py, z3 + free * peel_amp)
         if locking_packet:
             return (px, py, z3 + peel_amp)
         if peel_amp > 0.0:
@@ -5711,7 +5721,10 @@ def build_step_3d_scene(
     cos_th = math.cos(theta)
     sin_th = math.sin(theta)
     arch_alpha = 1.0
-    if not locking_packet and is_hinged_fold and hinge is not None and lifted_pocket_set and t > 0.68 and sin_th > 1e-6:
+    if split_tip:
+        # The diagonal cover loses one unit of clearance per unit of inward travel.
+        arch_alpha = min(1.0, 1.0 + cos_th)
+    elif not locking_packet and is_hinged_fold and hinge is not None and lifted_pocket_set and t > 0.68 and sin_th > 1e-6:
         ha_l, hb_l = hinge
         stat_c_z: Dict[int, float] = {}
         for ts_s in pre_state:

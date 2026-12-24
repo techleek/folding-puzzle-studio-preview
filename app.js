@@ -5477,6 +5477,7 @@
 
     const lockingPacket = isHingedFold && hinge !== null && movingSet.size > 0 &&
       step.fold_type === "pocket_tuck" && step.compound_params?.locking_packet;
+    const splitTip = isHingedFold && step.fold_type === "weave_tuck" && step.compound_params?.split_tip;
     const swing = lockingPacket ? Math.min(1, t / LOCKING_SWING_END) : t;
     const sinT = Math.sin(Math.PI * swing);
     const sLate = lockingPacket ? smoothRamp(t, 0, LOCKING_SWING_END / 2) : smoothRamp(t, 0.5, 0.88);
@@ -5523,7 +5524,7 @@
     if (!Number.isFinite(baseZFloor)) baseZFloor = 0;
 
     const liftedPocketSet = new Set();
-    if (!lockingPacket && swingsUp && aboveDirect.size > 0 && step && ["weave_tuck", "pocket_tuck", "inside_reverse"].includes(step.fold_type)) {
+    if (!lockingPacket && !splitTip && swingsUp && aboveDirect.size > 0 && step && ["weave_tuck", "pocket_tuck", "inside_reverse"].includes(step.fold_type)) {
       let seedTris = [];
       aboveDirect.forEach((tid) => {
         if (zPreFn(preState[tid]) > baseZFloor) seedTris.push(tid);
@@ -5988,7 +5989,12 @@
     }
 
     let peelAmp = 0.0;
-    if (lockingPacket) {
+    if (splitTip) {
+      // Only the triangular cover over the tucked half opens, in either view.
+      const cover = swingsUp ? aboveDirect : belowDirect;
+      cover.forEach(tid => liftedPocketSet.add(tid));
+      peelAmp = archZScale * sinT;
+    } else if (lockingPacket) {
       // Measure depth in the direction of the swing. Flipping the view
       // must open the same physical layers on the opposite side.
       const roof = movingIds.reduce((z, tid) => Math.max(z, zDir * zPostFn(postState[tid])), -Infinity);
@@ -6041,6 +6047,12 @@
     const evalLiftedPt = (px, py, zpVal, zqVal) => {
       const [ha, hb] = hinge;
       let z3 = restZ(zpVal, zqVal);
+      if (splitTip) {
+        const along = step.kind === "H" ? Math.abs(px - gw / 2) : Math.abs(py - gh / 2);
+        const inward = Math.abs(projectPtToLine2D(px, py, ha, hb)[2]);
+        const free = Math.max(0, maxReach - along - inward);
+        return [px, py, z3 + zDir * free * peelAmp];
+      }
       if (lockingPacket) return [px, py, z3 + zDir * peelAmp];
       if (peelAmp > 0.0) {
         if (liftedAnchorEdge !== null) {
@@ -6099,7 +6111,10 @@
     const sinThH = Math.sin(thetaH);
 
     let archAlpha = 1.0;
-    if (!lockingPacket && isHingedFold && hinge !== null && swingsUp && liftedPocketSet.size > 0 && t > 0.68 && sinThH > 1e-6) {
+    if (splitTip) {
+      // The diagonal cover loses one unit of clearance per unit of inward travel.
+      archAlpha = Math.min(1, 1 + cosThH);
+    } else if (!lockingPacket && isHingedFold && hinge !== null && swingsUp && liftedPocketSet.size > 0 && t > 0.68 && sinThH > 1e-6) {
       const [haL, hbL] = hinge;
       const statCZ = new Float64Array(preState.length).fill(-1.0);
       for (let i = 0; i < preState.length; i++) {
@@ -6289,7 +6304,7 @@
       const tid = tsPre.tri_id;
       const isMov = movingSet.has(tid);
       const isInnerPocket = innerPocketMov.has(tid);
-      let isLifted = (lockingPacket || swingsUp) && (liftedPocketSet.has(tid) || isInnerPocket);
+      let isLifted = (lockingPacket || splitTip || swingsUp) && (liftedPocketSet.has(tid) || isInnerPocket);
       let pocketSide = isLifted ? zDir : 0;
 
       const vPreG = tsPre.verts_2x.map(([vx, vy]) => [gxFn(vx), gyFn(vy)]);
