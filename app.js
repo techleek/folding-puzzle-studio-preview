@@ -15,6 +15,14 @@
     return d && d.guide_states && d.guide_states.length > 0 ? d.guide_states : d ? d.states_by_step : [];
   }
 
+  // These coupled pleats have multiple disconnected solutions in the
+  // intermediate solver. Only show poses verified by the folding guide.
+  function compareCollapsePoses(step) {
+    const params = step?.compound_params;
+    return step?.fold_type === "cp_collapse" && !params?.strip_waypoints &&
+      ["bilateral_double_pleat", "asym_chevron_double"].includes(params?.cp_template);
+  }
+
   function stepVisuals(st) {
     if (st.fold_type === "precrease") {
       return {
@@ -5029,7 +5037,7 @@
     const sheetOffsets = activePanels && sheetWeight && nodePinned.some(Boolean)
       ? zVkMean.map((z, v) => nodePinned[v] ? pos[v][2] : z) : null;
     const mechanism = cache.mechanism;
-    const analytic = stagedStrip || ["waterbomb", "miter_squash", "twist"].includes(step.fold_type);
+    const analytic = stagedStrip || ["swivel", "waterbomb", "miter_squash", "twist"].includes(step.fold_type);
     // Analytic chords replace every free vertex and reset every pin.
     if (!mechanism || !analytic) {
       relaxMcVerticesPbdJS(pos, nodePinned, edgeList, fpList, fpDMax, {
@@ -5151,14 +5159,14 @@
       const twist = step.fold_type === "twist";
       const planned = stagedStrip && step.compound_params.strip_waypoints;
       const separate = Math.max(1-smoothRamp(t, 0, 0.12),
-        swivelSides ? Math.max(0.008 / Math.max(layerStep * Math.max(...hqEff), 0.008), smoothRamp(t, 0.90, 1)) :
+        swivelSides ? Math.max(0.008 / Math.max(layerStep * Math.max(...hqEff), 0.008), smoothRamp(t, 0.42, 0.50)) :
         stagedStrip ? smoothRamp(t, 0.46, 0.50) :
         miter ? smoothRamp(t, 0.60, 0.625) :
         twist ? smoothRamp(t, 0.62, 0.68) : smoothRamp(t, 0.84, 0.94));
       let angle, stage;
       if (planned) {
         const count = planned[movingIds[0]].length + 1;
-        const phase = Math.min(1, t / (swivelSides ? 0.90 : 0.46)) * count;
+        const phase = Math.min(1, t / 0.46) * count;
         stage = Math.min(Math.floor(phase), count - 1);
         const u = phase - stage;
         // Come to rest at the change of hinge and at pocket entry.
@@ -5170,6 +5178,11 @@
       const along = (1 - Math.cos(angle)) / 2;
       const height = (stagedStrip ? -1 : 1) * Math.sin(angle) / 2;
       const settle = smoothRamp(t, 0.6, 0.85);
+      // Break the symmetry at vertical on deep miters before the rigid fit.
+      const deepMiter = miter && movingIds.some(i => preState[i].verts_2x.some(([x,y], k) => {
+        const [a,b] = postState[i].verts_2x[k];
+        return Math.hypot(a-x,b-y) > (d.subgrid || 1) * Math.min(gw,gh);
+      }));
       const delta = mechanism.nodes.map((v, j) => {
         const [x, y] = mechanism.rest[j];
         const {tid, k} = nodesList[v].entries[0];
@@ -5187,6 +5200,7 @@
           }
           const dx = gxFn(a)-sx, dy = gyFn(b)-sy;
           let dz = (twist ? dx : Math.hypot(dx, dy)) * height;
+          if (deepMiter) dz = Math.abs((undersideView ? -dx : dx) + dy) * height;
           if (swivelSides) dz *= (undersideView ? -1 : 1) * (stage ? -swivelSides[Number(dx === 0)] : 1);
           return [sx-x + dx * along, sy-y + dy * along, dz];
         }
@@ -5204,13 +5218,14 @@
       const shifts = planned ? delta : fitPanelMotion(mechanism, delta, side, analytic && !stagedStrip);
       let top = baseHover;
       if (miter) zStatBaseOf.forEach((z, i) => { if (!movingSet.has(i)) top = Math.max(top, z); });
+      // Keep joined hinges within the adjacent layers as the stack opens.
       if (hasBelowBase) top = Math.min(top, baseHover + (2 + 3*smoothRamp(t, 0.5, 0.56))*layerStep);
       const maxChord = 4 * d.subgrid * MC_BELOW_LIFT_MAX_FRAC * Math.max(gw, gh);
       const below = joined && movingIds.reduce((sum, i) => sum + passSide[i], 0) < 0 &&
-        movingIds.every(i => preState[i].verts_2x.every(([x, y], k) => {
+        (deepMiter || movingIds.every(i => preState[i].verts_2x.every(([x, y], k) => {
           const [a, b] = postState[i].verts_2x[k];
           return Math.hypot(a - x, b - y) <= maxChord;
-        }));
+        })));
       if (joined && t <= 0.5) top = Math.min(top, baseHover + (1 + 2*rankMix)*layerStep);
       const receiver = swivelSides && zStatBaseOf.find((z, i) => !movingSet.has(i));
       function sheetZ(v) {
@@ -5220,6 +5235,15 @@
         if (swivelSides) level = receiver;
         return level + separate * (zVkMean[v] - level);
       }
+      // A packet closing entirely underneath must swing away from the
+      // stationary surface, including in the reverse camera.
+      const underPacket = (step.fold_type === "waterbomb" || step.fold_type === "swivel")
+        && hasBelowBase && movingIds.every(i => passSide[i] < 0);
+      // Fit the entire underside arc into the table clearance as one
+      // projection. Clipping vertices individually would bend flat panels.
+      const clearance = MC_BELOW_LIFT_MAX_FRAC * Math.max(gw, gh);
+      const depthScale = underPacket || (deepMiter && hasBelowBase && (below || !joined))
+        ? clearance / Math.max(clearance, ...shifts.map(p => p[2])) : 1;
       const rise = nodePinned.some(Boolean) ? 0 : Math.max(0, ...shifts.map(p => -p[2]));
       nodePinned.forEach((fixed, v) => {
         if (!fixed) return;
@@ -5228,8 +5252,8 @@
       });
       mechanism.nodes.forEach((v, j) => {
         const [x, y] = mechanism.rest[j], [dx, dy, dz] = shifts[j];
-        const direction = below ? -1 : miter && !joined ? passSide[nodesList[v].entries[0].tid] : 1;
-        pos[v] = [x + dx, y + dy, sheetZ(v) + rise + direction*dz];
+        const direction = below || underPacket ? -1 : miter && !joined ? passSide[nodesList[v].entries[0].tid] : 1;
+        pos[v] = [x + dx, y + dy, sheetZ(v) + rise + direction*dz*depthScale];
       });
       layerOffW = separate;
     }
@@ -5614,7 +5638,28 @@
 
       const flatTris = [];
       const flatVTo3d = new Map();
-      const usePostFlat = Boolean(step && step.fold_type === "turn_over" && t >= 0.5);
+      const turning = step && step.fold_type === "turn_over";
+      let nx, ny, rim, lift, travel;
+      if (turning) {
+        // The change of a reflected edge gives the normal to the flip axis.
+        const chords = preState[0].verts_2x.map(([x,y], k) => {
+          const [u,v] = postState[0].verts_2x[k];
+          return [gxFn(x)-gxFn(u), gyFn(y)-gyFn(v)];
+        });
+        nx = 1; ny = 0; rim = Infinity;
+        let length = 0;
+        for (const [x,y] of chords) {
+          const dx = x-chords[0][0], dy = y-chords[0][1];
+          if (Math.hypot(dx,dy) > length) {
+            length = Math.hypot(dx,dy);
+            nx = dx/length; ny = dy/length;
+          }
+        }
+        for (const ts of preState) for (const [x,y] of ts.verts_2x)
+          rim = Math.min(rim, nx*gxFn(x) + ny*gyFn(y));
+        lift = Math.sin(Math.PI*s);
+        travel = (1-Math.cos(Math.PI*s))/2;
+      }
       for (let i = 0; i < preState.length; i++) {
         const tsPre = preState[i];
         const tid = tsPre.tri_id;
@@ -5623,7 +5668,16 @@
         const e2x = vPreG[2][0] - vPreG[0][0], e2y = vPreG[2][1] - vPreG[0][1];
         const pwz = e1x * e2y - e1y * e2x;
         let rFl, zFl, v3;
-        if (step && step.fold_type === "rotate" && rotInfo !== null) {
+        if (turning) {
+          rFl = (1-travel)*hPre[tid] + travel*hPost[tid];
+          const offset = (hPost[tid]-hPre[tid])*hingedLayerStep*lift/2;
+          zFl = BASE_HOVER_3D + rFl*hingedLayerStep;
+          v3 = vPreG.map(([x,y],k) => {
+            const [u,v] = postState[tid].verts_2x[k];
+            return [x+(gxFn(u)-x)*travel+nx*offset, y+(gyFn(v)-y)*travel+ny*offset,
+                    zFl+(nx*x+ny*y-rim)*lift];
+          });
+        } else if (step && step.fold_type === "rotate" && rotInfo !== null) {
           const [phiTotal, cPre, cPost] = rotInfo;
           rFl = (1.0 - s) * hPre[tid] + s * hPost[tid];
           zFl = BASE_HOVER_3D + rFl * hingedLayerStep;
@@ -5637,7 +5691,7 @@
             zFl,
           ]);
         } else {
-          const usePost = usePostFlat || Boolean(step && step.fold_type === "rotate" && t >= 0.5);
+          const usePost = Boolean(step && step.fold_type === "rotate" && t >= 0.5);
           const tsSrc = usePost ? postState[tid] : tsPre;
           rFl = usePost ? hPost[tid] : hPre[tid];
           zFl = BASE_HOVER_3D + rFl * hingedLayerStep;
@@ -5661,8 +5715,8 @@
           borderEdges: edgeFlags[tid],
           drawPass: 1,
           stackRank: rFl,
-          planeNormal: [0.0, 0.0, 1.0],
-          planeOffset: zFl,
+          planeNormal: turning ? null : [0.0, 0.0, 1.0],
+          planeOffset: turning ? null : zFl,
           rigidFaceId: null,
         });
       }
@@ -7589,6 +7643,7 @@
   if (typeof globalThis !== "undefined" && globalThis.__FP_EXPORT_3D__) {
     globalThis.__FP_EXPORT_3D__ = {
       buildStep3DSceneJS,
+      compareCollapsePoses,
       // Test harness only. Both views use the same dense corner numbering.
       matchRigidFaces,
       getRigidFaces(d, si) {
@@ -7918,6 +7973,10 @@
   const btnStepNext = document.getElementById("btn-step-next");
   const rangeSimStep = document.getElementById("range-sim-step");
   const btnView3d = document.getElementById("btn-view-3d");
+  const collapsePoses = document.getElementById("collapse-poses");
+  const collapseBefore = document.getElementById("collapse-before");
+  const collapseAfter = document.getElementById("collapse-after");
+  let afterCollapse = false;
   const sim3dBar = document.getElementById("sim-3d-bar");
   const range3dProgress = document.getElementById("range-3d-progress");
   const lbl3dProgress = document.getElementById("lbl-3d-progress");
@@ -8922,6 +8981,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       state.unfoldedCleanImg = cleanImg;
       state.simStep = 0;
       state.flipBack = false;
+      afterCollapse = false;
       state.userOrbited3d = false;
       updateFlipButtonLabel();
       buildStepList();
@@ -9374,21 +9434,30 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     const imgUnit2xX = srcW / (2 * simW);
     const imgUnit2xY = srcH / (2 * simH);
 
+    const compare = compareCollapsePoses(getGuideSteps(d)[state.simStep]);
+    collapsePoses.hidden = !compare;
+    range3dProgress.hidden = compare;
+    lbl3dProgress.parentElement.hidden = compare;
+    if (compare) {
+      collapseBefore.setAttribute("aria-pressed", String(!afterCollapse));
+      collapseAfter.setAttribute("aria-pressed", String(afterCollapse));
+    }
+    const progress = compare ? Number(afterCollapse) : state.progress3d;
     let scene;
     if (
       _cachedScene3D &&
       _cachedScene3D.d === d &&
       _cachedScene3D.simStep === state.simStep &&
-      _cachedScene3D.progress3d === state.progress3d &&
+      _cachedScene3D.progress3d === progress &&
       _cachedScene3D.flipBack === state.flipBack
     ) {
       scene = _cachedScene3D.scene;
     } else {
-      scene = buildStep3DSceneJS(d, state.simStep, state.progress3d, state.flipBack);
+      scene = buildStep3DSceneJS(d, state.simStep, progress, state.flipBack);
       _cachedScene3D = {
         d,
         simStep: state.simStep,
-        progress3d: state.progress3d,
+        progress3d: progress,
         flipBack: state.flipBack,
         scene,
       };
@@ -9690,7 +9759,8 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     const stepTag = scene.step
       ? `STEP ${scene.step.step_index} (${scene.stepVis.tag})`
       : `SOLVED (${tw}×${th})`;
-    ctx.fillText(`${viewMode} • ${stepTag} • ${Math.round(scene.t * 100)}%`, 20, 26);
+    const pose = compare ? (afterCollapse ? "AFTER" : "BEFORE") : `${Math.round(scene.t * 100)}%`;
+    ctx.fillText(`${viewMode} • ${stepTag} • ${pose}`, 20, 26);
     ctx.restore();
   }
 
@@ -10095,6 +10165,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
   }
 
   function syncStepSelection() {
+    afterCollapse = false;
     rangeSimStep.value = String(state.simStep);
     const items = stepListEl.querySelectorAll(".step-item");
     items.forEach((el, idx) => {
@@ -10284,6 +10355,13 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
       btnView3d.textContent = state.view3d ? "3D View: On" : "3D View";
       simCanvas.classList.toggle("mode-3d", state.view3d);
       if (sim3dBar) sim3dBar.hidden = !state.view3d;
+      renderSimulatorCanvas();
+    });
+  }
+  for (const button of [collapseBefore, collapseAfter]) {
+    button.addEventListener("click", () => {
+      stopPlayback();
+      afterCollapse = button === collapseAfter;
       renderSimulatorCanvas();
     });
   }

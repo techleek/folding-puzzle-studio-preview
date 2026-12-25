@@ -357,6 +357,11 @@
               <div id="sim-3d-bar" class="sim-3d-bar" hidden>
                 <label for="range-3d-progress">Fold Angle: <span id="lbl-3d-progress">38%</span></label>
                 <input id="range-3d-progress" type="range" min="0" max="100" step="2" value="38" />
+                <div id="collapse-poses" hidden role="group" aria-label="Collapse position">
+                  <button id="collapse-before" type="button" class="btn btn-sm">Before</button>
+                  <button id="collapse-after" type="button" class="btn btn-sm">After</button>
+                  <span>Compare the two flat poses. The folds move together.</span>
+                </div>
                 <button id="btn-reset-3d-cam" type="button" class="btn btn-sm">Reset Orbit</button>
                 <span class="sim-3d-hint">Drag canvas to orbit</span>
               </div>

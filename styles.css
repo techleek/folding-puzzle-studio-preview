@@ -666,6 +666,18 @@ input[type="range"] {
   min-width: 110px;
 }
 
+#collapse-poses:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#collapse-poses [aria-pressed="true"] {
+  background: #0f172a;
+  color: white;
+}
+
 .sim-3d-hint {
   font-size: 11px;
   color: #64748b;

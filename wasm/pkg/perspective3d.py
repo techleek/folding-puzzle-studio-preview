@@ -4771,7 +4771,7 @@ def _solve_multi_crease_3d(
     if active_panels and pinned and sheet_weight:
         sheet_offsets = {v: pos[v][2] if v in pinned else z_vk_mean[v] for v in pos}
     mechanism = step_cache["mechanism"]
-    analytic = staged_strip or fold_type in ("waterbomb", "miter_squash", "twist")
+    analytic = staged_strip or fold_type in ("swivel", "waterbomb", "miter_squash", "twist")
     # Analytic chords replace every free vertex and reset every pin.
     if mechanism is None or not analytic:
         _relax_mc_vertices_pbd(
@@ -4894,9 +4894,9 @@ def _solve_multi_crease_3d(
         # Keep a common sheet until the last half-turn reaches the pocket.
         if swivel_sides:
             # Keep a thin ordered stack around the receiving plane while
-            # turning. Expand the display spacing only once the fold is flat.
+            # turning. Restore display spacing as the packet lands.
             separate = max(0.008 / max(layer_step * max(hq_eff.values()), 0.008),
-                           _smooth_ramp(progress_t, 0.90, 1.0))
+                           _smooth_ramp(progress_t, 0.42, 0.50))
             receiver = next(z for i, z in enumerate(z_stat_base_of) if i not in moving_set)
             view = -1 if gx_fn(0) > gx_fn(2) else 1
         elif staged_strip:
@@ -4910,7 +4910,7 @@ def _solve_multi_crease_3d(
         separate = max(1 - _smooth_ramp(progress_t, 0.0, 0.12), separate)
         if planned:
             count = len(next(iter(planned.values()))) + 1
-            phase = min(1.0, progress_t / (0.90 if swivel_sides else 0.46)) * count
+            phase = min(1.0, progress_t / 0.46) * count
             stage = min(int(phase), count - 1)
             u = phase - stage
             # Come to rest at the change of hinge and at pocket entry.
@@ -4921,6 +4921,13 @@ def _solve_multi_crease_3d(
         along = (1 - math.cos(angle)) / 2
         height = (-1 if staged_strip else 1) * math.sin(angle) / 2
         settle = _smooth_ramp(progress_t, 0.6, 0.85)
+        # On deep miters, equal arc heights at the two corners leave
+        # opposite hinge branches indistinguishable near vertical. Seed
+        # the rigid fit with the diagonal component of the chord.
+        deep_miter = miter and any(
+            math.dist(a, b) > sub * min(gw, gh)
+            for i in moving_ids for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
+        )
         delta = []
         for v, (x, y) in zip(mechanism.nodes, mechanism.rest):
             i, k = v_tris[v][0]
@@ -4938,6 +4945,8 @@ def _solve_multi_crease_3d(
                 # Opposing twist arms need opposite heights to select
                 # the same rotation branch on both sides of vertical.
                 dz = (dx if twist else math.hypot(dx, dy)) * height
+                if deep_miter:
+                    dz = abs((-dx if gx_fn(0) > gx_fn(2) else dx) + dy) * height
                 if swivel_sides:
                     dz *= view * (-swivel_sides[int(dx == 0)] if stage else 1)
                 delta.append((sx - x + dx * along, sy - y + dy * along, dz))
@@ -4962,19 +4971,29 @@ def _solve_multi_crease_3d(
             if miter
             else base_hover
         )
+        # Keep joined hinges within the adjacent layers as the stack opens.
         if has_below_base:
             top = min(top, base_hover + (2 + 3 * _smooth_ramp(progress_t, 0.5, 0.56)) * layer_step)
-        # Choose the side once for the entire arc. A deep packet has to
-        # swing above the base to stay inside the table clearance budget.
+        # Deep packets can use the underside arc with projected clearance.
         below = (
             joined
             and sum(pass_side[i] for i in moving_ids) < 0
-            and all(
+            and (deep_miter or all(
                 math.dist(a, b) <= 4 * sub * _MC_BELOW_LIFT_MAX_FRAC * max(gw, gh)
                 for i in moving_ids
                 for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
-            )
+            ))
         )
+        # Choose the swing side for the packet as a whole. An underside
+        # waterbomb must never slice through its stationary receiver.
+        under_packet = (fold_type in ("waterbomb", "swivel") and has_below_base
+                        and all(pass_side[i] < 0 for i in moving_ids))
+        # Apply a single depth projection to the packet, preserving flat
+        # faces while keeping the underside arc within table clearance.
+        depth_scale = 1.0
+        if under_packet or (deep_miter and has_below_base and (below or not joined)):
+            clearance = _MC_BELOW_LIFT_MAX_FRAC * max(gw, gh)
+            depth_scale = clearance / max(clearance, max((p[2] for p in shifts), default=0.0))
         if joined and progress_t <= 0.5:
             top = min(top, base_hover + (1 + 2 * rank_mix) * layer_step)
 
@@ -4992,8 +5011,8 @@ def _solve_multi_crease_3d(
             pos[v][:] = (*v_pre_all[i][k], sheet_z(v))
         for v, (x, y), (dx, dy, dz) in zip(mechanism.nodes, mechanism.rest, shifts):
             i = v_tris[v][0][0]
-            direction = -1 if below else pass_side[i] if miter and not joined else 1
-            pos[v][:] = x + dx, y + dy, sheet_z(v) + rise + direction * dz
+            direction = -1 if below or under_packet else pass_side[i] if miter and not joined else 1
+            pos[v][:] = x + dx, y + dy, sheet_z(v) + rise + direction * dz * depth_scale
         layer_off_w = separate
         if staged_strip:
             skin = dict.fromkeys(moving_ids, 0.001)
@@ -5336,14 +5355,36 @@ def build_step_3d_scene(
 
         flat_tris: List[Tri3D] = []
         flat_v_to_3d: Dict[Tuple[int, int], Vec3] = {}
-        use_post_flat = (step.fold_type == "turn_over") and (t >= 0.5)
+        turning = step.fold_type == "turn_over"
+        if turning:
+            # A reflected edge differs from its original only along the
+            # direction perpendicular to the flip axis. Translation cancels.
+            before = pre_state[0].verts_2x
+            after = post_state[0].verts_2x
+            chords = [(_gx(x) - _gx(u), _gy(y) - _gy(v)) for (x, y), (u, v) in zip(before, after)]
+            dx, dy = max(((x - chords[0][0], y - chords[0][1]) for x, y in chords), key=lambda v: math.hypot(*v))
+            length = math.hypot(dx, dy)
+            nx, ny = (dx / length, dy / length) if length else (1., 0.)
+            rim = min(nx * _gx(x) + ny * _gy(y) for ts in pre_state for x, y in ts.verts_2x)
+            lift = math.sin(math.pi * s)
+            travel = (1 - math.cos(math.pi * s)) / 2
         for ts_pre in pre_state:
             tid = ts_pre.tri_id
             v_pre_g = [(_gx(vx), _gy(vy)) for vx, vy in ts_pre.verts_2x]
             e1x, e1y = v_pre_g[1][0] - v_pre_g[0][0], v_pre_g[1][1] - v_pre_g[0][1]
             e2x, e2y = v_pre_g[2][0] - v_pre_g[0][0], v_pre_g[2][1] - v_pre_g[0][1]
             pwz = e1x * e2y - e1y * e2x
-            if step.fold_type == "rotate" and rot_info is not None:
+            if turning:
+                # Rotate the stack thickness with the paper so the layers
+                # remain distinct even when the packet is vertical.
+                r_fl = (1 - travel) * h_pre[tid] + travel * h_post[tid]
+                offset = (h_post[tid] - h_pre[tid]) * hinged_layer_step * lift / 2
+                z_fl = base_hover + r_fl * hinged_layer_step
+                v3 = [(x + (_gx(u) - x) * travel + nx * offset,
+                       y + (_gy(v) - y) * travel + ny * offset,
+                       z_fl + (nx * x + ny * y - rim) * lift)
+                      for (x, y), (u, v) in zip(v_pre_g, post_state[tid].verts_2x)]
+            elif step.fold_type == "rotate" and rot_info is not None:
                 phi_total, c_pre, c_post = rot_info
                 r_fl = (1.0 - s) * float(h_pre[tid]) + s * float(h_post[tid])
                 z_fl = base_hover + r_fl * hinged_layer_step
@@ -5360,8 +5401,8 @@ def build_step_3d_scene(
                     for px0, py0 in v_pre_g
                 ]
             else:
-                ts_src = post_state[tid] if (use_post_flat or (step.fold_type == "rotate" and t >= 0.5)) else ts_pre
-                r_fl = float(h_post[tid] if (use_post_flat or (step.fold_type == "rotate" and t >= 0.5)) else h_pre[tid])
+                ts_src = post_state[tid] if (step.fold_type == "rotate" and t >= 0.5) else ts_pre
+                r_fl = float(h_post[tid] if (step.fold_type == "rotate" and t >= 0.5) else h_pre[tid])
                 z_fl = base_hover + r_fl * hinged_layer_step
                 v3 = [(_gx(vx), _gy(vy), z_fl) for vx, vy in ts_src.verts_2x]
             for p3 in v3:
@@ -5380,8 +5421,8 @@ def build_step_3d_scene(
                     border_edges=edge_flags[tid],
                     draw_pass=1,
                     stack_rank=float(r_fl),
-                    plane_normal=(0.0, 0.0, 1.0),
-                    plane_offset=z_fl,
+                    plane_normal=None if turning else (0.0, 0.0, 1.0),
+                    plane_offset=None if turning else z_fl,
                     rigid_face_id=None,
                 )
             )
