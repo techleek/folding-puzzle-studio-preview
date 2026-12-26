@@ -12,7 +12,7 @@ interactive simulator can render matching 3D perspective views on `<canvas>`.
 
 from __future__ import annotations
 
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, replace
 import heapq
 import math
@@ -362,6 +362,8 @@ class Step3DScene:
 
 _COARSE_CP_CACHE: "OrderedDict[Any, Optional[Dict[str, Any]]]" = OrderedDict()
 _MAX_COARSE_CP_CACHE = 16
+_CP_POSE_CHAIN_CACHE: "OrderedDict[Any, Optional[Dict[str, Any]]]" = OrderedDict()
+_MAX_CP_POSE_CHAIN_CACHE = 32
 _MC_STEP_CACHE: "OrderedDict[Any, Dict[str, Any]]" = OrderedDict()
 _MAX_MC_STEP_CACHE = 64
 
@@ -773,6 +775,21 @@ def _build_coarse_cp_solution(
             if ek not in crease_phase:
                 crease_phase[ek] = -1.0
 
+        has_deg5 = any(len(elist) >= 5 for elist in v_creases.values())
+        has_cross_base = any(
+            (f_z_post[cf1] - z_base_post) * (f_z_post[cf2] - z_base_post) < 0
+            for cf1, cf2, _ in creases.values()
+        )
+        wrap_phase: Optional[Dict[Tuple[int, int], float]] = None
+        if has_deg5 and has_cross_base:
+            # Close above-base and below-base sub-packets before wrap-around
+            # creases that bridge opposite sides of base_f, preventing one side
+            # from dragging the other through base_f.
+            wrap_phase = {
+                ek: (1.5 if (f_z_post[cf1] - z_base_post) * (f_z_post[cf2] - z_base_post) < 0 else 0.0)
+                for ek, (cf1, cf2, _) in creases.items()
+            }
+
         coarse_tris: List[Tuple[int, int, int, int]] = []
         face_ctris: List[List[int]] = [[] for _ in range(len(faces))]
         for fi, poly in enumerate(polys_idx):
@@ -796,7 +813,7 @@ def _build_coarse_cp_solution(
                     c_edges[ek] = math.hypot(pv[0] - pu[0], pv[1] - pu[1])
                 tri_by_edge[ek].append((ti, u_i, v_i, w_i, fi))
 
-        hinges: List[Tuple[int, int, int, int, int, bool, float]] = []
+        hinge_specs: List[Tuple[int, int, int, int, int, bool, Optional[Tuple[int, int]]]] = []
         for ek, inc in tri_by_edge.items():
             if len(inc) > 2:
                 return None
@@ -810,196 +827,16 @@ def _build_coarse_cp_solution(
                 if ek not in creases:
                     return None
                 pol = creases[ek][2]
-                ph = crease_phase[ek]
+                hinge_ek: Optional[Tuple[int, int]] = ek
             else:
                 pol = 0
-                ph = 0.0
+                hinge_ek = None
                 # Brace internal ear-clipping diagonals so multi-triangle rigid faces cannot bend in half
                 ck = (min(w1, w2), max(w1, w2))
                 if ck not in c_edges:
                     pw1, pw2 = v_list[w1], v_list[w2]
                     c_edges[ck] = math.hypot(pw2[0] - pw1[0], pw2[1] - pw1[1])
-            hinges.append((u1, v1, w1, w2, pol, is_cr, ph))
-
-        base_verts = set(polys_idx[base_f])
-        edge_items = list(c_edges.items())
-        pos = [[v[0], v[1], 0.0] for v in v_list]
-        prev_ang = [0.0] * len(hinges)
-        n_steps = 72
-        keyframes = [[p[:] for p in pos]]
-
-        for step_i in range(1, n_steps + 1):
-            tv = step_i / float(n_steps)
-            n_iters = 35 if step_i >= n_steps - 4 else 22
-            for _ in range(n_iters):
-                for hi, (u_i, v_i, w1, w2, pol, is_cr, ph) in enumerate(hinges):
-                    pu, pv, pw1, pw2 = pos[u_i], pos[v_i], pos[w1], pos[w2]
-                    ex, ey, ez = pv[0] - pu[0], pv[1] - pu[1], pv[2] - pu[2]
-                    elen = math.sqrt(ex * ex + ey * ey + ez * ez)
-                    if elen < 1e-8:
-                        continue
-                    ehx, ehy, ehz = ex / elen, ey / elen, ez / elen
-                    p1x, p1y, p1z = pw1[0] - pu[0], pw1[1] - pu[1], pw1[2] - pu[2]
-                    p2x, p2y, p2z = pw2[0] - pu[0], pw2[1] - pu[1], pw2[2] - pu[2]
-                    n1x = ey * p1z - ez * p1y
-                    n1y = ez * p1x - ex * p1z
-                    n1z = ex * p1y - ey * p1x
-                    n2x = p2y * ez - p2z * ey
-                    n2y = p2z * ex - p2x * ez
-                    n2z = p2x * ey - p2y * ex
-                    l1 = math.sqrt(n1x * n1x + n1y * n1y + n1z * n1z)
-                    l2 = math.sqrt(n2x * n2x + n2y * n2y + n2z * n2z)
-                    if l1 < 1e-8 or l2 < 1e-8:
-                        continue
-                    u1x, u1y, u1z = n1x / l1, n1y / l1, n1z / l1
-                    u2x, u2y, u2z = n2x / l2, n2y / l2, n2z / l2
-                    crx = u1y * u2z - u1z * u2y
-                    cry = u1z * u2x - u1x * u2z
-                    crz = u1x * u2y - u1y * u2x
-                    sin_a = -(crx * ehx + cry * ehy + crz * ehz)
-                    cos_a = max(-1.0, min(1.0, u1x * u2x + u1y * u2y + u1z * u2z))
-                    raw = math.atan2(sin_a, cos_a)
-                    while raw - prev_ang[hi] > math.pi:
-                        raw -= 2.0 * math.pi
-                    while raw - prev_ang[hi] < -math.pi:
-                        raw += 2.0 * math.pi
-                    prev_ang[hi] = raw
-
-                    if pol == 0:
-                        tgt = 0.0
-                    else:
-                        if ph < -0.5:
-                            t0, t1 = 0.0, 0.45
-                        elif ph <= 0.1:
-                            t0, t1 = 0.05, 0.60
-                        elif ph >= 0.9:
-                            t0, t1 = 0.40, 0.88
-                        else:
-                            t0, t1 = 0.05, 0.88
-                        uu = max(0.0, min(1.0, (tv - t0) / (t1 - t0)))
-                        tgt = pol * (0.996 * math.pi) * uu * uu * (3.0 - 2.0 * uu)
-                    err = tgt - raw
-                    if abs(err) < 1e-6:
-                        continue
-                    stiff = 0.30 if is_cr else 0.72
-                    c1, c2 = elen / l1, elen / l2
-                    gw1x, gw1y, gw1z = c1 * u1x, c1 * u1y, c1 * u1z
-                    gw2x, gw2y, gw2z = c2 * u2x, c2 * u2y, c2 * u2z
-                    proj1 = (p1x * ehx + p1y * ehy + p1z * ehz) / elen
-                    proj2 = (p2x * ehx + p2y * ehy + p2z * ehz) / elen
-                    gvx = -proj1 * gw1x - proj2 * gw2x
-                    gvy = -proj1 * gw1y - proj2 * gw2y
-                    gvz = -proj1 * gw1z - proj2 * gw2z
-                    gux = -(1.0 - proj1) * gw1x - (1.0 - proj2) * gw2x
-                    guy = -(1.0 - proj1) * gw1y - (1.0 - proj2) * gw2y
-                    guz = -(1.0 - proj1) * gw1z - (1.0 - proj2) * gw2z
-                    wu = 0.0 if u_i in base_verts else 1.0
-                    wv = 0.0 if v_i in base_verts else 1.0
-                    ww1 = 0.0 if w1 in base_verts else 1.0
-                    ww2 = 0.0 if w2 in base_verts else 1.0
-                    denom = (
-                        wu * (gux * gux + guy * guy + guz * guz)
-                        + wv * (gvx * gvx + gvy * gvy + gvz * gvz)
-                        + ww1 * (gw1x * gw1x + gw1y * gw1y + gw1z * gw1z)
-                        + ww2 * (gw2x * gw2x + gw2y * gw2y + gw2z * gw2z)
-                    )
-                    if denom < 1e-10:
-                        continue
-                    d_ang = max(-0.15, min(0.15, err)) * stiff
-                    lam = d_ang / denom
-                    if wu:
-                        pu[0] += lam * gux
-                        pu[1] += lam * guy
-                        pu[2] += lam * guz
-                    if wv:
-                        pv[0] += lam * gvx
-                        pv[1] += lam * gvy
-                        pv[2] += lam * gvz
-                    if ww1:
-                        pw1[0] += lam * gw1x
-                        pw1[1] += lam * gw1y
-                        pw1[2] += lam * gw1z
-                    if ww2:
-                        pw2[0] += lam * gw2x
-                        pw2[1] += lam * gw2y
-                        pw2[2] += lam * gw2z
-
-                for _ in range(5):
-                    for (a_i, b_i), l0 in edge_items:
-                        pa, pb = pos[a_i], pos[b_i]
-                        dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-                        dl = math.sqrt(dx * dx + dy * dy + dz * dz)
-                        if dl < 1e-9:
-                            continue
-                        wa = 0.0 if a_i in base_verts else 1.0
-                        wb = 0.0 if b_i in base_verts else 1.0
-                        if wa + wb == 0.0:
-                            continue
-                        corr = 0.92 * ((dl - l0) / dl) / (wa + wb)
-                        if wa:
-                            pa[0] += dx * corr
-                            pa[1] += dy * corr
-                            pa[2] += dz * corr
-                        if wb:
-                            pb[0] -= dx * corr
-                            pb[1] -= dy * corr
-                            pb[2] -= dz * corr
-            keyframes.append([p[:] for p in pos])
-
-        # Convergence safety check against exact post_state XY (at s_end onset and step end)
-        for kf_conv in (keyframes[65], keyframes[-1]):
-            max_end_xy = 0.0
-            for fi, poly in enumerate(polys_idx):
-                (a_m, b_m, c_m, d_m), (tx, ty) = f_mot[fi]
-                for vi in poly:
-                    x0, y0 = v_list[vi]
-                    ex = a_m * x0 + b_m * y0 + tx
-                    ey = c_m * x0 + d_m * y0 + ty
-                    p_end = kf_conv[vi]
-                    err_xy = math.hypot(p_end[0] - ex, p_end[1] - ey)
-                    if err_xy > max_end_xy:
-                        max_end_xy = err_xy
-            if max_end_xy > 0.25:
-                return None
-        for kf in keyframes[1:]:
-            for (a_i, b_i), l0 in edge_items:
-                if l0 <= 1e-6:
-                    continue
-                pa, pb = kf[a_i], kf[b_i]
-                dl = math.sqrt((pb[0] - pa[0]) ** 2 + (pb[1] - pa[1]) ** 2 + (pb[2] - pa[2]) ** 2)
-                if dl < 0.87 * l0 or dl > 1.13 * l0:
-                    return None
-        kf_mid = keyframes[n_steps // 2]
-        base_z_mid = sum(kf_mid[vi][2] for vi in polys_idx[base_f]) / len(polys_idx[base_f])
-        for (f1, f2, _) in creases.values():
-            if f1 == base_f or f2 == base_f:
-                other_f = f2 if f1 == base_f else f1
-                poly_o = polys_idx[other_f]
-                cz_mid = sum(kf_mid[vi][2] for vi in poly_o) / len(poly_o)
-                if f_z_post[other_f] < z_base_post and cz_mid >= base_z_mid - 0.002:
-                    return None
-                if f_z_post[other_f] > z_base_post and cz_mid <= base_z_mid + 0.002:
-                    return None
-        # Settled post-hinge XY-overlap Z-side check across all non-base faces
-        base_poly = polys_idx[base_f]
-        for ki_s in (65, n_steps):
-            kf_s = keyframes[ki_s]
-            bz_s = sum(kf_s[vi][2] for vi in base_poly) / len(base_poly)
-            bxs = [kf_s[vi][0] for vi in base_poly]
-            bys = [kf_s[vi][1] for vi in base_poly]
-            bx0, bx1, by0, by1 = min(bxs), max(bxs), min(bys), max(bys)
-            for fi_s, poly_s in enumerate(polys_idx):
-                if fi_s == base_f or f_z_post[fi_s] == z_base_post:
-                    continue
-                fxs = [kf_s[vi][0] for vi in poly_s]
-                fys = [kf_s[vi][1] for vi in poly_s]
-                if max(fxs) <= bx0 + 1e-4 or min(fxs) >= bx1 - 1e-4 or max(fys) <= by0 + 1e-4 or min(fys) >= by1 - 1e-4:
-                    continue
-                cz_s = sum(kf_s[vi][2] for vi in poly_s) / len(poly_s)
-                if f_z_post[fi_s] < z_base_post and cz_s > bz_s + 0.045:
-                    return None
-                if f_z_post[fi_s] > z_base_post and cz_s < bz_s - 0.045:
-                    return None
+            hinge_specs.append((u1, v1, w1, w2, pol, is_cr, hinge_ek))
 
         # Precompute exact barycentric coords of every fine vertex inside its face's coarse tris
         fine_bary: List[List[Tuple[int, int, int, float, float, float]]] = []
@@ -1031,81 +868,285 @@ def _build_coarse_cp_solution(
                 b_tri.append(best)
             fine_bary.append(b_tri)
 
-        # Guard against rigid-face internal-diagonal bending & late s_end snapping distorting fine tris
-        for ki in list(range(6, n_steps, 6)) + [68, 70, n_steps]:
-            kf = keyframes[ki]
-            for tid in range(num_tris):
-                bt = fine_bary[tid]
-                fpts = []
-                for k in range(3):
-                    a_i, b_i, c_i, wa, wb, wc = bt[k]
-                    pa, pb, pc = kf[a_i], kf[b_i], kf[c_i]
-                    fpts.append(
-                        (
-                            wa * pa[0] + wb * pb[0] + wc * pc[0],
-                            wa * pa[1] + wb * pb[1] + wc * pc[1],
-                            wa * pa[2] + wb * pb[2] + wc * pc[2],
-                        )
-                    )
-                vp_tri = v_pre[tid]
-                for k in range(3):
-                    kn = (k + 1) % 3
-                    l0 = math.hypot(vp_tri[kn][0] - vp_tri[k][0], vp_tri[kn][1] - vp_tri[k][1])
-                    if l0 <= 1e-6:
-                        continue
-                    dx = fpts[kn][0] - fpts[k][0]
-                    dy = fpts[kn][1] - fpts[k][1]
-                    dz = fpts[kn][2] - fpts[k][2]
-                    dl = math.sqrt(dx * dx + dy * dy + dz * dz)
-                    if dl < 0.855 * l0 or dl > 1.149 * l0:
-                        return None
-        for t_sample in (0.92, 0.94, 0.96, 0.98):
-            ft = t_sample * n_steps
-            k0 = min(n_steps, max(0, int(math.floor(ft))))
-            k1 = min(n_steps, k0 + 1)
-            al = ft - k0
-            kf0, kf1 = keyframes[k0], keyframes[k1]
-            p_blend = [
-                (
-                    kf0[vi][0] * (1.0 - al) + kf1[vi][0] * al,
-                    kf0[vi][1] * (1.0 - al) + kf1[vi][1] * al,
-                    kf0[vi][2] * (1.0 - al) + kf1[vi][2] * al,
-                )
-                for vi in range(len(v_list))
+        base_verts = set(polys_idx[base_f])
+        edge_items = list(c_edges.items())
+        n_steps = 72
+
+        def _run_continuation(
+            phase_map: Dict[Tuple[int, int], float],
+            fine_lo: float,
+            fine_hi: float,
+        ) -> Optional[List[List[List[float]]]]:
+            hinges: List[Tuple[int, int, int, int, int, bool, float]] = [
+                (u1, v1, w1, w2, pol, is_cr, phase_map[hinge_ek] if hinge_ek is not None else 0.0)
+                for u1, v1, w1, w2, pol, is_cr, hinge_ek in hinge_specs
             ]
-            u_end_s = (t_sample - 0.90) / 0.10
-            s_end_s = u_end_s * u_end_s * (3.0 - 2.0 * u_end_s)
-            for tid in range(num_tris):
-                fi_t = fid[tid]
-                z_tgt = (f_z_post[fi_t] - z_base_post) * 0.012
-                bt = fine_bary[tid]
-                vp_tri = v_pre[tid]
-                vq_tri = v_post[tid]
-                fpts = []
-                for k in range(3):
-                    a_i, b_i, c_i, wa, wb, wc = bt[k]
-                    pa, pb, pc = p_blend[a_i], p_blend[b_i], p_blend[c_i]
-                    bx = wa * pa[0] + wb * pb[0] + wc * pc[0]
-                    by = wa * pa[1] + wb * pb[1] + wc * pc[1]
-                    bz = wa * pa[2] + wb * pb[2] + wc * pc[2]
-                    fpts.append(
-                        (
-                            bx * (1.0 - s_end_s) + vq_tri[k][0] * s_end_s,
-                            by * (1.0 - s_end_s) + vq_tri[k][1] * s_end_s,
-                            bz * (1.0 - s_end_s) + z_tgt * s_end_s,
+            pos = [[v[0], v[1], 0.0] for v in v_list]
+            prev_ang = [0.0] * len(hinges)
+            keyframes = [[p[:] for p in pos]]
+
+            for step_i in range(1, n_steps + 1):
+                tv = step_i / float(n_steps)
+                n_iters = 35 if step_i >= n_steps - 4 else 22
+                for _ in range(n_iters):
+                    for hi, (u_i, v_i, w1, w2, pol, is_cr, ph) in enumerate(hinges):
+                        pu, pv, pw1, pw2 = pos[u_i], pos[v_i], pos[w1], pos[w2]
+                        ex, ey, ez = pv[0] - pu[0], pv[1] - pu[1], pv[2] - pu[2]
+                        elen = math.sqrt(ex * ex + ey * ey + ez * ez)
+                        if elen < 1e-8:
+                            continue
+                        ehx, ehy, ehz = ex / elen, ey / elen, ez / elen
+                        p1x, p1y, p1z = pw1[0] - pu[0], pw1[1] - pu[1], pw1[2] - pu[2]
+                        p2x, p2y, p2z = pw2[0] - pu[0], pw2[1] - pu[1], pw2[2] - pu[2]
+                        n1x = ey * p1z - ez * p1y
+                        n1y = ez * p1x - ex * p1z
+                        n1z = ex * p1y - ey * p1x
+                        n2x = p2y * ez - p2z * ey
+                        n2y = p2z * ex - p2x * ez
+                        n2z = p2x * ey - p2y * ex
+                        l1 = math.sqrt(n1x * n1x + n1y * n1y + n1z * n1z)
+                        l2 = math.sqrt(n2x * n2x + n2y * n2y + n2z * n2z)
+                        if l1 < 1e-8 or l2 < 1e-8:
+                            continue
+                        u1x, u1y, u1z = n1x / l1, n1y / l1, n1z / l1
+                        u2x, u2y, u2z = n2x / l2, n2y / l2, n2z / l2
+                        crx = u1y * u2z - u1z * u2y
+                        cry = u1z * u2x - u1x * u2z
+                        crz = u1x * u2y - u1y * u2x
+                        sin_a = -(crx * ehx + cry * ehy + crz * ehz)
+                        cos_a = max(-1.0, min(1.0, u1x * u2x + u1y * u2y + u1z * u2z))
+                        raw = math.atan2(sin_a, cos_a)
+                        while raw - prev_ang[hi] > math.pi:
+                            raw -= 2.0 * math.pi
+                        while raw - prev_ang[hi] < -math.pi:
+                            raw += 2.0 * math.pi
+                        prev_ang[hi] = raw
+
+                        if pol == 0:
+                            tgt = 0.0
+                        else:
+                            if ph < -0.5:
+                                t0, t1 = 0.0, 0.45
+                            elif ph <= 0.1:
+                                t0, t1 = 0.05, 0.60
+                            elif ph >= 1.4:
+                                t0, t1 = 0.50, 0.82
+                            elif ph >= 0.9:
+                                t0, t1 = 0.40, 0.88
+                            else:
+                                t0, t1 = 0.05, 0.88
+                            uu = max(0.0, min(1.0, (tv - t0) / (t1 - t0)))
+                            tgt = pol * (0.996 * math.pi) * uu * uu * (3.0 - 2.0 * uu)
+                        err = tgt - raw
+                        if abs(err) < 1e-6:
+                            continue
+                        stiff = 0.30 if is_cr else 0.72
+                        c1, c2 = elen / l1, elen / l2
+                        gw1x, gw1y, gw1z = c1 * u1x, c1 * u1y, c1 * u1z
+                        gw2x, gw2y, gw2z = c2 * u2x, c2 * u2y, c2 * u2z
+                        proj1 = (p1x * ehx + p1y * ehy + p1z * ehz) / elen
+                        proj2 = (p2x * ehx + p2y * ehy + p2z * ehz) / elen
+                        gvx = -proj1 * gw1x - proj2 * gw2x
+                        gvy = -proj1 * gw1y - proj2 * gw2y
+                        gvz = -proj1 * gw1z - proj2 * gw2z
+                        gux = -(1.0 - proj1) * gw1x - (1.0 - proj2) * gw2x
+                        guy = -(1.0 - proj1) * gw1y - (1.0 - proj2) * gw2y
+                        guz = -(1.0 - proj1) * gw1z - (1.0 - proj2) * gw2z
+                        wu = 0.0 if u_i in base_verts else 1.0
+                        wv = 0.0 if v_i in base_verts else 1.0
+                        ww1 = 0.0 if w1 in base_verts else 1.0
+                        ww2 = 0.0 if w2 in base_verts else 1.0
+                        denom = (
+                            wu * (gux * gux + guy * guy + guz * guz)
+                            + wv * (gvx * gvx + gvy * gvy + gvz * gvz)
+                            + ww1 * (gw1x * gw1x + gw1y * gw1y + gw1z * gw1z)
+                            + ww2 * (gw2x * gw2x + gw2y * gw2y + gw2z * gw2z)
                         )
-                    )
-                for k in range(3):
-                    kn = (k + 1) % 3
-                    l0 = math.hypot(vp_tri[kn][0] - vp_tri[k][0], vp_tri[kn][1] - vp_tri[k][1])
+                        if denom < 1e-10:
+                            continue
+                        d_ang = max(-0.15, min(0.15, err)) * stiff
+                        lam = d_ang / denom
+                        if wu:
+                            pu[0] += lam * gux
+                            pu[1] += lam * guy
+                            pu[2] += lam * guz
+                        if wv:
+                            pv[0] += lam * gvx
+                            pv[1] += lam * gvy
+                            pv[2] += lam * gvz
+                        if ww1:
+                            pw1[0] += lam * gw1x
+                            pw1[1] += lam * gw1y
+                            pw1[2] += lam * gw1z
+                        if ww2:
+                            pw2[0] += lam * gw2x
+                            pw2[1] += lam * gw2y
+                            pw2[2] += lam * gw2z
+
+                    for _ in range(5):
+                        for (a_i, b_i), l0 in edge_items:
+                            pa, pb = pos[a_i], pos[b_i]
+                            dx, dy, dz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+                            dl = math.sqrt(dx * dx + dy * dy + dz * dz)
+                            if dl < 1e-9:
+                                continue
+                            wa = 0.0 if a_i in base_verts else 1.0
+                            wb = 0.0 if b_i in base_verts else 1.0
+                            if wa + wb == 0.0:
+                                continue
+                            corr = 0.92 * ((dl - l0) / dl) / (wa + wb)
+                            if wa:
+                                pa[0] += dx * corr
+                                pa[1] += dy * corr
+                                pa[2] += dz * corr
+                            if wb:
+                                pb[0] -= dx * corr
+                                pb[1] -= dy * corr
+                                pb[2] -= dz * corr
+                keyframes.append([p[:] for p in pos])
+
+            # Convergence safety check against exact post_state XY (at s_end onset and step end)
+            for kf_conv in (keyframes[65], keyframes[-1]):
+                max_end_xy = 0.0
+                for fi, poly in enumerate(polys_idx):
+                    (a_m, b_m, c_m, d_m), (tx, ty) = f_mot[fi]
+                    for vi in poly:
+                        x0, y0 = v_list[vi]
+                        ex = a_m * x0 + b_m * y0 + tx
+                        ey = c_m * x0 + d_m * y0 + ty
+                        p_end = kf_conv[vi]
+                        err_xy = math.hypot(p_end[0] - ex, p_end[1] - ey)
+                        if err_xy > max_end_xy:
+                            max_end_xy = err_xy
+                if max_end_xy > 0.25:
+                    return None
+            for kf in keyframes[1:]:
+                for (a_i, b_i), l0 in edge_items:
                     if l0 <= 1e-6:
                         continue
-                    dx = fpts[kn][0] - fpts[k][0]
-                    dy = fpts[kn][1] - fpts[k][1]
-                    dz = fpts[kn][2] - fpts[k][2]
-                    dl = math.sqrt(dx * dx + dy * dy + dz * dz)
-                    if dl < 0.855 * l0 or dl > 1.149 * l0:
+                    pa, pb = kf[a_i], kf[b_i]
+                    dl = math.sqrt((pb[0] - pa[0]) ** 2 + (pb[1] - pa[1]) ** 2 + (pb[2] - pa[2]) ** 2)
+                    if dl < 0.87 * l0 or dl > 1.13 * l0:
                         return None
+            kf_mid = keyframes[n_steps // 2]
+            base_z_mid = sum(kf_mid[vi][2] for vi in polys_idx[base_f]) / len(polys_idx[base_f])
+            for (f1, f2, _) in creases.values():
+                if f1 == base_f or f2 == base_f:
+                    other_f = f2 if f1 == base_f else f1
+                    poly_o = polys_idx[other_f]
+                    cz_mid = sum(kf_mid[vi][2] for vi in poly_o) / len(poly_o)
+                    if f_z_post[other_f] < z_base_post and cz_mid >= base_z_mid - 0.002:
+                        return None
+                    if f_z_post[other_f] > z_base_post and cz_mid <= base_z_mid + 0.002:
+                        return None
+            # Settled post-hinge XY-overlap Z-side check across all non-base faces
+            base_poly = polys_idx[base_f]
+            for ki_s in (65, n_steps):
+                kf_s = keyframes[ki_s]
+                bz_s = sum(kf_s[vi][2] for vi in base_poly) / len(base_poly)
+                bxs = [kf_s[vi][0] for vi in base_poly]
+                bys = [kf_s[vi][1] for vi in base_poly]
+                bx0, bx1, by0, by1 = min(bxs), max(bxs), min(bys), max(bys)
+                for fi_s, poly_s in enumerate(polys_idx):
+                    if fi_s == base_f or f_z_post[fi_s] == z_base_post:
+                        continue
+                    fxs = [kf_s[vi][0] for vi in poly_s]
+                    fys = [kf_s[vi][1] for vi in poly_s]
+                    if max(fxs) <= bx0 + 1e-4 or min(fxs) >= bx1 - 1e-4 or max(fys) <= by0 + 1e-4 or min(fys) >= by1 - 1e-4:
+                        continue
+                    cz_s = sum(kf_s[vi][2] for vi in poly_s) / len(poly_s)
+                    if f_z_post[fi_s] < z_base_post and cz_s > bz_s + 0.045:
+                        return None
+                    if f_z_post[fi_s] > z_base_post and cz_s < bz_s - 0.045:
+                        return None
+
+            # Guard against rigid-face internal-diagonal bending & late s_end snapping distorting fine tris
+            for ki in list(range(6, n_steps, 6)) + [68, 70, n_steps]:
+                kf = keyframes[ki]
+                for tid in range(num_tris):
+                    bt = fine_bary[tid]
+                    fpts = []
+                    for k in range(3):
+                        a_i, b_i, c_i, wa, wb, wc = bt[k]
+                        pa, pb, pc = kf[a_i], kf[b_i], kf[c_i]
+                        fpts.append(
+                            (
+                                wa * pa[0] + wb * pb[0] + wc * pc[0],
+                                wa * pa[1] + wb * pb[1] + wc * pc[1],
+                                wa * pa[2] + wb * pb[2] + wc * pc[2],
+                            )
+                        )
+                    vp_tri = v_pre[tid]
+                    for k in range(3):
+                        kn = (k + 1) % 3
+                        l0 = math.hypot(vp_tri[kn][0] - vp_tri[k][0], vp_tri[kn][1] - vp_tri[k][1])
+                        if l0 <= 1e-6:
+                            continue
+                        dx = fpts[kn][0] - fpts[k][0]
+                        dy = fpts[kn][1] - fpts[k][1]
+                        dz = fpts[kn][2] - fpts[k][2]
+                        dl = math.sqrt(dx * dx + dy * dy + dz * dz)
+                        if dl < fine_lo * l0 or dl > fine_hi * l0:
+                            return None
+            for t_sample in (0.92, 0.94, 0.96, 0.98):
+                ft = t_sample * n_steps
+                k0 = min(n_steps, max(0, int(math.floor(ft))))
+                k1 = min(n_steps, k0 + 1)
+                al = ft - k0
+                kf0, kf1 = keyframes[k0], keyframes[k1]
+                p_blend = [
+                    (
+                        kf0[vi][0] * (1.0 - al) + kf1[vi][0] * al,
+                        kf0[vi][1] * (1.0 - al) + kf1[vi][1] * al,
+                        kf0[vi][2] * (1.0 - al) + kf1[vi][2] * al,
+                    )
+                    for vi in range(len(v_list))
+                ]
+                u_end_s = (t_sample - 0.90) / 0.10
+                s_end_s = u_end_s * u_end_s * (3.0 - 2.0 * u_end_s)
+                for tid in range(num_tris):
+                    fi_t = fid[tid]
+                    z_tgt = (f_z_post[fi_t] - z_base_post) * 0.012
+                    bt = fine_bary[tid]
+                    vp_tri = v_pre[tid]
+                    vq_tri = v_post[tid]
+                    fpts = []
+                    for k in range(3):
+                        a_i, b_i, c_i, wa, wb, wc = bt[k]
+                        pa, pb, pc = p_blend[a_i], p_blend[b_i], p_blend[c_i]
+                        bx = wa * pa[0] + wb * pb[0] + wc * pc[0]
+                        by = wa * pa[1] + wb * pb[1] + wc * pc[1]
+                        bz = wa * pa[2] + wb * pb[2] + wc * pc[2]
+                        fpts.append(
+                            (
+                                bx * (1.0 - s_end_s) + vq_tri[k][0] * s_end_s,
+                                by * (1.0 - s_end_s) + vq_tri[k][1] * s_end_s,
+                                bz * (1.0 - s_end_s) + z_tgt * s_end_s,
+                            )
+                        )
+                    for k in range(3):
+                        kn = (k + 1) % 3
+                        l0 = math.hypot(vp_tri[kn][0] - vp_tri[k][0], vp_tri[kn][1] - vp_tri[k][1])
+                        if l0 <= 1e-6:
+                            continue
+                        dx = fpts[kn][0] - fpts[k][0]
+                        dy = fpts[kn][1] - fpts[k][1]
+                        dz = fpts[kn][2] - fpts[k][2]
+                        dl = math.sqrt(dx * dx + dy * dy + dz * dz)
+                        if dl < fine_lo * l0 or dl > fine_hi * l0:
+                            return None
+            return keyframes
+
+        keyframes: Optional[List[List[List[float]]]] = None
+        wrap_last = False
+        if wrap_phase is not None:
+            keyframes = _run_continuation(wrap_phase, 0.968, 1.032)
+            if keyframes is not None:
+                wrap_last = True
+        if keyframes is None:
+            keyframes = _run_continuation(crease_phase, 0.855, 1.149)
+        if keyframes is None:
+            return None
 
         coarse_creases = [
             (va, vb, f1, f2, "V" if pol > 0 else "M")
@@ -1128,6 +1169,7 @@ def _build_coarse_cp_solution(
             "v_pre": v_pre,
             "v_post": v_post,
             "coarse_creases": coarse_creases,
+            "wrap_last": wrap_last,
         }
 
     sol = _compute()
@@ -1250,7 +1292,8 @@ def _eval_coarse_cp_3d(
     s_end = u_end * u_end * (3.0 - 2.0 * u_end)
     u_sep = max(0.0, min(1.0, (t - 0.45) / 0.35))
     sep_ramp = u_sep * u_sep * (3.0 - 2.0 * u_sep)
-    d_sep = 0.012 * sep_ramp
+    d_sep_max = layer_step if sol.get("wrap_last") else 0.012
+    d_sep = d_sep_max * sep_ramp
 
     f_off: List[Vec3] = []
     for fi in range(len(faces)):
@@ -1297,7 +1340,7 @@ def _eval_coarse_cp_3d(
                 vx0, vy0 = v_list[vi]
                 x = x * (1.0 - s_end) + (ma * vx0 + mb * vy0 + tx) * s_end
                 y = y * (1.0 - s_end) + (mc * vx0 + md * vy0 + ty) * s_end
-                z = z * (1.0 - s_end) + ((f_z_post[fi] - z_base_post) * 0.012) * s_end
+                z = z * (1.0 - s_end) + ((f_z_post[fi] - z_base_post) * d_sep_max) * s_end
             cpts.append((x, y, z + hover_lift))
         coarse_face_tris.append((fi, cpts[0], cpts[1], cpts[2]))
 
@@ -1349,6 +1392,988 @@ def _eval_coarse_cp_3d(
         coarse_face_tris=coarse_face_tris,
         coarse_creases_3d=creases_3d,
     )
+
+
+def _cp_pose_clip_tri_2d(
+    ta: Tuple[Vec2, Vec2, Vec2], tb: Tuple[Vec2, Vec2, Vec2]
+) -> List[Vec2]:
+    """Clip 2D triangle `ta` against 2D triangle `tb` via Sutherland-Hodgman."""
+    bx0, by0 = tb[0]
+    bx1, by1 = tb[1]
+    bx2, by2 = tb[2]
+    area2 = (bx1 - bx0) * (by2 - by0) - (by1 - by0) * (bx2 - bx0)
+    if abs(area2) < 1e-12:
+        return []
+    clip = tb if area2 > 0.0 else (tb[0], tb[2], tb[1])
+    poly: List[Vec2] = [ta[0], ta[1], ta[2]]
+    for k in range(3):
+        ax, ay = clip[k]
+        bx, by = clip[(k + 1) % 3]
+        ex, ey = bx - ax, by - ay
+        out: List[Vec2] = []
+        if not poly:
+            return []
+        prev = poly[-1]
+        prev_in = ex * (prev[1] - ay) - ey * (prev[0] - ax) >= -1e-9
+        for cur in poly:
+            cur_in = ex * (cur[1] - ay) - ey * (cur[0] - ax) >= -1e-9
+            if cur_in != prev_in:
+                d_prev = ex * (prev[1] - ay) - ey * (prev[0] - ax)
+                d_cur = ex * (cur[1] - ay) - ey * (cur[0] - ax)
+                denom = d_prev - d_cur
+                if abs(denom) > 1e-15:
+                    s = d_prev / denom
+                    out.append((prev[0] + s * (cur[0] - prev[0]), prev[1] + s * (cur[1] - prev[1])))
+            if cur_in:
+                out.append(cur)
+            prev, prev_in = cur, cur_in
+        poly = out
+    return poly
+
+
+def _cp_pose_tri_z_at_xy(
+    t3: Tuple[Vec3, Vec3, Vec3], px: float, py: float
+) -> Optional[float]:
+    """Evaluate plane Z of 3D triangle `t3` at 2D point `(px, py)`."""
+    x0, y0, z0 = t3[0]
+    x1, y1, z1 = t3[1]
+    x2, y2, z2 = t3[2]
+    d = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if abs(d) < 1e-12:
+        return None
+    u = ((px - x0) * (y2 - y0) - (py - y0) * (x2 - x0)) / d
+    v = ((x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)) / d
+    return z0 + u * (z1 - z0) + v * (z2 - z0)
+
+
+def _cp_pose_fit_tri_2d(
+    v0: Tuple[Vec2, Vec2, Vec2], v1: Tuple[Vec2, Vec2, Vec2]
+) -> Tuple[Any, ...]:
+    """Decompose exact 2D triangle motion `v0 -> v1` into STAT / TRANS / ROT / REFL."""
+    if all(abs(a[0] - b[0]) < 1e-9 and abs(a[1] - b[1]) < 1e-9 for a, b in zip(v0, v1)):
+        return ("STAT", v0)
+    x0, y0 = v0[0]
+    e1x, e1y = v0[1][0] - x0, v0[1][1] - y0
+    e2x, e2y = v0[2][0] - x0, v0[2][1] - y0
+    det0 = e1x * e2y - e1y * e2x
+    if abs(det0) < 1e-12:
+        return ("LIN", v0, v1)
+    u0, w0 = v1[0]
+    f1x, f1y = v1[1][0] - u0, v1[1][1] - w0
+    f2x, f2y = v1[2][0] - u0, v1[2][1] - w0
+    inv = 1.0 / det0
+    a00 = (f1x * e2y - f2x * e1y) * inv
+    a01 = (-f1x * e2x + f2x * e1x) * inv
+    a10 = (f1y * e2y - f2y * e1y) * inv
+    a11 = (-f1y * e2x + f2y * e1x) * inv
+    bx = u0 - (a00 * x0 + a01 * y0)
+    by = w0 - (a10 * x0 + a11 * y0)
+    if abs(a00 - 1.0) < 1e-5 and abs(a11 - 1.0) < 1e-5 and abs(a01) < 1e-5 and abs(a10) < 1e-5:
+        return ("TRANS", v0, (bx, by))
+    det_a = a00 * a11 - a01 * a10
+    if det_a > 0.0:
+        phi = math.atan2(0.0 if abs(a10) < 1e-12 else a10, a00)
+        if abs(phi + math.pi) < 1e-6:
+            phi = math.pi
+        m00, m01 = 1.0 - a00, -a01
+        m10, m11 = -a10, 1.0 - a11
+        dm = m00 * m11 - m01 * m10
+        if abs(dm) < 1e-12:
+            return ("LIN", v0, v1)
+        cx = (m11 * bx - m01 * by) / dm
+        cy = (-m10 * bx + m00 * by) / dm
+        rel = ((v0[0][0] - cx, v0[0][1] - cy), (v0[1][0] - cx, v0[1][1] - cy), (v0[2][0] - cx, v0[2][1] - cy))
+        return ("ROT", cx, cy, phi, rel)
+    c0x, c0y = 1.0 - a00, -a10
+    c1x, c1y = -a01, 1.0 - a11
+    if c0x * c0x + c0y * c0y >= c1x * c1x + c1y * c1y:
+        nx, ny = c0x, c0y
+    else:
+        nx, ny = c1x, c1y
+    nm = math.hypot(nx, ny)
+    if nm < 1e-12:
+        return ("LIN", v0, v1)
+    nx, ny = nx / nm, ny / nm
+    if nx < -1e-9 or (abs(nx) <= 1e-9 and ny < 0.0):
+        nx, ny = -nx, -ny
+    tx, ty = -ny, nx
+    d0 = 0.5 * ((x0 + u0) * nx + (y0 + w0) * ny)
+    b_par = (u0 - x0) * tx + (w0 - y0) * ty
+    sds = (
+        v0[0][0] * nx + v0[0][1] * ny - d0,
+        v0[1][0] * nx + v0[1][1] * ny - d0,
+        v0[2][0] * nx + v0[2][1] * ny - d0,
+    )
+    pars = (
+        (v0[0][0] - sds[0] * nx, v0[0][1] - sds[0] * ny),
+        (v0[1][0] - sds[1] * nx, v0[1][1] - sds[1] * ny),
+        (v0[2][0] - sds[2] * nx, v0[2][1] - sds[2] * ny),
+    )
+    sd_sign = 1.0 if (sds[0] + sds[1] + sds[2]) >= -1e-12 else -1.0
+    return ("REFL", nx, ny, tx, ty, b_par, pars, sds, sd_sign)
+
+
+def _cp_pose_eval_tri_xy_dpos(
+    m: Tuple[Any, ...], ang: float, al: float, z_scale: float
+) -> Tuple[Tuple[Vec2, Vec2, Vec2], Tuple[float, float, float]]:
+    """Evaluate 2D vertices and `sin(ang)`-normalized positive Z arch `d_pos` for a triangle motion."""
+    kind = m[0]
+    if kind == "STAT":
+        return m[1], (0.0, 0.0, 0.0)
+    if kind == "ARC":
+        v0, dv, hl = m[1], m[2], m[3]
+        xy = (
+            (v0[0][0] + al * dv[0][0], v0[0][1] + al * dv[0][1]),
+            (v0[1][0] + al * dv[1][0], v0[1][1] + al * dv[1][1]),
+            (v0[2][0] + al * dv[2][0], v0[2][1] + al * dv[2][1]),
+        )
+        return xy, hl
+    if kind == "TRANS":
+        v0, (bx, by) = m[1], m[2]
+        xy = (
+            (v0[0][0] + al * bx, v0[0][1] + al * by),
+            (v0[1][0] + al * bx, v0[1][1] + al * by),
+            (v0[2][0] + al * bx, v0[2][1] + al * by),
+        )
+        return xy, (0.0, 0.0, 0.0)
+    if kind == "ROT":
+        _, cx, cy, phi, rel = m
+        a = phi * (ang / math.pi)
+        ca, sa = math.cos(a), math.sin(a)
+        xy = (
+            (cx + ca * rel[0][0] - sa * rel[0][1], cy + sa * rel[0][0] + ca * rel[0][1]),
+            (cx + ca * rel[1][0] - sa * rel[1][1], cy + sa * rel[1][0] + ca * rel[1][1]),
+            (cx + ca * rel[2][0] - sa * rel[2][1], cy + sa * rel[2][0] + ca * rel[2][1]),
+        )
+        return xy, (0.0, 0.0, 0.0)
+    if kind == "REFL":
+        _, nx, ny, tx, ty, b_par, pars, sds, sd_sign = m
+        ca = math.cos(ang)
+        g = al * b_par
+        xy = (
+            (pars[0][0] + g * tx + sds[0] * ca * nx, pars[0][1] + g * ty + sds[0] * ca * ny),
+            (pars[1][0] + g * tx + sds[1] * ca * nx, pars[1][1] + g * ty + sds[1] * ca * ny),
+            (pars[2][0] + g * tx + sds[2] * ca * nx, pars[2][1] + g * ty + sds[2] * ca * ny),
+        )
+        c = z_scale * sd_sign
+        return xy, (c * sds[0], c * sds[1], c * sds[2])
+    _, v0, v1 = m
+    xy = (
+        (v0[0][0] + al * (v1[0][0] - v0[0][0]), v0[0][1] + al * (v1[0][1] - v0[0][1])),
+        (v0[1][0] + al * (v1[1][0] - v0[1][0]), v0[1][1] + al * (v1[1][1] - v0[1][1])),
+        (v0[2][0] + al * (v1[2][0] - v0[2][0]), v0[2][1] + al * (v1[2][1] - v0[2][1])),
+    )
+    return xy, (0.0, 0.0, 0.0)
+
+
+def _build_cp_pose_chain_solution(
+    design: PuzzleDesign,
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    moving_ids: Sequence[int],
+    step: FoldStep,
+) -> Optional[Dict[str, Any]]:
+    """Build a cached pose-chain + rigid-bridge + XY-overlap DAG plan for coupled CP collapses."""
+    cp = step.compound_params or {}
+    cp_tmpl = cp.get("cp_template")
+    if (
+        step.fold_type != "cp_collapse"
+        or (cp_tmpl is not None and cp_tmpl not in ("bilateral_double_pleat", "asym_chevron_double"))
+        or cp.get("use_cp_pockets")
+        or cp.get("strip_waypoints")
+        or not moving_ids
+        or len(moving_ids) > 256
+        or all(ts.z == 0 for ts in pre_state)
+    ):
+        return None
+
+    gw = design.grid_w
+    gh = design.grid_h
+    sub = max(1, design.subgrid)
+    moving_tup = tuple(moving_ids)
+    cache_key = (
+        gw,
+        gh,
+        sub,
+        moving_tup,
+        tuple((ts.z, ts.nz, ts.verts_2x) for ts in pre_state),
+        tuple((ts.z, ts.nz, ts.verts_2x) for ts in post_state),
+    )
+    if cache_key in _CP_POSE_CHAIN_CACHE:
+        _CP_POSE_CHAIN_CACHE.move_to_end(cache_key)
+        return _CP_POSE_CHAIN_CACHE[cache_key]
+
+    def _compute() -> Optional[Dict[str, Any]]:
+        index: Dict[Tuple[Tuple[int, int], Tuple[int, int]], int] = {}
+        edges: Set[Tuple[int, int]] = set()
+        opposite: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+        for i in moving_tup:
+            tri = [
+                index.setdefault(pair, len(index))
+                for pair in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
+            ]
+            nz_prod = pre_state[i].nz * post_state[i].nz
+            for k, v in enumerate(tri):
+                a_e, b_e = tri[k - 1], tri[k - 2]
+                edge = (a_e, b_e) if a_e < b_e else (b_e, a_e)
+                edges.add(edge)
+                opposite[edge].append((v, nz_prod))
+        for group in opposite.values():
+            for a_v, sign in group:
+                for b_v, other in group:
+                    if a_v < b_v and sign == other:
+                        edges.add((a_v, b_v))
+        if not index:
+            return None
+        start_pts: List[Tuple[int, int]] = [pair[0] for pair in index]
+        end_pts: List[Tuple[int, int]] = [pair[1] for pair in index]
+        n_v = len(start_pts)
+        edges_list = sorted(edges)
+        links: List[List[int]] = [[] for _ in range(n_v)]
+        for a_v, b_v in edges_list:
+            links[a_v].append(b_v)
+            links[b_v].append(a_v)
+
+        def _sq(a_p: Tuple[int, int], b_p: Tuple[int, int]) -> int:
+            dx_s = a_p[0] - b_p[0]
+            dy_s = a_p[1] - b_p[1]
+            return dx_s * dx_s + dy_s * dy_s
+
+        known: Set[int] = {v for v in range(n_v) if start_pts[v] == end_pts[v]}
+        if not known:
+            return None
+        todo: List[int] = [v for v in range(n_v) if v not in known]
+        poses: List[List[Tuple[int, int]]] = [list(start_pts)]
+        while todo:
+            best_v = todo[0]
+            best_cnt = -1
+            for cand_v in todo:
+                cnt = sum(1 for j in links[cand_v] if j in known)
+                if cnt > best_cnt:
+                    best_cnt = cnt
+                    best_v = cand_v
+            refs = [j for j in links[best_v] if j in known]
+            if len(refs) < 2:
+                return None
+            u_ref = refs[0]
+            dx_r = start_pts[best_v][0] - start_pts[u_ref][0]
+            dy_r = start_pts[best_v][1] - start_pts[u_ref][1]
+            offsets = sorted({
+                (sx * ox, sy * oy)
+                for ox, oy in ((dx_r, dy_r), (dy_r, dx_r))
+                for sx in (-1, 1)
+                for sy in (-1, 1)
+            })
+            ref_d2 = [_sq(start_pts[best_v], start_pts[j]) for j in refs]
+            frontier: List[List[Tuple[int, int]]] = []
+            for pose in poses:
+                ux, uy = pose[u_ref]
+                for ox, oy in offsets:
+                    pt = (ux + ox, uy + oy)
+                    ok = True
+                    for r_idx, j_ref in enumerate(refs):
+                        if _sq(pt, pose[j_ref]) != ref_d2[r_idx]:
+                            ok = False
+                            break
+                    if ok:
+                        cand = pose.copy()
+                        cand[best_v] = pt
+                        frontier.append(cand)
+                        if len(frontier) > 512:
+                            return None
+            poses = frontier
+            known.add(best_v)
+            todo.remove(best_v)
+
+        if len(poses) > 128:
+            return None
+        si = -1
+        ei = -1
+        for p_idx, pose in enumerate(poses):
+            if si < 0 and pose == start_pts:
+                si = p_idx
+            if ei < 0 and pose == end_pts:
+                ei = p_idx
+        if si < 0 or ei < 0:
+            return None
+
+        def _compat_violations(pa: List[Tuple[int, int]], pb: List[Tuple[int, int]]) -> int:
+            dx_d = [pa[k][0] - pb[k][0] for k in range(n_v)]
+            dy_d = [pa[k][1] - pb[k][1] for k in range(n_v)]
+            bad = 0
+            for i_e, j_e in edges_list:
+                x_e, y_e = dx_d[i_e], dy_d[i_e]
+                u_e, v_e = dx_d[j_e], dy_d[j_e]
+                if x_e * v_e != y_e * u_e or x_e * u_e + y_e * v_e < 0:
+                    bad += 1
+            return bad
+
+        n_poses = len(poses)
+        adj: List[List[int]] = [[] for _ in range(n_poses)]
+        for i_p in range(n_poses):
+            for j_p in range(i_p + 1, n_poses):
+                if _compat_violations(poses[i_p], poses[j_p]) == 0:
+                    adj[i_p].append(j_p)
+                    adj[j_p].append(i_p)
+
+        def _bfs(root: int) -> Tuple[Dict[int, int], Dict[int, int]]:
+            parent: Dict[int, int] = {root: -1}
+            dist: Dict[int, int] = {root: 0}
+            q: deque[int] = deque([root])
+            while q:
+                cur = q.popleft()
+                for nb in adj[cur]:
+                    if nb not in parent:
+                        parent[nb] = cur
+                        dist[nb] = dist[cur] + 1
+                        q.append(nb)
+            return parent, dist
+
+        p0, d0 = _bfs(si)
+        if ei in p0:
+            # Single connected rigid half-turn component; leave to existing solver.
+            return None
+        p1, d1 = _bfs(ei)
+        best_bridge: Optional[Tuple[Tuple[int, int, int, int, int], int, int]] = None
+        for a_p in sorted(p0):
+            for b_p in sorted(p1):
+                vbad = _compat_violations(poses[a_p], poses[b_p])
+                chord_d2 = sum(_sq(poses[a_p][k], poses[b_p][k]) for k in range(n_v))
+                key_b = (vbad, d0[a_p] + d1[b_p], chord_d2, a_p, b_p)
+                if best_bridge is None or key_b < best_bridge[0]:
+                    best_bridge = (key_b, a_p, b_p)
+        if best_bridge is None:
+            return None
+        _, a_br, b_br = best_bridge
+        path0: List[int] = []
+        cur = a_br
+        while cur != -1:
+            path0.append(cur)
+            cur = p0[cur]
+        path0.reverse()
+        path1: List[int] = []
+        cur = b_br
+        while cur != -1:
+            path1.append(cur)
+            cur = p1[cur]
+        chain = path0 + path1
+        is_compat = [True] * (len(path0) - 1) + [False] + [True] * (len(path1) - 1)
+
+        scale = 1.0 / (2.0 * sub)
+        n_tris = len(pre_state)
+        moving_set = set(moving_tup)
+        z_pre = [ts.z for ts in pre_state]
+        z_post = [ts.z for ts in post_state]
+        max_z_pre = max(z_pre)
+        max_z = max(z_post)
+        min_z_post = min(z_post)
+        ls_mono = min(0.012, 0.12 / max(1, max_z))
+        z_scale = 0.80
+        stat_zs = sorted({z_post[i] for i in range(n_tris) if i not in moving_set})
+        stat_ref = stat_zs[0] if stat_zs else min_z_post
+
+        pose_tri_v: List[List[Tuple[Vec2, Vec2, Vec2]]] = []
+        for pidx in chain:
+            pose = poses[pidx]
+            tv: List[Tuple[Vec2, Vec2, Vec2]] = []
+            for i in range(n_tris):
+                if i in moving_set:
+                    p_a = pose[index[(pre_state[i].verts_2x[0], post_state[i].verts_2x[0])]]
+                    p_b = pose[index[(pre_state[i].verts_2x[1], post_state[i].verts_2x[1])]]
+                    p_c = pose[index[(pre_state[i].verts_2x[2], post_state[i].verts_2x[2])]]
+                    tv.append(((p_a[0] * scale, p_a[1] * scale), (p_b[0] * scale, p_b[1] * scale), (p_c[0] * scale, p_c[1] * scale)))
+                else:
+                    vp = pre_state[i].verts_2x
+                    tv.append(((vp[0][0] * scale, vp[0][1] * scale), (vp[1][0] * scale, vp[1][1] * scale), (vp[2][0] * scale, vp[2][1] * scale)))
+            pose_tri_v.append(tv)
+
+        n_stages = len(chain) - 1
+        weights = [1.0 if c else 1.5 for c in is_compat]
+        tot_w = sum(weights)
+        t_land = 0.82
+        intervals: List[Tuple[float, float]] = []
+        acc = 0.0
+        for w in weights:
+            t0_s = t_land * (acc / tot_w)
+            acc += w
+            t1_s = t_land * (acc / tot_w)
+            intervals.append((t0_s, t1_s))
+
+        all_motions: List[List[Tuple[Any, ...]]] = []
+        for st in range(n_stages):
+            compat = is_compat[st]
+            v_a = pose_tri_v[st]
+            v_b = pose_tri_v[st + 1]
+            motions: List[Tuple[Any, ...]] = []
+            for i in range(n_tris):
+                if i not in moving_set:
+                    motions.append(("STAT", v_a[i]))
+                elif compat:
+                    if all(abs(p[0] - q[0]) < 1e-9 and abs(p[1] - q[1]) < 1e-9 for p, q in zip(v_a[i], v_b[i])):
+                        motions.append(("STAT", v_a[i]))
+                    else:
+                        dv = (
+                            (v_b[i][0][0] - v_a[i][0][0], v_b[i][0][1] - v_a[i][0][1]),
+                            (v_b[i][1][0] - v_a[i][1][0], v_b[i][1][1] - v_a[i][1][1]),
+                            (v_b[i][2][0] - v_a[i][2][0], v_b[i][2][1] - v_a[i][2][1]),
+                        )
+                        hl = (
+                            0.5 * math.hypot(dv[0][0], dv[0][1]),
+                            0.5 * math.hypot(dv[1][0], dv[1][1]),
+                            0.5 * math.hypot(dv[2][0], dv[2][1]),
+                        )
+                        motions.append(("ARC", v_a[i], dv, hl))
+                else:
+                    motions.append(_cp_pose_fit_tri_2d(v_a[i], v_b[i]))
+            all_motions.append(motions)
+
+        first_mov = [n_stages] * n_tris
+        for i in range(n_tris):
+            for st in range(n_stages):
+                if all_motions[st][i][0] != "STAT":
+                    first_mov[i] = st
+                    break
+
+        pre_cells: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for ts in pre_state:
+            pre_cells[ts.pos_4x].append(ts.tri_id)
+
+        z_pose: List[List[float]] = [[0.0] * n_tris for _ in range(n_stages + 1)]
+        z_pre_shift = 0.5 * (max_z - max_z_pre)
+        for i in range(n_tris):
+            z_pose[0][i] = (z_pre_shift + z_pre[i]) * ls_mono
+            z_pose[n_stages][i] = z_post[i] * ls_mono
+
+        # Detect 2-ply rigid ARC flaps that flip together on their first move
+        # and land packed on `anc` in post_state order at pose[st_f + 1].
+        flipped_packs: List[Tuple[int, List[int], int, float, float]] = []
+        for tids in pre_cells.values():
+            if len(tids) < 2:
+                continue
+            st_f = first_mov[tids[0]]
+            if (
+                st_f + 1 >= n_stages
+                or not is_compat[st_f + 1]
+                or any(first_mov[i] != st_f or all_motions[st_f][i][0] != "ARC" for i in tids)
+            ):
+                continue
+            u_flip = sorted(tids, key=lambda i: (z_pre[i], i))
+            if not any(z_post[u_flip[k]] > z_post[u_flip[k + 1]] for k in range(len(u_flip) - 1)):
+                continue
+            vb_stage = pose_tri_v[st_f + 1]
+            vb0 = vb_stage[u_flip[0]]
+            c0x = vb0[0][0] + vb0[1][0] + vb0[2][0]
+            c0y = vb0[0][1] + vb0[1][1] + vb0[2][1]
+            if not all(
+                abs((vb_stage[i][0][0] + vb_stage[i][1][0] + vb_stage[i][2][0]) - c0x) < 1e-5
+                and abs((vb_stage[i][0][1] + vb_stage[i][1][1] + vb_stage[i][2][1]) - c0y) < 1e-5
+                for i in u_flip[1:]
+            ):
+                continue
+            dv0 = all_motions[st_f][u_flip[0]][2]
+            best_mag = 0.0
+            ux, uy = 0.0, 0.0
+            for dk in range(3):
+                mag = math.hypot(dv0[dk][0], dv0[dk][1])
+                if mag > best_mag:
+                    best_mag = mag
+                    ux, uy = dv0[dk][0] / mag, dv0[dk][1] / mag
+            if best_mag <= 1e-9:
+                continue
+            anc = min(z_post[i] for i in u_flip)
+            flipped_packs.append((st_f, u_flip, anc, ux, uy))
+
+        for s in range(1, n_stages):
+            for i in range(n_tris):
+                z_pose[s][i] = z_post[i] * ls_mono
+            for tids in pre_cells.values():
+                u_s = sorted((i for i in tids if first_mov[i] >= s), key=lambda i: (z_pre[i], i))
+                if len(u_s) >= 2 and any(z_post[u_s[k]] > z_post[u_s[k + 1]] for k in range(len(u_s) - 1)):
+                    min_zp = min(z_post[i] for i in u_s)
+                    k_u = len(u_s)
+                    for r_u, i in enumerate(u_s):
+                        z_pose[s][i] = (min_zp + (r_u / float(k_u)) * 0.5) * ls_mono
+            for st_f, u_flip, anc, _, _ in flipped_packs:
+                if s == st_f + 1:
+                    k_u = len(u_flip)
+                    for r_u, i in enumerate(reversed(u_flip)):
+                        z_pose[s][i] = (anc + (r_u / float(k_u)) * 0.5) * ls_mono
+
+        stages: List[Tuple[bool, List[Tuple[Any, ...]], int, Dict[int, float], List[int], List[Optional[Tuple[float, float, float, float, float, float]]]]] = []
+        for st in range(n_stages):
+            compat = is_compat[st]
+            motions = all_motions[st]
+            stage_layer = list(z_post)
+            zp_a = z_pose[st]
+            zp_b = z_pose[st + 1]
+            if st + 1 < n_stages:
+                for tids in pre_cells.values():
+                    u_next = sorted((i for i in tids if first_mov[i] >= st + 1), key=lambda i: (z_pre[i], i))
+                    if len(u_next) >= 2 and any(z_post[u_next[k]] > z_post[u_next[k + 1]] for k in range(len(u_next) - 1)):
+                        anc = min(z_post[i] for i in u_next)
+                        for i in u_next:
+                            stage_layer[i] = anc
+
+            arc_ply: List[Optional[Tuple[float, float, float, float, float, float]]] = [None] * n_tris
+            for st_f, u_flip, anc, ux, uy in flipped_packs:
+                if st == st_f:
+                    z_mid_in = sum(zp_a[i] for i in u_flip) / len(u_flip)
+                    z_mid_out = sum(zp_b[i] for i in u_flip) / len(u_flip)
+                    for i in u_flip:
+                        stage_layer[i] = anc
+                        arc_ply[i] = (z_mid_in, z_mid_out, zp_a[i] - z_mid_in, zp_b[i] - z_mid_out, ux, uy)
+
+            layer_tris: Dict[int, List[int]] = defaultdict(list)
+            for i in range(n_tris):
+                layer_tris[stage_layer[i]].append(i)
+            layers_sorted = sorted(layer_tris.keys())
+            thresholds = [-1, layers_sorted[-1] + 1] + list(stat_zs)
+
+            sample_us = (
+                (0.10, 0.28, 0.46, 0.49, 0.51, 0.54, 0.72, 0.90)
+                if compat
+                else (0.04, 0.10, 0.16, 0.22, 0.28, 0.34, 0.40, 0.46, 0.49, 0.51, 0.54, 0.60, 0.66, 0.72, 0.78, 0.84, 0.90, 0.96)
+            )
+            margin = 0.035 if compat else 0.055
+            req4: Dict[Tuple[int, int], List[float]] = {}
+
+            for u_s in sample_us:
+                ang = math.pi * u_s
+                cos_a = math.cos(ang)
+                al = 0.5 * (1.0 - cos_a)
+                sh = math.sin(ang)
+                sh2 = sh * sh
+                sh_dn = sh2 * sh2
+                sh_denom = sh if sh > 0.15 else 0.15
+                tri_xy: List[Tuple[Vec2, Vec2, Vec2]] = []
+                tri_xy_p: List[Tuple[Vec2, Vec2, Vec2]] = []
+                tri_xy_m: List[Tuple[Vec2, Vec2, Vec2]] = []
+                tri_dp: List[Tuple[float, float, float]] = []
+                tri_bb: List[Tuple[float, float, float, float]] = []
+                tri_dabs: List[float] = []
+                tri_zb: List[float] = []
+                for i in range(n_tris):
+                    xy, dp = _cp_pose_eval_tri_xy_dpos(motions[i], ang, al, z_scale)
+                    tri_xy.append(xy)
+                    tri_dp.append(dp)
+                    ap = arc_ply[i]
+                    pad_x = 0.0
+                    pad_y = 0.0
+                    if ap is not None:
+                        zmi, zmo, w0, w1, ux, uy = ap
+                        tri_zb.append((1.0 - al) * zmi + al * zmo + (w0 * cos_a if cos_a >= 0.0 else -w1 * cos_a))
+                        dn_p = (0.5 * (w0 - w1)) * sh_dn
+                        dx_p = dn_p * ux
+                        dy_p = dn_p * uy
+                        tri_xy_p.append((
+                            (xy[0][0] + dx_p, xy[0][1] + dy_p),
+                            (xy[1][0] + dx_p, xy[1][1] + dy_p),
+                            (xy[2][0] + dx_p, xy[2][1] + dy_p),
+                        ))
+                        tri_xy_m.append((
+                            (xy[0][0] - dx_p, xy[0][1] - dy_p),
+                            (xy[1][0] - dx_p, xy[1][1] - dy_p),
+                            (xy[2][0] - dx_p, xy[2][1] - dy_p),
+                        ))
+                        pad_x = abs(dx_p)
+                        pad_y = abs(dy_p)
+                    else:
+                        tri_zb.append((1.0 - al) * zp_a[i] + al * zp_b[i])
+                        tri_xy_p.append(xy)
+                        tri_xy_m.append(xy)
+                    x0, y0 = xy[0]
+                    x1, y1 = xy[1]
+                    x2, y2 = xy[2]
+                    tri_bb.append((
+                        (x0 if x0 < x1 and x0 < x2 else (x1 if x1 < x2 else x2)) - pad_x,
+                        (x0 if x0 > x1 and x0 > x2 else (x1 if x1 > x2 else x2)) + pad_x,
+                        (y0 if y0 < y1 and y0 < y2 else (y1 if y1 < y2 else y2)) - pad_y,
+                        (y0 if y0 > y1 and y0 > y2 else (y1 if y1 > y2 else y2)) + pad_y,
+                    ))
+                    d0a, d1a, d2a = abs(dp[0]), abs(dp[1]), abs(dp[2])
+                    tri_dabs.append(d0a if d0a > d1a and d0a > d2a else (d1a if d1a > d2a else d2a))
+
+                l_bb: Dict[int, Tuple[float, float, float, float]] = {}
+                l_dabs: Dict[int, float] = {}
+                l_zb_min: Dict[int, float] = {}
+                l_zb_max: Dict[int, float] = {}
+                for zk in layers_sorted:
+                    tids = layer_tris[zk]
+                    lx0, lx1, ly0, ly1 = tri_bb[tids[0]]
+                    ld = tri_dabs[tids[0]]
+                    zb_mn = tri_zb[tids[0]]
+                    zb_mx = zb_mn
+                    for i in tids[1:]:
+                        bx0, bx1, by0, by1 = tri_bb[i]
+                        if bx0 < lx0:
+                            lx0 = bx0
+                        if bx1 > lx1:
+                            lx1 = bx1
+                        if by0 < ly0:
+                            ly0 = by0
+                        if by1 > ly1:
+                            ly1 = by1
+                        if tri_dabs[i] > ld:
+                            ld = tri_dabs[i]
+                        zbi = tri_zb[i]
+                        if zbi < zb_mn:
+                            zb_mn = zbi
+                        if zbi > zb_mx:
+                            zb_mx = zbi
+                    l_bb[zk] = (lx0, lx1, ly0, ly1)
+                    l_dabs[zk] = ld
+                    l_zb_min[zk] = zb_mn
+                    l_zb_max[zk] = zb_mx
+
+                for idx_a in range(len(layers_sorted)):
+                    za = layers_sorted[idx_a]
+                    ax0, ax1, ay0, ay1 = l_bb[za]
+                    lda = l_dabs[za]
+                    zba_mx = l_zb_max[za]
+                    for idx_b in range(idx_a + 1, len(layers_sorted)):
+                        zb = layers_sorted[idx_b]
+                        bx0, bx1, by0, by1 = l_bb[zb]
+                        if ax1 <= bx0 + 1e-6 or bx1 <= ax0 + 1e-6 or ay1 <= by0 + 1e-6 or by1 <= ay0 + 1e-6:
+                            continue
+                        key_l = (za, zb)
+                        r = req4.get(key_l)
+                        if r is None:
+                            r = [0.0, 0.0, 0.0, 0.0]
+                        ub_l = lda + l_dabs[zb] + margin + max(0.0, zba_mx - l_zb_min[zb]) / sh_denom
+                        if ub_l <= r[0] and ub_l <= r[1] and ub_l <= r[2] and ub_l <= r[3]:
+                            continue
+                        for ia in layer_tris[za]:
+                            tax0, tax1, tay0, tay1 = tri_bb[ia]
+                            if tax1 <= bx0 + 1e-6 or bx1 <= tax0 + 1e-6 or tay1 <= by0 + 1e-6 or by1 <= tay0 + 1e-6:
+                                continue
+                            ta = tri_xy[ia]
+                            da = tri_dp[ia]
+                            ap_a = arc_ply[ia]
+                            ta3 = (
+                                (ta[0][0], ta[0][1], da[0]),
+                                (ta[1][0], ta[1][1], da[1]),
+                                (ta[2][0], ta[2][1], da[2]),
+                            )
+                            for ib in layer_tris[zb]:
+                                tbx0, tbx1, tby0, tby1 = tri_bb[ib]
+                                if tax1 <= tbx0 + 1e-6 or tbx1 <= tax0 + 1e-6 or tay1 <= tby0 + 1e-6 or tby1 <= tay0 + 1e-6:
+                                    continue
+                                dz_base_term = margin + max(0.0, tri_zb[ia] - tri_zb[ib]) / sh_denom
+                                ub = tri_dabs[ia] + tri_dabs[ib] + dz_base_term
+                                if ub <= r[0] and ub <= r[1] and ub <= r[2] and ub <= r[3]:
+                                    continue
+                                db = tri_dp[ib]
+                                if ap_a is None and arc_ply[ib] is None:
+                                    tb = tri_xy[ib]
+                                    poly = _cp_pose_clip_tri_2d(ta, tb)
+                                    if len(poly) < 3:
+                                        continue
+                                    area2 = 0.0
+                                    for pi in range(len(poly)):
+                                        px0, py0 = poly[pi]
+                                        px1, py1 = poly[(pi + 1) % len(poly)]
+                                        area2 += px0 * py1 - px1 * py0
+                                    if abs(area2) < 2e-6:
+                                        continue
+                                    tb3 = (
+                                        (tb[0][0], tb[0][1], db[0]),
+                                        (tb[1][0], tb[1][1], db[1]),
+                                        (tb[2][0], tb[2][1], db[2]),
+                                    )
+                                    for px, py in poly:
+                                        av = _cp_pose_tri_z_at_xy(ta3, px, py)
+                                        bv = _cp_pose_tri_z_at_xy(tb3, px, py)
+                                        if av is not None and bv is not None:
+                                            v00 = av - bv + dz_base_term
+                                            v01 = av + bv + dz_base_term
+                                            v10 = -av - bv + dz_base_term
+                                            v11 = -av + bv + dz_base_term
+                                            if v00 > r[0]:
+                                                r[0] = v00
+                                            if v01 > r[1]:
+                                                r[1] = v01
+                                            if v10 > r[2]:
+                                                r[2] = v10
+                                            if v11 > r[3]:
+                                                r[3] = v11
+                                else:
+                                    for slot, sa, sb, ta_s, tb_s in (
+                                        (0, 1.0, 1.0, tri_xy_p[ia], tri_xy_p[ib]),
+                                        (1, 1.0, -1.0, tri_xy_p[ia], tri_xy_m[ib]),
+                                        (2, -1.0, 1.0, tri_xy_m[ia], tri_xy_p[ib]),
+                                        (3, -1.0, -1.0, tri_xy_m[ia], tri_xy_m[ib]),
+                                    ):
+                                        if ub <= r[slot]:
+                                            continue
+                                        poly = _cp_pose_clip_tri_2d(ta_s, tb_s)
+                                        if len(poly) < 3:
+                                            continue
+                                        area2 = 0.0
+                                        for pi in range(len(poly)):
+                                            px0, py0 = poly[pi]
+                                            px1, py1 = poly[(pi + 1) % len(poly)]
+                                            area2 += px0 * py1 - px1 * py0
+                                        if abs(area2) < 2e-6:
+                                            continue
+                                        ta3_s = (
+                                            (ta_s[0][0], ta_s[0][1], da[0]),
+                                            (ta_s[1][0], ta_s[1][1], da[1]),
+                                            (ta_s[2][0], ta_s[2][1], da[2]),
+                                        )
+                                        tb3_s = (
+                                            (tb_s[0][0], tb_s[0][1], db[0]),
+                                            (tb_s[1][0], tb_s[1][1], db[1]),
+                                            (tb_s[2][0], tb_s[2][1], db[2]),
+                                        )
+                                        for px, py in poly:
+                                            av = _cp_pose_tri_z_at_xy(ta3_s, px, py)
+                                            bv = _cp_pose_tri_z_at_xy(tb3_s, px, py)
+                                            if av is not None and bv is not None:
+                                                v_s = sa * av - sb * bv + dz_base_term
+                                                if v_s > r[slot]:
+                                                    r[slot] = v_s
+                        if r[0] > 0.0 or r[1] > 0.0 or r[2] > 0.0 or r[3] > 0.0:
+                            req4[key_l] = r
+
+            best_choice: Optional[Tuple[Tuple[int, int, int], int, Dict[int, float]]] = None
+            for thr in thresholds:
+                zl: Dict[int, float] = {layers_sorted[0]: 0.0}
+                for idx_b in range(1, len(layers_sorted)):
+                    zb = layers_sorted[idx_b]
+                    sb_i = 1 if zb < thr else 0
+                    best_z = zl[layers_sorted[idx_b - 1]]
+                    for idx_a in range(idx_b):
+                        za = layers_sorted[idx_a]
+                        r = req4.get((za, zb))
+                        if r is not None:
+                            sa_i = 2 if za < thr else 0
+                            g = r[sa_i + sb_i]
+                            if g > 0.0 and zl[za] + g > best_z:
+                                best_z = zl[za] + g
+                    zl[zb] = best_z
+                shift = zl.get(stat_ref, 0.0)
+                zl = {k: v - shift for k, v in zl.items()}
+                stat_vals = [zl[z] for z in stat_zs if z in zl]
+                stat_gap = (max(stat_vals) - min(stat_vals)) if len(stat_vals) > 1 else 0.0
+                span = max(zl.values()) - min(zl.values())
+                score = (int(math.floor(stat_gap * 1e4 + 0.5)), int(math.floor(span * 1e4 + 0.5)), thr)
+                if best_choice is None or score < best_choice[0]:
+                    best_choice = (score, thr, zl)
+            assert best_choice is not None
+            _, best_thr, best_zl = best_choice
+            stages.append((compat, motions, best_thr, best_zl, stage_layer, arc_ply))
+
+        return {
+            "stages": stages,
+            "intervals": intervals,
+            "t_land": t_land,
+            "z_pre": z_pre,
+            "z_post": z_post,
+            "z_pose": z_pose,
+            "max_z_pre": max_z_pre,
+            "min_z_pre": min(z_pre),
+            "max_z": max_z,
+            "min_z_post": min_z_post,
+            "ls_mono": ls_mono,
+            "z_scale": z_scale,
+            "post_xy": pose_tri_v[-1],
+            "gw": float(gw),
+        }
+
+    sol = _compute()
+    _CP_POSE_CHAIN_CACHE[cache_key] = sol
+    _CP_POSE_CHAIN_CACHE.move_to_end(cache_key)
+    while len(_CP_POSE_CHAIN_CACHE) > _MAX_CP_POSE_CHAIN_CACHE:
+        _CP_POSE_CHAIN_CACHE.popitem(last=False)
+    return sol
+
+
+def _eval_cp_pose_chain_3d(
+    sol: Dict[str, Any],
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    moving_set: Set[int],
+    h_pre: Dict[int, int],
+    h_post: Dict[int, int],
+    gx_fn: Callable[[int], float],
+    gy_fn: Callable[[int], float],
+    underside_view: bool,
+    t: float,
+    sin_t: float,
+    layer_step: float,
+    base_hover: float,
+) -> MultiCreaseSolveResult:
+    """Evaluate cached bridged pose-chain CP collapse solution at progress `t`."""
+    num_tris = len(pre_state)
+    if sin_t < 1e-6:
+        use_post = t >= 0.5
+        out_tris: List[MultiCreaseTriResult] = []
+        mov_pts: List[Vec3] = []
+        for ts_pre in pre_state:
+            tid = ts_pre.tri_id
+            ts = post_state[tid] if use_post else ts_pre
+            r = h_post[tid] if use_post else h_pre[tid]
+            z = base_hover + r * layer_step
+            pts_list = [(gx_fn(vx), gy_fn(vy), z) for vx, vy in ts.verts_2x]
+            pts3: Tuple[Vec3, Vec3, Vec3] = (pts_list[0], pts_list[1], pts_list[2])
+            out_tris.append(
+                MultiCreaseTriResult(
+                    verts_3d=pts3,
+                    draw_pass=1,
+                    stack_rank=float(r),
+                    plane_normal=(0.0, 0.0, 1.0),
+                    plane_offset=z,
+                )
+            )
+            if tid in moving_set:
+                mov_pts.extend(pts3)
+        return MultiCreaseSolveResult(tris=out_tris, moving_pts=mov_pts, hover_lift=0.0)
+
+    gw: float = sol["gw"]
+    z_pre: List[int] = sol["z_pre"]
+    z_post: List[int] = sol["z_post"]
+    max_z_pre: int = sol["max_z_pre"]
+    min_z_pre: int = sol["min_z_pre"]
+    max_z: int = sol["max_z"]
+    min_z_post: int = sol["min_z_post"]
+    ls_mono: float = sol["ls_mono"]
+    z_scale: float = sol["z_scale"]
+    t_land: float = sol["t_land"]
+
+    out_tris = []
+    mov_pts = []
+    if t >= t_land:
+        w = _smooth_ramp(t, t_land, 0.87)
+        post_xy: List[Tuple[Vec2, Vec2, Vec2]] = sol["post_xy"]
+        for tid in range(num_tris):
+            zv_mono = (max_z - z_post[tid]) * ls_mono if underside_view else (z_post[tid] - min_z_post) * ls_mono
+            zv_end = h_post[tid] * layer_step
+            z = base_hover + (1.0 - w) * zv_mono + w * zv_end
+            xy = post_xy[tid]
+            pts3 = (
+                ((gw - xy[0][0]) if underside_view else xy[0][0], xy[0][1], z),
+                ((gw - xy[1][0]) if underside_view else xy[1][0], xy[1][1], z),
+                ((gw - xy[2][0]) if underside_view else xy[2][0], xy[2][1], z),
+            )
+            out_tris.append(
+                MultiCreaseTriResult(
+                    verts_3d=pts3,
+                    draw_pass=1,
+                    stack_rank=float(h_post[tid]),
+                    plane_normal=(0.0, 0.0, 1.0),
+                    plane_offset=z,
+                )
+            )
+            if tid in moving_set:
+                mov_pts.extend(pts3)
+        return MultiCreaseSolveResult(tris=out_tris, moving_pts=mov_pts, hover_lift=0.0)
+
+    intervals: List[Tuple[float, float]] = sol["intervals"]
+    st = len(intervals) - 1
+    for idx, (t0_s, t1_s) in enumerate(intervals):
+        if t <= t1_s:
+            st = idx
+            break
+    t0_s, t1_s = intervals[st]
+    u = max(0.0, min(1.0, (t - t0_s) / (t1_s - t0_s)))
+    eu = u * u * (3.0 - 2.0 * u)
+    ang = math.pi * eu
+    cos_a = math.cos(ang)
+    al = 0.5 * (1.0 - cos_a)
+    sh = math.sin(ang)
+    sh2 = sh * sh
+    sh_dn = sh2 * sh2
+    _, motions, thr, zl, stage_layer, arc_ply = sol["stages"][st]
+    zp_a: List[float] = sol["z_pose"][st]
+    zp_b: List[float] = sol["z_pose"][st + 1]
+
+    raw_verts: List[Tuple[Vec3, Vec3, Vec3]] = []
+    z_base_views: List[float] = []
+    min_z = math.inf
+    max_z_mono = max_z * ls_mono
+    for tid in range(num_tris):
+        zp = stage_layer[tid]
+        s_t = -1.0 if zp < thr else 1.0
+        xy, dp = _cp_pose_eval_tri_xy_dpos(motions[tid], ang, al, z_scale)
+        ap = arc_ply[tid]
+        if ap is not None:
+            zmi, zmo, w0, w1, ux, uy = ap
+            dz_ply = (w0 * cos_a) if cos_a >= 0.0 else (-w1 * cos_a)
+            z_base_c = (1.0 - al) * zmi + al * zmo + dz_ply + sh * zl[zp]
+            dn = s_t * (0.5 * (w0 - w1)) * sh_dn
+            xy = (
+                (xy[0][0] + dn * ux, xy[0][1] + dn * uy),
+                (xy[1][0] + dn * ux, xy[1][1] + dn * uy),
+                (xy[2][0] + dn * ux, xy[2][1] + dn * uy),
+            )
+        else:
+            z_base_c = (1.0 - al) * zp_a[tid] + al * zp_b[tid] + sh * zl[zp]
+        c0 = z_base_c + sh * s_t * dp[0]
+        c1 = z_base_c + sh * s_t * dp[1]
+        c2 = z_base_c + sh * s_t * dp[2]
+        if underside_view:
+            z_base_v = max_z_mono - z_base_c
+            z0, z1, z2 = max_z_mono - c0, max_z_mono - c1, max_z_mono - c2
+            pts3 = (
+                (gw - xy[0][0], xy[0][1], z0),
+                (gw - xy[1][0], xy[1][1], z1),
+                (gw - xy[2][0], xy[2][1], z2),
+            )
+        else:
+            z_base_v = z_base_c
+            z0, z1, z2 = c0, c1, c2
+            pts3 = (
+                (xy[0][0], xy[0][1], z0),
+                (xy[1][0], xy[1][1], z1),
+                (xy[2][0], xy[2][1], z2),
+            )
+        if z0 < min_z:
+            min_z = z0
+        if z1 < min_z:
+            min_z = z1
+        if z2 < min_z:
+            min_z = z2
+        z_base_views.append(z_base_v)
+        raw_verts.append(pts3)
+
+    if not math.isfinite(min_z):
+        min_z = 0.0
+    w_start = _smooth_ramp(t, 0.0, min(0.05, intervals[0][1]))
+    inv_ls = 1.0 / max(ls_mono, 1e-6)
+    deltas: List[float] = []
+    min_adj = 0.0
+    for tid in range(num_tris):
+        z0_canon = ((max_z_pre - z_pre[tid]) if underside_view else (z_pre[tid] - min_z_pre)) * ls_mono
+        delta = (1.0 - w_start) * (h_pre[tid] * layer_step - z0_canon)
+        deltas.append(delta)
+        rv = raw_verts[tid]
+        for k in range(3):
+            zv = (rv[k][2] - min_z) + delta
+            if zv < min_adj:
+                min_adj = zv
+    z_lift = base_hover - min_adj
+    for tid in range(num_tris):
+        rv = raw_verts[tid]
+        delta = deltas[tid]
+        pts3 = (
+            (rv[0][0], rv[0][1], z_lift + (rv[0][2] - min_z) + delta),
+            (rv[1][0], rv[1][1], z_lift + (rv[1][2] - min_z) + delta),
+            (rv[2][0], rv[2][1], z_lift + (rv[2][2] - min_z) + delta),
+        )
+        is_flat_tri = sh < 1e-6 or motions[tid][0] in ("STAT", "TRANS", "ROT")
+        z_rank = (z_base_views[tid] - min_z) + delta - min_adj
+        out_tris.append(
+            MultiCreaseTriResult(
+                verts_3d=pts3,
+                draw_pass=1,
+                stack_rank=z_rank * inv_ls,
+                plane_normal=(0.0, 0.0, 1.0) if is_flat_tri else None,
+                plane_offset=pts3[0][2] if is_flat_tri else None,
+            )
+        )
+        if tid in moving_set:
+            mov_pts.extend(pts3)
+    return MultiCreaseSolveResult(tris=out_tris, moving_pts=mov_pts, hover_lift=0.0)
 
 
 _MCVKey = Tuple[int, int, int]
@@ -1518,6 +2543,198 @@ def _fit_panel_motion(motion: _PanelMotion, delta: List[Vec3], side: int, refine
         tuple(sum(w * q[3 * k + c] for k, w in enumerate(weights)) for c in range(3))
         for weights in zip(*motion.modes)
     ]
+
+
+def _build_miter_stages(
+    topo: Any,
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    moving_ids: Sequence[int],
+    moving_set: Set[int],
+    pass_side: Sequence[int],
+    z_post_fn: Callable[[TriangleState], int],
+    stage_dir: int,
+) -> Optional[Dict[str, Any]]:
+    """Decompose a miter_squash where a rotated wing lands beneath a reflected
+    fold-side strip into pure 180-degree reflection stages (diagonal corner(s)
+    first, then base hinge) when every stage is watertight and single-half-plane."""
+    if not moving_ids:
+        return None
+    upper_paths = {(pre_state[i].pos_4x, post_state[i].pos_4x) for i in moving_ids if pass_side[i] > 0}
+    joined = any((pre_state[i].pos_4x, post_state[i].pos_4x) in upper_paths for i in moving_ids if pass_side[i] < 0)
+    if not joined and any(pass_side[i] != pass_side[moving_ids[0]] for i in moving_ids):
+        return None
+
+    def _aff2x(v0: Sequence[Tuple[int, int]], v1: Sequence[Tuple[int, int]]) -> Optional[Tuple[int, int, int, int, int, int]]:
+        (x0, y0), (x1, y1), (x2, y2) = v0
+        (u0, w0), (u1, w1), (u2, w2) = v1
+        dx1, dy1, dx2, dy2 = x1 - x0, y1 - y0, x2 - x0, y2 - y0
+        det = dx1 * dy2 - dy1 * dx2
+        if det == 0:
+            return None
+        du1, dw1, du2, dw2 = u1 - u0, w1 - w0, u2 - u0, w2 - w0
+        a = round((du1 * dy2 - du2 * dy1) / det)
+        b = round((dx1 * du2 - dx2 * du1) / det)
+        c = round((dw1 * dy2 - dw2 * dy1) / det)
+        d = round((dx1 * dw2 - dx2 * dw1) / det)
+        tx = u0 - (a * x0 + b * y0)
+        ty = w0 - (c * x0 + d * y0)
+        if any((a * x + b * y + tx, c * x + d * y + ty) != (u, w) for (x, y), (u, w) in zip(v0, v1)):
+            return None
+        return (a, b, c, d, tx, ty)
+
+    def _is_refl(m: Tuple[int, int, int, int, int, int]) -> bool:
+        a, b, c, d, tx, ty = m
+        if a * d - b * c != -1:
+            return False
+        if a * a + b * c != 1 or b * (a + d) != 0 or c * (a + d) != 0 or c * b + d * d != 1:
+            return False
+        return (a + 1) * tx + b * ty == 0 and c * tx + (d + 1) * ty == 0
+
+    def _compose(
+        m2: Tuple[int, int, int, int, int, int],
+        m1: Tuple[int, int, int, int, int, int],
+    ) -> Tuple[int, int, int, int, int, int]:
+        a2, b2, c2, d2, tx2, ty2 = m2
+        a1, b1, c1, d1, tx1, ty1 = m1
+        return (
+            a2 * a1 + b2 * c1,
+            a2 * b1 + b2 * d1,
+            c2 * a1 + d2 * c1,
+            c2 * b1 + d2 * d1,
+            a2 * tx1 + b2 * ty1 + tx2,
+            c2 * tx1 + d2 * ty1 + ty2,
+        )
+
+    def _apply(m: Tuple[int, int, int, int, int, int], pts: Sequence[Tuple[int, int]]) -> Tuple[Tuple[int, int], ...]:
+        a, b, c, d, tx, ty = m
+        return tuple((a * x + b * y + tx, c * x + d * y + ty) for x, y in pts)
+
+    mots: Dict[int, Tuple[int, int, int, int, int, int]] = {}
+    for i in moving_ids:
+        m = _aff2x(pre_state[i].verts_2x, post_state[i].verts_2x)
+        if m is None:
+            return None
+        mots[i] = m
+
+    # Trigger only when a fold-side visible reflected moving triangle sits over
+    # a rotated moving triangle at the same landing cell.
+    by_post: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for i, ts in enumerate(post_state):
+        by_post[ts.pos_4x].append(i)
+    has_fold_side_inv = False
+    for tids in by_post.values():
+        vis_i = max(tids, key=lambda i: stage_dir * z_post_fn(post_state[i]))
+        if vis_i not in moving_set:
+            continue
+        mv = mots[vis_i]
+        if mv[0] * mv[3] - mv[1] * mv[2] != -1:
+            continue
+        if any(
+            o != vis_i and o in moving_set and mots[o][0] * mots[o][3] - mots[o][1] * mots[o][2] == 1
+            for o in tids
+        ):
+            has_fold_side_inv = True
+            break
+    if not has_fold_side_inv:
+        return None
+
+    base_mots = {mots[i] for i in moving_ids if any(nb not in moving_set for nb, _ in topo.adj[i])}
+    if len(base_mots) != 1:
+        return None
+    base = next(iter(base_mots))
+    if not _is_refl(base):
+        return None
+
+    ident = (1, 0, 0, 1, 0, 0)
+    p2m = {i: _compose(base, mots[i]) for i in moving_ids}
+    diags = sorted({m for m in p2m.values() if _is_refl(m)})
+    if not (1 <= len(diags) <= 2):
+        return None
+    c01: Optional[Tuple[int, int, int, int, int, int]] = None
+    allowed = {ident, *diags}
+    if len(diags) == 2:
+        c01 = _compose(diags[1], diags[0])
+        if c01 != _compose(diags[0], diags[1]):
+            return None
+        allowed.add(c01)
+    if any(m not in allowed for m in p2m.values()):
+        return None
+
+    def _halfplane_ok(
+        dm: Tuple[int, int, int, int, int, int],
+        cur_v: Mapping[int, Tuple[Tuple[int, int], ...]],
+        act_ids: Sequence[int],
+    ) -> bool:
+        nx = ny = 0
+        for i in act_ids:
+            nxt_v = _apply(dm, cur_v[i])
+            for (x, y), (u, w) in zip(cur_v[i], nxt_v):
+                if u != x or w != y:
+                    nx, ny = u - x, w - y
+                    break
+            if nx or ny:
+                break
+        if nx == 0 and ny == 0:
+            return False
+        for i in act_ids:
+            nxt_v = _apply(dm, cur_v[i])
+            for (x, y), (u, w) in zip(cur_v[i], nxt_v):
+                if (u - x) * nx + (w - y) * ny < 0:
+                    return False
+        return True
+
+    def _watertight(nxt_v: Mapping[int, Tuple[Tuple[int, int], ...]]) -> bool:
+        for i in moving_ids:
+            pi = pre_state[i].verts_2x
+            for nb, _ in topo.adj[i]:
+                if nb <= i or nb not in moving_set:
+                    continue
+                pnb = pre_state[nb].verts_2x
+                for k in range(3):
+                    if pi[k] in pnb:
+                        k2 = pnb.index(pi[k])
+                        if nxt_v[i][k] != nxt_v[nb][k2]:
+                            return False
+        return True
+
+    stages: List[Tuple[Dict[int, Tuple[Tuple[int, int], ...]], Dict[int, Tuple[Tuple[int, int], ...]], Set[int]]] = []
+    cur: Dict[int, Tuple[Tuple[int, int], ...]] = {i: tuple(pre_state[i].verts_2x) for i in moving_ids}
+    has_c01 = c01 is not None and any(p2m[i] == c01 for i in moving_ids)
+    if len(diags) == 2 and not has_c01:
+        act0 = [i for i in moving_ids if p2m[i] == diags[0]]
+        act1 = [i for i in moving_ids if p2m[i] == diags[1]]
+        if not (_halfplane_ok(diags[0], cur, act0) and _halfplane_ok(diags[1], cur, act1)):
+            return None
+        nxt = {
+            i: _apply(p2m[i], cur[i]) if p2m[i] != ident else cur[i]
+            for i in moving_ids
+        }
+        if not _watertight(nxt):
+            return None
+        stages.append((cur, nxt, set(act0) | set(act1)))
+        cur = nxt
+    else:
+        for dm in diags:
+            act = [i for i in moving_ids if p2m[i] == dm or (c01 is not None and p2m[i] == c01)]
+            if not _halfplane_ok(dm, cur, act):
+                return None
+            act_set = set(act)
+            nxt = {i: (_apply(dm, cur[i]) if i in act_set else cur[i]) for i in moving_ids}
+            if not _watertight(nxt):
+                return None
+            stages.append((cur, nxt, act_set))
+            cur = nxt
+
+    if not _halfplane_ok(base, cur, moving_ids):
+        return None
+    final_v = {i: _apply(base, cur[i]) for i in moving_ids}
+    if any(final_v[i] != tuple(post_state[i].verts_2x) for i in moving_ids):
+        return None
+    stages.append((cur, final_v, set(moving_ids)))
+
+    intervals = ((0.04, 0.26), (0.26, 0.58)) if len(stages) == 2 else ((0.04, 0.16), (0.16, 0.28), (0.28, 0.58))
+    return {"stages": stages, "intervals": intervals}
 
 
 def _rigid_faces(
@@ -2371,6 +3588,9 @@ def _relax_mc_vertices_pbd(
                            for v, z in sheet_offsets.items()}
     fit_faces = faces and (panel_passes > 1 or (panel_passes == 1 and staged_strip and packet_fn is not None))
 
+    cp_mm_direct = stat_proj_fn is not None and not staged_strip and packet_fn is None and not pocket_contact
+    mm_z_w = lw_clamped if cp_mm_direct else w_late
+
     for it in range(iterations):
         if stat_proj_fn is not None:
             _project_edges(0.5 * _MC_EDGE_STIFFNESS, 1.0, 1.0, False)
@@ -2409,7 +3629,7 @@ def _relax_mc_vertices_pbd(
         _project_fp()
         if packet_fn is not None:
             packet_fn()
-        _project_mm_z(True, w_late)
+        _project_mm_z(True, mm_z_w)
         refresh_peel = (it % _MC_PEEL_REFRESH_STRIDE == 0) or (it == iterations - 1)
         _apply_z_clamps(refresh_peel, w_late, guide=True)
         if stat_proj_fn is not None and (((it + 1) % 10 == 0) or (it == iterations - 1)):
@@ -2464,7 +3684,7 @@ def _relax_mc_vertices_pbd(
         if stat_proj_fn is not None:
             w_s = 1.0 if g_it >= z_gs_iters - 2 else 0.8
             stat_proj_fn(w_s)
-        _project_mm_z(False, w_late)
+        _project_mm_z(cp_mm_direct, mm_z_w)
         refresh_gs = (
             (g_it == 0 and iterations <= 0)
             or (gs_edge_stiff > 0.0 and ((g_it % _MC_PEEL_REFRESH_STRIDE == 0) or (g_it == z_gs_iters - 1)))
@@ -2996,7 +4216,12 @@ def _sink_receiver_map(
     (x, y), (ex, ey) = max(chords, key=lambda pair: math.dist(*pair))
     length = math.hypot(ex - x, ey - y)
     if length == 0:
-        return lambda pt: pt
+        def noop(pt: Vec3) -> Vec3:
+            return pt
+
+        noop.strip_normal = None  # type: ignore[attr-defined]
+        noop.in_strip = lambda _verts: False  # type: ignore[attr-defined]
+        return noop
     nx, ny = (ex - x) / length, (ey - y) / length
     depth = length / 2
     # Turn the tangent by at most 15 degrees per mesh row. Integrating
@@ -3021,6 +4246,24 @@ def _sink_receiver_map(
             remaining -= run
         return px + shift * nx, py + shift * ny, pz
 
+    def in_strip(verts: Iterable[Vec3]) -> bool:
+        rem_min = math.inf
+        rem_max = -math.inf
+        for px, py, _ in verts:
+            rem = (px - x) * nx + (py - y) * ny - depth
+            if rem < rem_min:
+                rem_min = rem
+            if rem > rem_max:
+                rem_max = rem
+        return rem_min >= -1e-9 and rem_max <= reach + 1e-9 and rem_max > 1e-9
+
+    # Rotated +Z stack normal for the rigid Band-0 receiving strip.
+    bend.strip_normal = (  # type: ignore[attr-defined]
+        -side * math.sin(angle) * nx,
+        -side * math.sin(angle) * ny,
+        math.cos(angle),
+    )
+    bend.in_strip = in_strip  # type: ignore[attr-defined]
     return bend
 
 
@@ -3636,8 +4879,33 @@ def _solve_multi_crease_3d(
         mechanism = None
         if (fold_type in ("swivel", "waterbomb", "twist", "miter_squash") and not corridor_miter) or staged_strip:
             mechanism = _panel_motion(panels, faces, pinned, v_tris, v_pre_all, post_state)
+        miter_stages = None
+        if mechanism is not None and fold_type == "miter_squash" and not staged_strip:
+            upper_m = {(pre_state[i].pos_4x, post_state[i].pos_4x) for i in moving_ids if pass_side[i] > 0}
+            joined_m = any((pre_state[i].pos_4x, post_state[i].pos_4x) in upper_m for i in moving_ids if pass_side[i] < 0)
+            deep_m = any(
+                math.dist(a, b) > sub * min(gw, gh)
+                for i in moving_ids for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
+            )
+            below_m = (
+                joined_m
+                and sum(pass_side[i] for i in moving_ids) < 0
+                and (deep_m or all(
+                    math.dist(a, b) <= 4 * sub * _MC_BELOW_LIFT_MAX_FRAC * max(gw, gh)
+                    for i in moving_ids
+                    for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
+                ))
+            )
+            stage_dir_m = -1 if (below_m or (not joined_m and sum(pass_side[i] for i in moving_ids) < 0)) else 1
+            miter_stages = _build_miter_stages(
+                topo, pre_state, post_state, moving_ids, moving_set, pass_side,
+                z_post_fn if z_post_fn is not None else attrgetter("z"), stage_dir_m,
+            )
+            if miter_stages is not None:
+                miter_stages["stage_dir"] = stage_dir_m
         step_cache = {
             "mechanism": mechanism,
+            "miter_stages": miter_stages,
             "hinge_refs": hinge_refs,
             "v_pre_all": v_pre_all,
             "hp_eff": hp_eff,
@@ -3740,9 +5008,211 @@ def _solve_multi_crease_3d(
             and all(motions[i] == motions[first] and pass_side[i] == pass_side[first] for i in moving_ids)
         )
     rank_mix = ease_s
-    if swivel_sides:
+    swivel_h_eff: Optional[List[float]] = None
+    swivel_s0_view: Dict[_MCVKey, int] = {}
+    swivel_s1_hinge: Dict[int, Tuple[int, float, int]] = {}
+    swivel_cover_hinge: Dict[int, Tuple[int, float, int]] = {}
+    swivel_stat_tid: Optional[int] = None
+    swivel_inner_ax: int = -1
+    if swivel_sides and strip_waypoints:
+        swivel_stat_tid = next(i for i in range(num_tris) if i not in moving_set)
+        stat_hq = hq_eff[swivel_stat_tid]
+        swivel_view = -1 if gx_fn(0) > gx_fn(2) else 1
+        m0_tids: List[int] = []
+        m0_only_tids: List[int] = []
+        m1_set: Set[int] = set()
+        s1_groups: Dict[Tuple[int, float], List[int]] = defaultdict(list)
+        s1_by_pos: Dict[Tuple[int, int], List[Tuple[int, int, float, int]]] = defaultdict(list)
+        for i in moving_ids:
+            v0 = pre_state[i].verts_2x
+            v1 = strip_waypoints[str(i)][0]
+            v2 = post_state[i].verts_2x
+            is_m0 = any(a[0] != b[0] or a[1] != b[1] for a, b in zip(v0, v1))
+            is_m1 = any(a[0] != b[0] or a[1] != b[1] for a, b in zip(v1, v2))
+            if is_m0:
+                m0_tids.append(i)
+                if not is_m1:
+                    m0_only_tids.append(i)
+            if is_m1:
+                m1_set.add(i)
+                for p, q in zip(v1, v2):
+                    if p[0] != q[0] or p[1] != q[1]:
+                        ax = 1 if p[0] == q[0] else 0
+                        h_2x = (p[ax] + q[ax]) / 2.0
+                        s1_v = swivel_view * swivel_sides[ax]
+                        swivel_s1_hinge[i] = (ax, h_2x, s1_v)
+                        s1_groups[(ax, h_2x)].append(i)
+                        s1_by_pos[post_state[i].pos_4x].append((i, ax, h_2x, s1_v))
+                        break
+        # Determine Stage-0 swing side per connected same-layer component from Stage-0-only landings.
+        m0_by_vk: Dict[_MCVKey, List[int]] = defaultdict(list)
+        for i in m0_tids:
+            for k in range(3):
+                m0_by_vk[_vkey(i, k)].append(i)
+        seen_m0: Set[int] = set()
+        s0_tri_view: Dict[int, int] = {}
+        for seed_i in m0_tids:
+            if seed_i in seen_m0:
+                continue
+            comp: List[int] = []
+            stk = [seed_i]
+            seen_m0.add(seed_i)
+            while stk:
+                u_i = stk.pop()
+                comp.append(u_i)
+                for k in range(3):
+                    for nb in m0_by_vk[_vkey(u_i, k)]:
+                        if nb not in seen_m0:
+                            seen_m0.add(nb)
+                            stk.append(nb)
+            vote = sum(1 if hq_eff[i] > stat_hq else -1 for i in comp if i not in m1_set)
+            s0_v = (1 if vote > 0 else -1) if vote != 0 else -swivel_view
+            for i in comp:
+                s0_tri_view[i] = s0_v
+                for k in range(3):
+                    swivel_s0_view[_vkey(i, k)] = s0_v
+        # Keep m0+m1 triangles on their Stage-0 arrival side of wp[0]-overlapping
+        # Stage-1 partners until Stage 1 rotates past vertical.
+        wp0_m1_only: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for i in m1_set:
+            if i not in s0_tri_view:
+                v1 = strip_waypoints[str(i)][0]
+                pk1 = (sum(p[0] for p in v1), sum(p[1] for p in v1))
+                wp0_m1_only[pk1].append(i)
+        h_mid: Dict[int, float] = {}
+        for i in m1_set:
+            if i not in s0_tri_view:
+                continue
+            s0_v = s0_tri_view[i]
+            v1 = strip_waypoints[str(i)][0]
+            pk1 = (sum(p[0] for p in v1), sum(p[1] for p in v1))
+            ov = [j for j in wp0_m1_only.get(pk1, ()) if (hq_eff[j] - stat_hq) * (hq_eff[i] - stat_hq) > 0]
+            if not ov:
+                continue
+            ref_h = min(hq_eff[j] for j in ov) if s0_v < 0 else max(hq_eff[j] for j in ov)
+            if (hq_eff[i] - ref_h) * s0_v < 0:
+                cand = ref_h + s0_v * max(0.05, abs(hq_eff[i] - ref_h))
+                if hq_eff[i] > stat_hq and cand <= stat_hq:
+                    cand = 0.5 * (stat_hq + ref_h)
+                elif hq_eff[i] < stat_hq and cand >= stat_hq:
+                    cand = 0.5 * (stat_hq + ref_h)
+                h_mid[i] = cand
+        swivel_inner_ax = -1
+        if swivel_sides[0] == swivel_sides[1]:
+            ax_dists: Dict[int, List[float]] = {0: [], 1: []}
+            for i, (ax, _, _) in swivel_s1_hinge.items():
+                ax_dists[ax].append(abs(hq_eff[i] - stat_hq))
+            if ax_dists[0] and ax_dists[1]:
+                m0_d = sum(ax_dists[0]) / len(ax_dists[0])
+                m1_d = sum(ax_dists[1]) / len(ax_dists[1])
+                if abs(m0_d - m1_d) > 1e-9:
+                    swivel_inner_ax = 0 if m0_d < m1_d else 1
+        r0 = _smooth_ramp(progress_t, 0.06, 0.20)
+        r1 = _smooth_ramp(progress_t, 0.28, 0.36) if swivel_inner_ax >= 0 else _smooth_ramp(progress_t, 0.30, 0.40)
+        swivel_h_eff = []
+        for tid in range(num_tris):
+            if tid in h_mid:
+                h_s0 = (1.0 - r0) * hp_eff[tid] + r0 * h_mid[tid]
+                swivel_h_eff.append((1.0 - r1) * h_s0 + r1 * hq_eff[tid])
+            else:
+                swivel_h_eff.append((1.0 - r0) * hp_eff[tid] + r0 * hq_eff[tid])
+        rank_mix = r0
+        # Identify Stage-0-only cover sheets that lie outside incoming Stage-1 flaps so they open cleanly.
+        cov_by_vk: Dict[_MCVKey, List[int]] = defaultdict(list)
+        for i in m0_only_tids:
+            for k in range(3):
+                cov_by_vk[_vkey(i, k)].append(i)
+        seen_cov: Set[int] = set()
+        for seed_i in m0_only_tids:
+            if seed_i in seen_cov:
+                continue
+            comp = []
+            stk = [seed_i]
+            seen_cov.add(seed_i)
+            while stk:
+                u_i = stk.pop()
+                comp.append(u_i)
+                for k in range(3):
+                    for nb in cov_by_vk[_vkey(u_i, k)]:
+                        if nb not in seen_cov:
+                            seen_cov.add(nb)
+                            stk.append(nb)
+            hinge_counts: Dict[Tuple[int, float, int], int] = defaultdict(int)
+            under_outer = False
+            outer_ax = (1 - swivel_inner_ax) if swivel_inner_ax >= 0 else -1
+            for i in comp:
+                hi = hq_eff[i]
+                for m_i, ax, h_2x, s1_v in s1_by_pos.get(post_state[i].pos_4x, ()):
+                    if ax == outer_ax and (hi - hq_eff[m_i]) * s1_v < 0:
+                        under_outer = True
+                    if (hi - hq_eff[m_i]) * s1_v > 0 and (hi - stat_hq) * s1_v > 0:
+                        hinge_counts[(ax, h_2x, s1_v)] += 1
+            if hinge_counts:
+                cands = hinge_counts
+                if swivel_inner_ax >= 0:
+                    pref_ax = swivel_inner_ax if under_outer else outer_ax
+                    filtered = {k: v for k, v in hinge_counts.items() if k[0] == pref_ax}
+                    if filtered:
+                        cands = filtered
+                best_h = max(cands.items(), key=lambda kv: (kv[0][0] == 0, kv[1], -kv[0][1]))[0]
+                for i in comp:
+                    swivel_cover_hinge[i] = best_h
+    elif swivel_sides:
         # Establish landing order while the panels are still in flight.
         rank_mix = _smooth_ramp(progress_t, 0.12, 0.40)
+    miter_sort_h: Optional[List[float]] = None
+    miter_h_states: Optional[List[List[float]]] = None
+    if step_cache["miter_stages"] is not None:
+        ms = step_cache["miter_stages"]
+        stages_m = ms["stages"]
+        intervals_m = ms["intervals"]
+        stage_dir_m = ms["stage_dir"]
+        h_states_m: List[List[float]] = [[hp_eff[i] for i in range(num_tris)]]
+        for _, _, act_set_m in stages_m[:-1]:
+            prev_h = h_states_m[-1]
+            inact_h = [prev_h[i] for i in moving_ids if i not in act_set_m]
+            act_h = [prev_h[i] for i in moving_ids if i in act_set_m]
+            nxt_h = list(prev_h)
+            if stage_dir_m > 0:
+                base_h = (max(inact_h) + 1.0) if inact_h else 0.0
+                hi_act = max(act_h)
+                for i in act_set_m:
+                    nxt_h[i] = base_h + (hi_act - prev_h[i])
+            else:
+                base_h = (min(inact_h) - 1.0) if inact_h else 0.0
+                lo_act = min(act_h)
+                for i in act_set_m:
+                    nxt_h[i] = base_h - (prev_h[i] - lo_act)
+            h_states_m.append(nxt_h)
+        h_states_m.append([hq_eff[i] for i in range(num_tris)])
+        miter_h_states = h_states_m
+        if progress_t <= intervals_m[0][0]:
+            miter_sort_h = h_states_m[0]
+        elif progress_t >= intervals_m[-1][1]:
+            miter_sort_h = h_states_m[-1]
+        else:
+            s_idx = len(intervals_m) - 1
+            for idx_m, (t0_m, t1_m) in enumerate(intervals_m):
+                if progress_t <= t1_m:
+                    s_idx = idx_m
+                    break
+            t0_m, t1_m = intervals_m[s_idx]
+            u_m = max(0.0, min(1.0, (progress_t - t0_m) / (t1_m - t0_m)))
+            w_m = _smooth_ramp(u_m, 0.25, 0.75)
+            h0_m = h_states_m[s_idx]
+            h1_m = h_states_m[s_idx + 1]
+            is_last_m = s_idx == len(intervals_m) - 1
+            miter_sort_h = [
+                ((1.0 - w_m) * h0_m[tid] + w_m * h1_m[tid])
+                if tid in moving_set
+                else (((1.0 - w_m) * hp_eff[tid] + w_m * hq_eff[tid]) if is_last_m else hp_eff[tid])
+                for tid in range(num_tris)
+            ]
+    elif step_cache["mechanism"] and fold_type == "miter_squash" and not staged_strip:
+        # Miter flaps pass vertical at t=0.30 (landing=0.60); complete tie-break
+        # stack_rank transitions around vertical instead of flipping flat layers at 50%.
+        r_m = _smooth_ramp(progress_t, 0.15, 0.45)
+        miter_sort_h = [(1.0 - r_m) * hp_eff[tid] + r_m * hq_eff[tid] for tid in range(num_tris)]
     if sink_arc:
         # Once the receiver and packet are parallel their separation
         # comes from layer ranks alone. Finish ordering before overlap.
@@ -3768,7 +5238,7 @@ def _solve_multi_crease_3d(
             )
 
     z_stat_base_of = [
-        base_hover + ((1.0 - rank_mix) * hp_eff[tid] + rank_mix * hq_eff[tid]) * layer_step
+        base_hover + (swivel_h_eff[tid] if swivel_h_eff is not None else ((1.0 - rank_mix) * hp_eff[tid] + rank_mix * hq_eff[tid])) * layer_step
         for tid in range(num_tris)
     ]
 
@@ -3803,9 +5273,9 @@ def _solve_multi_crease_3d(
     else:
         arch_sign_by_tid = [float(pass_side[tid]) for tid in range(num_tris)]
 
-    # Stop peeling the receiver as the miter passes vertical at t=0.30.
+    # Keep lifted pocket covers open until the miter lands at t=0.60.
     if step_cache["mechanism"] and fold_type == "miter_squash":
-        sin_progress *= 1 - _smooth_ramp(progress_t, 0.30, 0.42)
+        sin_progress *= 1 - _smooth_ramp(progress_t, 0.48, 0.60)
     if step_cache["mechanism"] and staged_strip:
         sin_progress = 0.
     peel_slope = _MC_POCKET_PEEL_SLOPE * sin_progress
@@ -4172,6 +5642,11 @@ def _solve_multi_crease_3d(
         # Start lining up the landing before the pocket clamps engage.
         # Otherwise the swivel can catch on the stationary edge.
         u_xy = min(1.0, max(0.0, (progress_t - 0.5) / (_MC_POCKET_CAP_T_END - 0.5)))
+        xy_align_w = _MC_MOV_MOV_XY_STIFFNESS * u_xy * u_xy * (3.0 - 2.0 * u_xy)
+    elif is_cp_collapse and not corridor_miter and not mc_lifted_set and not mc_lowered_set:
+        # Align steep non-pocket CP-collapse layers in XY right after vertical so
+        # co-moving faces do not slice across each other while settling in Z.
+        u_xy = min(1.0, max(0.0, (progress_t - 0.52) / (_MC_POCKET_CAP_T_END - 0.52)))
         xy_align_w = _MC_MOV_MOV_XY_STIFFNESS * u_xy * u_xy * (3.0 - 2.0 * u_xy)
     elif corridor_miter:
         xy_align_w = _MC_MOV_MOV_XY_STIFFNESS * late_weight
@@ -4887,6 +6362,7 @@ def _solve_multi_crease_3d(
             dx, dy = gx_fn(ex) - x, gy_fn(ey) - y
             pt[:] = x + along * dx, y + along * dy, z_vk_mean[vk] + height * math.hypot(dx, dy)
 
+    miter_plane_meta: Optional[Tuple[Any, int, bool, bool, bool, float]] = None
     if mechanism is not None:
         miter = fold_type == "miter_squash"
         twist = fold_type == "twist"
@@ -4907,19 +6383,57 @@ def _solve_multi_crease_3d(
             separate = _smooth_ramp(progress_t, 0.62, 0.68)
         else:
             separate = _smooth_ramp(progress_t, 0.84, 0.94)
-        separate = max(1 - _smooth_ramp(progress_t, 0.0, 0.12), separate)
+        miter_stages = step_cache["miter_stages"]
+        separate = max(1 - _smooth_ramp(progress_t, 0.0, 0.04 if miter_stages else 0.12), separate)
+        swivel_stage = 0
+        swivel_u = 0.0
+        miter_stage_idx = 0
         if planned:
             count = len(next(iter(planned.values()))) + 1
             phase = min(1.0, progress_t / 0.46) * count
             stage = min(int(phase), count - 1)
             u = phase - stage
+            swivel_stage = stage
+            swivel_u = u
             # Come to rest at the change of hinge and at pocket entry.
             angle = math.pi * (u**3 * (10 + u * (-15 + 6 * u)) if swivel_sides else u)
+        elif miter_stages:
+            intervals_m = miter_stages["intervals"]
+            if progress_t <= intervals_m[0][0]:
+                miter_stage_idx, u = 0, 0.0
+            elif progress_t >= intervals_m[-1][1]:
+                miter_stage_idx, u = len(intervals_m) - 1, 1.0
+            else:
+                miter_stage_idx = len(intervals_m) - 1
+                for idx_m, (t0_m, t1_m) in enumerate(intervals_m):
+                    if progress_t <= t1_m:
+                        miter_stage_idx = idx_m
+                        break
+                t0_m, t1_m = intervals_m[miter_stage_idx]
+                u = max(0.0, min(1.0, (progress_t - t0_m) / (t1_m - t0_m)))
+            angle = math.pi * (u**3 * (10 + u * (-15 + 6 * u)))
         else:
             landing = 0.46 if staged_strip else 0.60 if miter or twist else 0.85
             angle = math.pi * _smooth_ramp(progress_t, 0.0, landing)
         along = (1 - math.cos(angle)) / 2
         height = (-1 if staged_strip else 1) * math.sin(angle) / 2
+        swivel_u_ax = (swivel_u, swivel_u)
+        swivel_ang_ax = (angle, angle)
+        swivel_along_ax = (along, along)
+        swivel_height_ax = (height, height)
+        if swivel_sides and swivel_stage == 1 and swivel_inner_ax >= 0:
+            u_in = min(1.0, swivel_u / 0.72)
+            u_out = max(0.0, min(1.0, (swivel_u - 0.16) / 0.84))
+            a_in = math.pi * (u_in**3 * (10 + u_in * (-15 + 6 * u_in)))
+            a_out = math.pi * (u_out**3 * (10 + u_out * (-15 + 6 * u_out)))
+            if swivel_inner_ax == 0:
+                swivel_u_ax = (u_in, u_out)
+                swivel_ang_ax = (a_in, a_out)
+            else:
+                swivel_u_ax = (u_out, u_in)
+                swivel_ang_ax = (a_out, a_in)
+            swivel_along_ax = ((1 - math.cos(swivel_ang_ax[0])) / 2, (1 - math.cos(swivel_ang_ax[1])) / 2)
+            swivel_height_ax = (-math.sin(swivel_ang_ax[0]) / 2, -math.sin(swivel_ang_ax[1]) / 2)
         settle = _smooth_ramp(progress_t, 0.6, 0.85)
         # On deep miters, equal arc heights at the two corners leave
         # opposite hinge branches indistinguishable near vertical. Seed
@@ -4929,10 +6443,18 @@ def _solve_multi_crease_3d(
             for i in moving_ids for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
         )
         delta = []
+        ms_cur_v = miter_stages["stages"][miter_stage_idx][0] if miter_stages else None
+        ms_nxt_v = miter_stages["stages"][miter_stage_idx][1] if miter_stages else None
         for v, (x, y) in zip(mechanism.nodes, mechanism.rest):
             i, k = v_tris[v][0]
             a, b = post_state[i].verts_2x[k]
-            if analytic:
+            if miter_stages:
+                su, sw = ms_cur_v[i][k]
+                eu, ew = ms_nxt_v[i][k]
+                sx, sy = gx_fn(su), gy_fn(sw)
+                dx, dy = gx_fn(eu) - sx, gy_fn(ew) - sy
+                delta.append((sx - x + dx * along, sy - y + dy * along, math.hypot(dx, dy) * height))
+            elif analytic:
                 sx, sy = x, y
                 if planned:
                     points = planned[str(i)]
@@ -4944,12 +6466,23 @@ def _solve_multi_crease_3d(
                 dx, dy = gx_fn(a) - sx, gy_fn(b) - sy
                 # Opposing twist arms need opposite heights to select
                 # the same rotation branch on both sides of vertical.
-                dz = (dx if twist else math.hypot(dx, dy)) * height
+                cur_along = along
+                cur_height = height
+                if swivel_sides and stage and swivel_inner_ax >= 0:
+                    ax_v = int(dx == 0)
+                    cur_along = swivel_along_ax[ax_v]
+                    cur_height = swivel_height_ax[ax_v]
+                dz = (dx if twist else math.hypot(dx, dy)) * cur_height
                 if deep_miter:
-                    dz = abs((-dx if gx_fn(0) > gx_fn(2) else dx) + dy) * height
+                    dz = abs((-dx if gx_fn(0) > gx_fn(2) else dx) + dy) * cur_height
                 if swivel_sides:
-                    dz *= view * (-swivel_sides[int(dx == 0)] if stage else 1)
-                delta.append((sx - x + dx * along, sy - y + dy * along, dz))
+                    if stage:
+                        dz *= view * -swivel_sides[int(dx == 0)]
+                    elif v in swivel_s0_view:
+                        dz *= -swivel_s0_view[v]
+                    else:
+                        dz *= view
+                delta.append((sx - x + dx * cur_along, sy - y + dy * cur_along, dz))
             else:
                 px, py, pz = pos[v]
                 delta.append((
@@ -4964,7 +6497,7 @@ def _solve_multi_crease_3d(
             upper = {(pre_state[i].pos_4x, post_state[i].pos_4x) for i in moving_ids if pass_side[i] > 0}
             joined = any((pre_state[i].pos_4x, post_state[i].pos_4x) in upper for i in moving_ids if pass_side[i] < 0)
             side = 1
-        shifts = delta if planned else _fit_panel_motion(mechanism, delta, side, analytic and not staged_strip)
+        shifts = delta if (planned or miter_stages) else _fit_panel_motion(mechanism, delta, side, analytic and not staged_strip)
         rise = 0.0 if pinned else max(0.0, -min(dz for _, _, dz in shifts))
         top = (
             max((z for i, z in enumerate(z_stat_base_of) if i not in moving_set), default=base_hover)
@@ -4996,12 +6529,25 @@ def _solve_multi_crease_3d(
             depth_scale = clearance / max(clearance, max((p[2] for p in shifts), default=0.0))
         if joined and progress_t <= 0.5:
             top = min(top, base_hover + (1 + 2 * rank_mix) * layer_step)
+        if miter and not corridor_miter and not below:
+            mov_pos_4x = {pre_state[i].pos_4x for i in moving_ids} | {post_state[i].pos_4x for i in moving_ids}
+            ov_stat_top = max(
+                (
+                    z_stat_base_of[i]
+                    for i in range(num_tris)
+                    if i not in moving_set
+                    and (pre_state[i].pos_4x in mov_pos_4x or post_state[i].pos_4x in mov_pos_4x)
+                ),
+                default=base_hover,
+            )
+            if ov_stat_top > top:
+                top = ov_stat_top
 
         def sheet_z(v: _MCVKey) -> float:
             i = v_tris[v][0][0]
-            level = top if pass_side[i] > 0 else (top - 0.001 if joined else base_hover)
+            level = top if (pass_side[i] > 0 or joined) else base_hover
             if below:
-                level = base_hover + (0.001 if pass_side[i] > 0 else 0)
+                level = base_hover
             if swivel_sides:
                 level = receiver
             return level + separate * (z_vk_mean[v] - level)
@@ -5014,18 +6560,37 @@ def _solve_multi_crease_3d(
             direction = -1 if below or under_packet else pass_side[i] if miter and not joined else 1
             pos[v][:] = x + dx, y + dy, sheet_z(v) + rise + direction * dz * depth_scale
         layer_off_w = separate
+        if miter and not corridor_miter:
+            miter_plane_meta = (miter_stages, miter_stage_idx, joined, below, under_packet, separate)
         if staged_strip:
             skin = dict.fromkeys(moving_ids, 0.001)
             if swivel_sides:
-                # A folded-back pleat can have three coincident layers.
-                # Space the entire stack symmetrically around its path.
+                # Keep every moving layer strictly on its own side of the
+                # stationary receiver while preserving stack order.
                 stacks = {}
                 for i in moving_ids:
                     stacks.setdefault(partners.get(i, i), []).append(i)
+                stat_h_cur = swivel_h_eff[swivel_stat_tid] if (swivel_h_eff is not None and swivel_stat_tid is not None) else 0.0
+                stat_hq_cur = hq_eff[swivel_stat_tid] if swivel_stat_tid is not None else 0.0
                 for stack in stacks.values():
-                    stack.sort(key=z_stat_base_of.__getitem__)
-                    for rank, i in enumerate(stack):
-                        skin[i] = 0.001 * ((len(stack) - 1) / 2 - rank)
+                    if swivel_h_eff is not None and swivel_stat_tid is not None:
+                        below_s = [
+                            i for i in stack
+                            if swivel_h_eff[i] < stat_h_cur - 1e-9
+                            or (abs(swivel_h_eff[i] - stat_h_cur) <= 1e-9 and hq_eff[i] < stat_hq_cur)
+                        ]
+                        below_set = set(below_s)
+                        above_s = [i for i in stack if i not in below_set]
+                        below_s.sort(key=lambda i: (z_stat_base_of[i], hq_eff[i], i))
+                        above_s.sort(key=lambda i: (z_stat_base_of[i], hq_eff[i], i))
+                        for rank, i in enumerate(below_s):
+                            skin[i] = 0.001 * (len(below_s) - rank)
+                        for rank, i in enumerate(above_s):
+                            skin[i] = -0.001 * (rank + 1)
+                    else:
+                        stack.sort(key=z_stat_base_of.__getitem__)
+                        for rank, i in enumerate(stack):
+                            skin[i] = 0.001 * ((len(stack) - 1) / 2 - rank)
             else:
                 for i, j in partners.items():
                     skin[i if z_stat_base_of[i] < z_stat_base_of[j] else j] += 0.001
@@ -5042,14 +6607,62 @@ def _solve_multi_crease_3d(
             pts_m.append((pv[0], pv[1], z))
         raw_mov_verts[tid] = pts_m
 
+    swivel_planes: Dict[int, Tuple[Vec3, float]] = {}
+    if mechanism and swivel_sides and swivel_cover_hinge and swivel_stage == 1 and 0.0 < swivel_u < 1.0:
+        active_hinges: Set[Tuple[int, float, int]] = set()
+        for tid, hinge_key in swivel_cover_hinge.items():
+            ax, h_2x, s1_v = hinge_key
+            u_c = swivel_u_ax[ax]
+            if not (0.0 < u_c < 1.0):
+                continue
+            ang_c = swivel_ang_ax[ax]
+            phi = ang_c if u_c < 0.5 else (math.pi - ang_c)
+            cos_p = math.cos(phi)
+            sin_p = math.sin(phi)
+            active_hinges.add(hinge_key)
+            h_g = gx_fn(h_2x) if ax == 0 else gy_fn(h_2x)
+            pts_m = raw_mov_verts[tid]
+            c_ax = (pts_m[0][ax] + pts_m[1][ax] + pts_m[2][ax]) / 3.0
+            sign_r = 1.0 if c_ax >= h_g else -1.0
+            z_base_tri = (pts_m[0][2] + pts_m[1][2] + pts_m[2][2]) / 3.0
+            new_pts: List[Vec3] = []
+            for px, py, pz in pts_m:
+                if ax == 0:
+                    r = px - h_g
+                    new_pts.append((h_g + r * cos_p, py, pz + s1_v * abs(r) * sin_p))
+                else:
+                    r = py - h_g
+                    new_pts.append((px, h_g + r * cos_p, pz + s1_v * abs(r) * sin_p))
+            raw_mov_verts[tid] = new_pts
+            nrm = (-sign_r * s1_v * sin_p, 0.0, cos_p) if ax == 0 else (0.0, -sign_r * s1_v * sin_p, cos_p)
+            swivel_planes[tid] = (nrm, z_base_tri)
+        for tid, hinge_key in swivel_s1_hinge.items():
+            if hinge_key not in active_hinges:
+                continue
+            ax, h_2x, s1_v = hinge_key
+            u_c = swivel_u_ax[ax]
+            if not (0.5 <= u_c < 1.0):
+                continue
+            phi = math.pi - swivel_ang_ax[ax]
+            cos_p = math.cos(phi)
+            sin_p = math.sin(phi)
+            h_g = gx_fn(h_2x) if ax == 0 else gy_fn(h_2x)
+            v2 = post_state[tid].verts_2x
+            c_ax = sum(gx_fn(p[0]) if ax == 0 else gy_fn(p[1]) for p in v2) / 3.0
+            sign_r = 1.0 if c_ax >= h_g else -1.0
+            z_base_tri = receiver + separate * (z_stat_base_of[tid] - receiver) + rise - (1 - separate) * skin[tid]
+            nrm = (-sign_r * s1_v * sin_p, 0.0, cos_p) if ax == 0 else (0.0, -sign_r * s1_v * sin_p, cos_p)
+            swivel_planes[tid] = (nrm, z_base_tri)
+
+    use_mc_pockets = miter_plane_meta is None
     z_lift = 0.0
-    if has_below_base or mc_lowered_set or (is_cp_collapse and any(h_pre[tid] > 0 for tid in range(num_tris))):
+    if has_below_base or (use_mc_pockets and mc_lowered_set) or (is_cp_collapse and any(h_pre[tid] > 0 for tid in range(num_tris))):
         min_z = base_hover
         for pts_m in raw_mov_verts.values():
             for _, _, pz in pts_m:
                 if pz < min_z:
                     min_z = pz
-        if mc_lowered_set:
+        if use_mc_pockets and mc_lowered_set:
             for tid in mc_lowered_set:
                 zb = z_stat_base_of[tid]
                 if is_cp_collapse:
@@ -5066,13 +6679,33 @@ def _solve_multi_crease_3d(
         if min_z < base_hover:
             z_lift = base_hover - min_z
 
+    miter_h_arr: Optional[List[float]] = None
+    miter_h_lo = 0.0
+    miter_h_hi = 0.0
+    miter_eps_scale = 0.0
+    if miter_plane_meta is not None:
+        m_st_0, m_idx_0, _, _, _, m_sep_0 = miter_plane_meta
+        miter_h_arr = (
+            miter_h_states[m_idx_0]
+            if (m_st_0 is not None and miter_h_states is not None)
+            else [hp_eff[i] for i in range(num_tris)]
+        )
+        miter_h_lo = min(miter_h_arr)
+        miter_h_hi = max(miter_h_arr)
+        h_span = max(1.0, miter_h_hi - miter_h_lo + 2.0)
+        miter_eps_scale = min(1e-4, (0.25 * layer_step) / (2.0 * h_span)) * (1.0 - m_sep_0)
+
     out_tris = []
     mov_pts = []
     for tid in range(num_tris):
-        z_eff = (1.0 - rank_mix) * hp_eff[tid] + rank_mix * hq_eff[tid]
+        z_eff = (
+            swivel_h_eff[tid]
+            if swivel_h_eff is not None
+            else (miter_sort_h[tid] if miter_sort_h is not None else ((1.0 - rank_mix) * hp_eff[tid] + rank_mix * hq_eff[tid]))
+        )
         if tid not in moving_set:
             z_stat = z_stat_base_of[tid] + z_lift
-            if has_z_info and tid in mc_lifted_set:
+            if has_z_info and use_mc_pockets and tid in mc_lifted_set:
                 if is_cp_collapse:
                     cid = cp_lift_comp[tid]
                     pts_s = [_cp_rigid_pt(cid, True, px0, py0, z_stat) for px0, py0 in v_pre_all[tid]]
@@ -5089,7 +6722,7 @@ def _solve_multi_crease_3d(
                         pocket_side=1,
                     )
                 )
-            elif has_z_info and tid in mc_lowered_set:
+            elif has_z_info and use_mc_pockets and tid in mc_lowered_set:
                 if is_cp_collapse:
                     cid = cp_low_comp[tid]
                     pts_s = [_cp_rigid_pt(cid, False, px0, py0, z_stat) for px0, py0 in v_pre_all[tid]]
@@ -5126,13 +6759,45 @@ def _solve_multi_crease_3d(
                 (pts_m[1][0], pts_m[1][1], pts_m[1][2] + z_lift),
                 (pts_m[2][0], pts_m[2][1], pts_m[2][2] + z_lift),
             )
+            sw_pl = swivel_planes.get(tid)
+            p_nrm_m: Optional[Vec3] = sw_pl[0] if sw_pl is not None else None
+            p_off_m: Optional[float] = (sw_pl[1] + z_lift) if sw_pl is not None else None
+            if sw_pl is None and miter_plane_meta is not None and miter_h_arr is not None:
+                p0, p1, p2 = pts3
+                e1x, e1y, e1z = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                e2x, e2y, e2z = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                nx = e1y * e2z - e1z * e2y
+                ny = e1z * e2x - e1x * e2z
+                nz = e1x * e2y - e1y * e2x
+                n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+                if n_len > 1e-12:
+                    m_st, m_idx, m_joined, m_below, m_under, _ = miter_plane_meta
+                    if m_st is not None:
+                        mv = m_st["stages"][m_idx][0][tid]
+                        s0 = (gx_fn(mv[0][0]), gy_fn(mv[0][1]))
+                        s1 = (gx_fn(mv[1][0]), gy_fn(mv[1][1]))
+                        s2 = (gx_fn(mv[2][0]), gy_fn(mv[2][1]))
+                    else:
+                        s0, s1, s2 = v_pre_all[tid]
+                    area0 = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1])
+                    ws = 1.0 if area0 >= 0.0 else -1.0
+                    nx = (ws * nx) / n_len
+                    ny = (ws * ny) / n_len
+                    nz = (ws * nz) / n_len
+                    cx = (p0[0] + p1[0] + p2[0]) / 3.0
+                    cy = (p0[1] + p1[1] + p2[1]) / 3.0
+                    cz = (p0[2] + p1[2] + p2[2]) / 3.0
+                    dir_m = -1 if (m_below or m_under) else (pass_side[tid] if not m_joined else 1)
+                    h_ref = (miter_h_hi + 1.0) if dir_m >= 0 else (miter_h_lo - 1.0)
+                    p_nrm_m = (nx, ny, nz)
+                    p_off_m = cx * nx + cy * ny + cz * nz + (miter_h_arr[tid] - h_ref) * miter_eps_scale
             out_tris.append(
                 MultiCreaseTriResult(
                     verts_3d=pts3,
                     draw_pass=0 if (has_below_base and arch_sign_by_tid[tid] < 0.0) else 2,
                     stack_rank=z_eff,
-                    plane_normal=None,
-                    plane_offset=None,
+                    plane_normal=p_nrm_m,
+                    plane_offset=p_off_m,
                 )
             )
 
@@ -5158,10 +6823,28 @@ def _solve_multi_crease_3d(
             mov_pts.extend(out_tris[-1].verts_3d)
 
     if bend is not None:
+        strip_normal = getattr(bend, "strip_normal", None)
+        in_strip = getattr(bend, "in_strip", None)
         for i, tri in enumerate(out_tris):
             if i not in moving_set:
-                out_tris[i] = replace(tri, verts_3d=tuple(map(bend, tri.verts_3d)),
-                                      plane_normal=None, plane_offset=None)
+                if strip_normal is not None and in_strip is not None and in_strip(tri.verts_3d):
+                    p_nrm: Optional[Vec3] = strip_normal
+                    p_off: Optional[float] = (tri.verts_3d[0][2] + tri.verts_3d[1][2] + tri.verts_3d[2][2]) / 3.0
+                else:
+                    p_nrm = None
+                    p_off = None
+                out_tris[i] = replace(
+                    tri,
+                    verts_3d=tuple(map(bend, tri.verts_3d)),
+                    plane_normal=p_nrm,
+                    plane_offset=p_off,
+                )
+            elif strip_normal is not None:
+                out_tris[i] = replace(
+                    tri,
+                    plane_normal=strip_normal,
+                    plane_offset=z_stat_base_of[i] + z_lift,
+                )
         # A downward bend can carry the far edge below the table.
         lift = base_hover - min(z for tri in out_tris for _, _, z in tri.verts_3d)
         if lift > 0:
@@ -5682,7 +7365,42 @@ def build_step_3d_scene(
                     max_reach = abs(sd)
     arch_z_scale = 0.65 if max_reach > 1.8 else 0.78
 
+    hinge_stack_clear = False
+    if (
+        is_hinged_fold
+        and hinge is not None
+        and not locking_packet
+        and not split_tip
+        and not lifted_pocket_set
+        and step.fold_type in ("simple", "flap", "subset")
+    ):
+        mov_pre_mean: Dict[int, float] = {}
+        mov_pre_stacked: Set[int] = set()
+        for grp_ts in pre_by_pos.values():
+            grp_ids = [ts.tri_id for ts in grp_ts if ts.tri_id in moving_set]
+            if len(grp_ids) >= 2:
+                mzp = sum(h_pre[i] for i in grp_ids) / len(grp_ids)
+                mzq = sum(h_post[i] for i in grp_ids) / len(grp_ids)
+                if all((h_pre[i] - mzp) * (mzq - h_post[i]) >= -1e-9 for i in grp_ids):
+                    for i in grp_ids:
+                        mov_pre_mean[i] = mzp
+                        mov_pre_stacked.add(i)
+        for m_tid in moving_set:
+            is_stk = m_tid in mov_pre_stacked
+            m_base_h = mov_pre_mean[m_tid] if is_stk else h_pre[m_tid]
+            m_post = post_state[m_tid]
+            for other in post_by_pos[m_post.pos_4x]:
+                o_tid = other.tri_id
+                if o_tid not in moving_set and _z_post(m_post) > _z_post(other):
+                    s_top = max(h_pre[o_tid], h_post[o_tid])
+                    if s_top > m_base_h + (-1e-6 if is_stk else 1e-6):
+                        hinge_stack_clear = True
+                        break
+            if hinge_stack_clear:
+                break
+
     swing = t
+    s_late_mov = s_late
     h_post_eff: Mapping[int, float] = h_post
     if split_tip:
         # Only the triangular cover over the tucked half opens.
@@ -5703,6 +7421,13 @@ def build_step_3d_scene(
         swing = min(1.0, t / _LOCKING_SWING_END)
         sin_t = math.sin(math.pi * swing)
         peel_amp = max_reach * arch_z_scale * sin_t
+    elif hinge_stack_clear:
+        # Hold the moving stack vertical on the moving side while raising it to
+        # its destination rank over [0.50, 0.58], then complete the swing cleanly
+        # above all stationary landing layers without breaking t <= 0.5 watertightness.
+        s_late_mov = _smooth_ramp(t, 0.5, 0.58)
+        swing = t if t <= 0.5 else (0.5 if t <= 0.58 else 0.5 + 0.5 * (t - 0.58) / 0.42)
+        sin_t = math.sin(math.pi * swing)
 
     # Exact resting Z interpolating smoothly from local pre-fold stack rank to post-fold rank
     def _layer_z(active_rank: float) -> float:
@@ -5710,6 +7435,9 @@ def build_step_3d_scene(
 
     def _rest_z(zp_val: float, zq_val: float) -> float:
         return _layer_z((1.0 - s_late) * zp_val + s_late * zq_val)
+
+    def _rest_z_mov(zp_val: float, zq_val: float) -> float:
+        return _layer_z((1.0 - s_late_mov) * zp_val + s_late_mov * zq_val)
 
     # Detect "inner pocket" moving triangles (e.g., TL in Pinwheel Step 4): moving triangles at the
     # same z-layer as `lifted_pocket_set` that are physically edge-connected to `lifted_pocket_set`.
@@ -5828,7 +7556,7 @@ def build_step_3d_scene(
     # Group non-inner-pocket moving triangles by pre-fold stack to rotate multi-layer flaps
     # purely along their true surface normal N(theta) with zero tangential shear.
     mov_pre_stacks: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-    mov_stack_meta: Dict[int, Tuple[float, float, float]] = {}
+    mov_stack_meta: Dict[int, Tuple[float, float, float, float]] = {}
     if is_hinged_fold and hinge is not None:
         for tid in moving_set:
             if tid not in inner_pocket_mov:
@@ -5843,12 +7571,19 @@ def build_step_3d_scene(
                     max(abs(h_pre[i] - mean_zp), abs(mean_zq - h_post_eff[i])) for i in grp
                 )
                 xy_sep = min(layer_step, 0.14 / max(0.5, max_abs_d))
-                z_mid = _rest_z(mean_zp, mean_zq)
+                z_mid = _rest_z_mov(mean_zp, mean_zq)
+                w_vert = (
+                    _smooth_ramp(t, 0.39, 0.46) * (1.0 - _smooth_ramp(t, 0.58, 0.64))
+                    if hinge_stack_clear
+                    else 0.0
+                )
+                xy_sep_vert = max(0.50001 * xy_sep, min(xy_sep, 0.50001 * _LAYER_STEP_HINGED))
+                xy_sep_eff = xy_sep + w_vert * (xy_sep_vert - xy_sep)
                 for i in grp:
                     d0 = h_pre[i] - mean_zp
                     d1 = mean_zq - h_post_eff[i]
-                    dt = (1.0 - s_late) * d0 + s_late * d1
-                    mov_stack_meta[i] = (z_mid, dt, xy_sep)
+                    dt = (1.0 - s_late_mov) * d0 + s_late_mov * d1
+                    mov_stack_meta[i] = (z_mid, dt, dt - w_vert * max_abs_d, xy_sep_eff)
 
     # Hinge normal vector for computing tilted plane_normal N(theta)
     hinge_n: Vec2 = (0.0, 1.0)
@@ -5878,14 +7613,14 @@ def build_step_3d_scene(
     def _eval_moving_pt_single(px: float, py: float, zp_val: float, zq_val: float) -> Vec3:
         assert hinge is not None
         ha, hb = hinge
-        z_hinge = _rest_z(zp_val, zq_val)
+        z_hinge = _rest_z_mov(zp_val, zq_val)
         fx, fy, sdist, nx, ny = _project_point_to_line(px, py, ha, hb)
         x3 = fx + (sdist * cos_th) * nx
         y3 = fy + (sdist * cos_th) * ny
         z3 = max(0.03, z_hinge + abs(sdist) * sin_th * eff_arch_z)
         return (x3, y3, z3)
 
-    def _eval_moving_pt_stacked(px: float, py: float, z_mid: float, dt: float, xy_sep: float) -> Vec3:
+    def _eval_moving_pt_stacked(px: float, py: float, z_mid: float, dt: float, dt_xy: float, xy_sep: float) -> Vec3:
         assert hinge is not None
         ha, hb = hinge
         fx, fy, sdist, nx, ny = _project_point_to_line(px, py, ha, hb)
@@ -5893,8 +7628,8 @@ def build_step_3d_scene(
         n_horiz = (-sign_d * eff_arch_z * sin_th) / n_len_h
         n_vert = cos_th / n_len_h
         xy_w = 0.0 if abs(sdist) < 1e-9 else 1.0
-        x3 = fx + (sdist * cos_th + dt * xy_sep * n_horiz * xy_w) * nx
-        y3 = fy + (sdist * cos_th + dt * xy_sep * n_horiz * xy_w) * ny
+        x3 = fx + (sdist * cos_th + dt_xy * xy_sep * n_horiz * xy_w) * nx
+        y3 = fy + (sdist * cos_th + dt_xy * xy_sep * n_horiz * xy_w) * ny
         z3 = max(0.03, z_mid + abs(sdist) * sin_th * eff_arch_z + dt * layer_step * n_vert)
         return (x3, y3, z3)
 
@@ -5917,6 +7652,11 @@ def build_step_3d_scene(
             if step.fold_type == "cp_collapse"
             else None
         )
+        cp_pose_sol = (
+            _build_cp_pose_chain_solution(design, pre_state, post_state, moving_ids, step)
+            if (step.fold_type == "cp_collapse" and coarse_sol is None)
+            else None
+        )
         if coarse_sol is not None:
             mc_result = _eval_coarse_cp_3d(
                 coarse_sol,
@@ -5928,6 +7668,22 @@ def build_step_3d_scene(
                 t,
                 sin_t,
                 _LAYER_STEP_HINGED,
+                base_hover,
+            )
+        elif cp_pose_sol is not None:
+            mc_result = _eval_cp_pose_chain_3d(
+                cp_pose_sol,
+                pre_state,
+                post_state,
+                moving_set,
+                h_pre,
+                h_post,
+                _gx,
+                _gy,
+                underside_view,
+                t,
+                sin_t,
+                layer_step,
                 base_hover,
             )
         else:
@@ -6010,7 +7766,8 @@ def build_step_3d_scene(
 
         zp = h_pre[tid]
         zq = h_post_eff[tid]
-        z_rest_sort = (1.0 - s_late) * float(zp) + s_late * float(zq)
+        s_sort = s_late_mov if is_mov else s_late
+        z_rest_sort = (1.0 - s_sort) * float(zp) + s_sort * float(zq)
 
         verts_3d_list: List[Vec3] = []
         draw_pass = 1
@@ -6056,9 +7813,9 @@ def build_step_3d_scene(
                     plane_offset = None
             elif is_mov:
                 if tid in mov_stack_meta:
-                    z_mid, dt, xy_sep = mov_stack_meta[tid]
+                    z_mid, dt, dt_xy, xy_sep = mov_stack_meta[tid]
                     for px, py in v_pre_g:
-                        verts_3d_list.append(_eval_moving_pt_stacked(px, py, z_mid, dt, xy_sep))
+                        verts_3d_list.append(_eval_moving_pt_stacked(px, py, z_mid, dt, dt_xy, xy_sep))
                     if is_flat:
                         stack_rank = float(zq if t >= 0.5 else zp)
                         plane_normal = (0.0, 0.0, 1.0)
