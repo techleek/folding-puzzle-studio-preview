@@ -1573,17 +1573,33 @@ def _build_cp_pose_chain_solution(
     moving_ids: Sequence[int],
     step: FoldStep,
 ) -> Optional[Dict[str, Any]]:
-    """Build a cached pose-chain + rigid-bridge + XY-overlap DAG plan for coupled CP collapses."""
+    """Build a cached pose-chain (bridged when start and end poses are disconnected) + XY-overlap DAG plan for coupled CP collapses."""
     cp = step.compound_params or {}
     cp_tmpl = cp.get("cp_template")
     if (
         step.fold_type != "cp_collapse"
-        or (cp_tmpl is not None and cp_tmpl not in ("bilateral_double_pleat", "asym_chevron_double"))
+        or (
+            cp_tmpl is not None
+            and cp_tmpl not in (
+                "bilateral_double_pleat",
+                "asym_chevron_double",
+                "bilateral_band_pleat",
+                "asym_chevron_band",
+            )
+        )
         or cp.get("use_cp_pockets")
         or cp.get("strip_waypoints")
         or not moving_ids
         or len(moving_ids) > 256
-        or all(ts.z == 0 for ts in pre_state)
+        # Keep CP-solver single-sheet collapses (which carry cp_template,
+        # cp_name, or folded_edges) on the coarse/signed-arch solvers, while
+        # allowing guide-synthesized template-less single-sheet collapses
+        # (e.g. Master seed 13 Step 3) to route through the pose-chain solver
+        # instead of the legacy multi-crease fallback.
+        or (
+            (cp_tmpl is not None or bool(cp.get("folded_edges")) or bool(cp.get("cp_name")))
+            and all(ts.z == 0 for ts in pre_state)
+        )
     ):
         return None
 
@@ -1598,6 +1614,7 @@ def _build_cp_pose_chain_solution(
         moving_tup,
         tuple((ts.z, ts.nz, ts.verts_2x) for ts in pre_state),
         tuple((ts.z, ts.nz, ts.verts_2x) for ts in post_state),
+        tuple(step.crease_segments) if step.crease_segments else (),
     )
     if cache_key in _CP_POSE_CHAIN_CACHE:
         _CP_POSE_CHAIN_CACHE.move_to_end(cache_key)
@@ -1685,7 +1702,7 @@ def _build_cp_pose_chain_solution(
             known.add(best_v)
             todo.remove(best_v)
 
-        if len(poses) > 128:
+        if len(poses) > 256:
             return None
         si = -1
         ei = -1
@@ -1731,33 +1748,43 @@ def _build_cp_pose_chain_solution(
 
         p0, d0 = _bfs(si)
         if ei in p0:
-            # Single connected rigid half-turn component; leave to existing solver.
-            return None
-        p1, d1 = _bfs(ei)
-        best_bridge: Optional[Tuple[Tuple[int, int, int, int, int], int, int]] = None
-        for a_p in sorted(p0):
-            for b_p in sorted(p1):
-                vbad = _compat_violations(poses[a_p], poses[b_p])
-                chord_d2 = sum(_sq(poses[a_p][k], poses[b_p][k]) for k in range(n_v))
-                key_b = (vbad, d0[a_p] + d1[b_p], chord_d2, a_p, b_p)
-                if best_bridge is None or key_b < best_bridge[0]:
-                    best_bridge = (key_b, a_p, b_p)
-        if best_bridge is None:
-            return None
-        _, a_br, b_br = best_bridge
-        path0: List[int] = []
-        cur = a_br
-        while cur != -1:
-            path0.append(cur)
-            cur = p0[cur]
-        path0.reverse()
-        path1: List[int] = []
-        cur = b_br
-        while cur != -1:
-            path1.append(cur)
-            cur = p1[cur]
-        chain = path0 + path1
-        is_compat = [True] * (len(path0) - 1) + [False] + [True] * (len(path1) - 1)
+            # Leave single half-turn collapses to the existing solver; multi-stage
+            # compatible chains (e.g. asym_chevron_band) animate stage-by-stage here.
+            if d0[ei] < 2:
+                return None
+            chain: List[int] = []
+            cur = ei
+            while cur != -1:
+                chain.append(cur)
+                cur = p0[cur]
+            chain.reverse()
+            is_compat: List[bool] = [True] * (len(chain) - 1)
+        else:
+            p1, d1 = _bfs(ei)
+            best_bridge: Optional[Tuple[Tuple[int, int, int, int, int], int, int]] = None
+            for a_p in sorted(p0):
+                for b_p in sorted(p1):
+                    vbad = _compat_violations(poses[a_p], poses[b_p])
+                    chord_d2 = sum(_sq(poses[a_p][k], poses[b_p][k]) for k in range(n_v))
+                    key_b = (vbad, d0[a_p] + d1[b_p], chord_d2, a_p, b_p)
+                    if best_bridge is None or key_b < best_bridge[0]:
+                        best_bridge = (key_b, a_p, b_p)
+            if best_bridge is None:
+                return None
+            _, a_br, b_br = best_bridge
+            path0: List[int] = []
+            cur = a_br
+            while cur != -1:
+                path0.append(cur)
+                cur = p0[cur]
+            path0.reverse()
+            path1: List[int] = []
+            cur = b_br
+            while cur != -1:
+                path1.append(cur)
+                cur = p1[cur]
+            chain = path0 + path1
+            is_compat = [True] * (len(path0) - 1) + [False] + [True] * (len(path1) - 1)
 
         scale = 1.0 / (2.0 * sub)
         n_tris = len(pre_state)
@@ -1844,23 +1871,36 @@ def _build_cp_pose_chain_solution(
             z_pose[0][i] = (z_pre_shift + z_pre[i]) * ls_mono
             z_pose[n_stages][i] = z_post[i] * ls_mono
 
-        # Detect 2-ply rigid ARC flaps that flip together on their first move
-        # and land packed on `anc` in post_state order at pose[st_f + 1].
+        post_cells: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for i in range(n_tris):
+            post_cells[post_state[i].pos_4x].append(i)
+
+        # Detect multi-ply rigid ARC flaps that flip together on their first move
+        # and land packed on `anc` in post_state order at pose[st_f + 1],
+        # including right before a bridge stage (bridge lead-in clears layers).
+        # On the final stage (where z_pose[n_stages] is unpacked), if a flipped
+        # pack straddles intervening co-traveling ARC plies in the same
+        # (start, end) cell, unify all co-traveling ARC plies into one
+        # reversed-z_post flipped pack so every ply flips together cleanly
+        # without landing pass-throughs.
         flipped_packs: List[Tuple[int, List[int], int, float, float]] = []
+        co_trans_packs: List[Tuple[int, List[int], int]] = []
+        final_rev_packs: List[Tuple[int, List[int], int]] = []
         for tids in pre_cells.values():
             if len(tids) < 2:
                 continue
             st_f = first_mov[tids[0]]
             if (
-                st_f + 1 >= n_stages
-                or not is_compat[st_f + 1]
+                st_f >= n_stages
                 or any(first_mov[i] != st_f or all_motions[st_f][i][0] != "ARC" for i in tids)
             ):
                 continue
             u_flip = sorted(tids, key=lambda i: (z_pre[i], i))
             if not any(z_post[u_flip[k]] > z_post[u_flip[k + 1]] for k in range(len(u_flip) - 1)):
                 continue
+            va_stage = pose_tri_v[st_f]
             vb_stage = pose_tri_v[st_f + 1]
+            va0 = va_stage[u_flip[0]]
             vb0 = vb_stage[u_flip[0]]
             c0x = vb0[0][0] + vb0[1][0] + vb0[2][0]
             c0y = vb0[0][1] + vb0[1][1] + vb0[2][1]
@@ -1881,14 +1921,52 @@ def _build_cp_pose_chain_solution(
             if best_mag <= 1e-9:
                 continue
             anc = min(z_post[i] for i in u_flip)
-            flipped_packs.append((st_f, u_flip, anc, ux, uy))
+            # Only apply arc_ply when stage st_f actually flips 2D triangle
+            # orientation; flat-translating stacks keep constant z_pre ply
+            # separation through st_f until a later stage flips/separates them.
+            sa_a = (va0[1][0] - va0[0][0]) * (va0[2][1] - va0[0][1]) - (va0[1][1] - va0[0][1]) * (va0[2][0] - va0[0][0])
+            sa_b = (vb0[1][0] - vb0[0][0]) * (vb0[2][1] - vb0[0][1]) - (vb0[1][1] - vb0[0][1]) * (vb0[2][0] - vb0[0][0])
+            if sa_a * sa_b >= -1e-12:
+                co_trans_packs.append((st_f, u_flip, anc))
+                continue
+            max_zp = max(z_post[i] for i in u_flip)
+            u_flip_set = set(u_flip)
+            expanded_pack: Optional[List[int]] = None
+            if st_f == n_stages - 1 and st_f >= 1 and any(
+                o not in u_flip_set and anc < z_post[o] < max_zp
+                for o in post_cells[post_state[u_flip[0]].pos_4x]
+            ):
+                a0x = va0[0][0] + va0[1][0] + va0[2][0]
+                a0y = va0[0][1] + va0[1][1] + va0[2][1]
+                g_tids = [
+                    o
+                    for o in post_cells[post_state[u_flip[0]].pos_4x]
+                    if all_motions[st_f][o][0] == "ARC"
+                    and abs((va_stage[o][0][0] + va_stage[o][1][0] + va_stage[o][2][0]) - a0x) < 1e-5
+                    and abs((va_stage[o][0][1] + va_stage[o][1][1] + va_stage[o][2][1]) - a0y) < 1e-5
+                ]
+                g_rev = sorted(g_tids, key=lambda i: (-z_post[i], i))
+                u_pos = [g_rev.index(i) for i in u_flip if i in g_rev]
+                if len(u_pos) == len(u_flip) and u_pos == sorted(u_pos):
+                    expanded_pack = g_rev
+            if expanded_pack is not None:
+                anc_g = min(z_post[i] for i in expanded_pack)
+                flipped_packs.append((st_f, expanded_pack, anc_g, ux, uy))
+                final_rev_packs.append((st_f, expanded_pack, anc_g))
+            else:
+                flipped_packs.append((st_f, u_flip, anc, ux, uy))
 
         for s in range(1, n_stages):
             for i in range(n_tris):
                 z_pose[s][i] = z_post[i] * ls_mono
             for tids in pre_cells.values():
+                # Keep unmoved stacked plies in pre-fold order right up to the
+                # stage where they first move so stationary faces never swap early.
                 u_s = sorted((i for i in tids if first_mov[i] >= s), key=lambda i: (z_pre[i], i))
-                if len(u_s) >= 2 and any(z_post[u_s[k]] > z_post[u_s[k + 1]] for k in range(len(u_s) - 1)):
+                if (
+                    len(u_s) >= 2
+                    and any(z_post[u_s[k]] > z_post[u_s[k + 1]] for k in range(len(u_s) - 1))
+                ):
                     min_zp = min(z_post[i] for i in u_s)
                     k_u = len(u_s)
                     for r_u, i in enumerate(u_s):
@@ -1898,53 +1976,132 @@ def _build_cp_pose_chain_solution(
                     k_u = len(u_flip)
                     for r_u, i in enumerate(reversed(u_flip)):
                         z_pose[s][i] = (anc + (r_u / float(k_u)) * 0.5) * ls_mono
+            for st_f, u_trans, anc in co_trans_packs:
+                if s == st_f + 1:
+                    k_u = len(u_trans)
+                    for r_u, i in enumerate(u_trans):
+                        z_pose[s][i] = (anc + (r_u / float(k_u)) * 0.5) * ls_mono
+            for st_f, g_rev, anc_g in final_rev_packs:
+                if s == st_f:
+                    k_g = len(g_rev)
+                    for r_g, i in enumerate(g_rev):
+                        z_pose[s][i] = (anc_g + (r_g / float(k_g)) * 0.5) * ls_mono
+
+        layer_stride = 1 + len(flipped_packs) + len(co_trans_packs) + sum(len(g) for _, g, _ in final_rev_packs)
+        stat_zs_scaled = [z * layer_stride for z in stat_zs]
+        stat_ref_scaled = stat_ref * layer_stride
 
         stages: List[Tuple[bool, List[Tuple[Any, ...]], int, Dict[int, float], List[int], List[Optional[Tuple[float, float, float, float, float, float]]]]] = []
         for st in range(n_stages):
             compat = is_compat[st]
             motions = all_motions[st]
-            stage_layer = list(z_post)
+            stage_layer = [z * layer_stride for z in z_post]
             zp_a = z_pose[st]
             zp_b = z_pose[st + 1]
             if st + 1 < n_stages:
                 for tids in pre_cells.values():
                     u_next = sorted((i for i in tids if first_mov[i] >= st + 1), key=lambda i: (z_pre[i], i))
-                    if len(u_next) >= 2 and any(z_post[u_next[k]] > z_post[u_next[k + 1]] for k in range(len(u_next) - 1)):
+                    if (
+                        len(u_next) >= 2
+                        and any(z_post[u_next[k]] > z_post[u_next[k + 1]] for k in range(len(u_next) - 1))
+                    ):
                         anc = min(z_post[i] for i in u_next)
                         for i in u_next:
-                            stage_layer[i] = anc
+                            stage_layer[i] = anc * layer_stride
 
             arc_ply: List[Optional[Tuple[float, float, float, float, float, float]]] = [None] * n_tris
-            for st_f, u_flip, anc, ux, uy in flipped_packs:
+            for c_idx, (st_f, u_trans, anc) in enumerate(co_trans_packs):
+                if st == st_f:
+                    trans_layer = anc * layer_stride + 1 + len(flipped_packs) + c_idx
+                    for i in u_trans:
+                        stage_layer[i] = trans_layer
+
+            rev_sub_off = 0
+            for st_f, g_rev, anc_g in final_rev_packs:
+                if st == st_f - 1:
+                    base_sub = anc_g * layer_stride + 1 + len(flipped_packs) + len(co_trans_packs) + rev_sub_off
+                    refl_by_start: Dict[Tuple[int, int], List[Tuple[int, int]]] = defaultdict(list)
+                    va_st = pose_tri_v[st]
+                    for r_g, i in enumerate(g_rev):
+                        stage_layer[i] = base_sub + r_g
+                        if motions[i][0] == "REFL":
+                            va_i = va_st[i]
+                            ck = (
+                                int(round((va_i[0][0] + va_i[1][0] + va_i[2][0]) * 1000.0)),
+                                int(round((va_i[0][1] + va_i[1][1] + va_i[2][1]) * 1000.0)),
+                            )
+                            refl_by_start[ck].append((r_g, i))
+                    for grp in refl_by_start.values():
+                        if len(grp) < 2:
+                            continue
+                        g_ids = [i for _, i in grp]
+                        if any(zp_a[g_ids[k]] > zp_a[g_ids[k + 1]] for k in range(len(g_ids) - 1)):
+                            m0 = motions[g_ids[0]]
+                            ux_r = -m0[8] * m0[1]
+                            uy_r = -m0[8] * m0[2]
+                            z_mid_in = sum(zp_a[i] for i in g_ids) / len(g_ids)
+                            z_mid_out = sum(zp_b[i] for i in g_ids) / len(g_ids)
+                            pack_sub = base_sub + grp[0][0]
+                            for i in g_ids:
+                                stage_layer[i] = pack_sub
+                                arc_ply[i] = (z_mid_in, z_mid_out, zp_a[i] - z_mid_in, zp_b[i] - z_mid_out, ux_r, uy_r)
+                rev_sub_off += len(g_rev)
+
+            for p_idx, (st_f, u_flip, anc, ux, uy) in enumerate(flipped_packs):
                 if st == st_f:
                     z_mid_in = sum(zp_a[i] for i in u_flip) / len(u_flip)
                     z_mid_out = sum(zp_b[i] for i in u_flip) / len(u_flip)
+                    # Give each flipped_pack its own sub-layer strictly between
+                    # anc and anc + 1 so unrelated cells sharing anc are still
+                    # separated by the DAG rather than colliding unchecked.
+                    pack_layer = anc * layer_stride + 1 + p_idx
                     for i in u_flip:
-                        stage_layer[i] = anc
+                        stage_layer[i] = pack_layer
                         arc_ply[i] = (z_mid_in, z_mid_out, zp_a[i] - z_mid_in, zp_b[i] - z_mid_out, ux, uy)
 
             layer_tris: Dict[int, List[int]] = defaultdict(list)
             for i in range(n_tris):
                 layer_tris[stage_layer[i]].append(i)
             layers_sorted = sorted(layer_tris.keys())
-            thresholds = [-1, layers_sorted[-1] + 1] + list(stat_zs)
+            thresholds = [-1, layers_sorted[-1] + 1] + list(stat_zs_scaled)
 
+            # In non-compatible bridge stages, smooth vertical layer separation
+            # (sh_zl) leads over u in [0, 0.12] before rigid-body tilt begins on
+            # [0.12, 1.0] so packed static stacks and flipped_packs clear without
+            # bridge-entry crossings or a sharp 1% Z jump at stage start.
             sample_us = (
-                (0.10, 0.28, 0.46, 0.49, 0.51, 0.54, 0.72, 0.90)
+                (
+                    0.06, 0.12, 0.18, 0.24, 0.30, 0.36, 0.42, 0.46, 0.49,
+                    0.51, 0.54, 0.58, 0.64, 0.70, 0.76, 0.82, 0.88, 0.94,
+                )
                 if compat
-                else (0.04, 0.10, 0.16, 0.22, 0.28, 0.34, 0.40, 0.46, 0.49, 0.51, 0.54, 0.60, 0.66, 0.72, 0.78, 0.84, 0.90, 0.96)
+                else (
+                    0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.36, 0.40, 0.44, 0.48,
+                    0.51, 0.54, 0.55, 0.56, 0.57, 0.59, 0.62, 0.66, 0.70, 0.74,
+                    0.78, 0.82, 0.86, 0.90, 0.94, 0.97,
+                )
             )
             margin = 0.035 if compat else 0.055
             req4: Dict[Tuple[int, int], List[float]] = {}
 
             for u_s in sample_us:
-                ang = math.pi * u_s
+                if compat:
+                    ang = math.pi * u_s
+                    sh_zl = math.sin(ang)
+                    sh_dp = sh_zl
+                else:
+                    eu_z = u_s * u_s * (3.0 - 2.0 * u_s)
+                    sh_zl = math.sin(math.pi * eu_z)
+                    um = max(0.0, min(1.0, (u_s - 0.12) / 0.88))
+                    eum = um * um * (3.0 - 2.0 * um)
+                    ang = math.pi * eum
+                    sh_dp = math.sin(ang)
                 cos_a = math.cos(ang)
                 al = 0.5 * (1.0 - cos_a)
-                sh = math.sin(ang)
-                sh2 = sh * sh
+                sh2 = sh_dp * sh_dp
                 sh_dn = sh2 * sh2
-                sh_denom = sh if sh > 0.15 else 0.15
+                dp_ratio = sh_dp / sh_zl if sh_zl > 1e-9 else 0.0
+                sh_denom = sh_zl if sh_zl > 0.10 else 0.10
                 tri_xy: List[Tuple[Vec2, Vec2, Vec2]] = []
                 tri_xy_p: List[Tuple[Vec2, Vec2, Vec2]] = []
                 tri_xy_m: List[Tuple[Vec2, Vec2, Vec2]] = []
@@ -1954,6 +2111,8 @@ def _build_cp_pose_chain_solution(
                 tri_zb: List[float] = []
                 for i in range(n_tris):
                     xy, dp = _cp_pose_eval_tri_xy_dpos(motions[i], ang, al, z_scale)
+                    if not compat:
+                        dp = (dp[0] * dp_ratio, dp[1] * dp_ratio, dp[2] * dp_ratio)
                     tri_xy.append(xy)
                     tri_dp.append(dp)
                     ap = arc_ply[i]
@@ -2151,9 +2310,9 @@ def _build_cp_pose_chain_solution(
                             if g > 0.0 and zl[za] + g > best_z:
                                 best_z = zl[za] + g
                     zl[zb] = best_z
-                shift = zl.get(stat_ref, 0.0)
+                shift = zl.get(stat_ref_scaled, 0.0)
                 zl = {k: v - shift for k, v in zl.items()}
-                stat_vals = [zl[z] for z in stat_zs if z in zl]
+                stat_vals = [zl[z] for z in stat_zs_scaled if z in zl]
                 stat_gap = (max(stat_vals) - min(stat_vals)) if len(stat_vals) > 1 else 0.0
                 span = max(zl.values()) - min(zl.values())
                 score = (int(math.floor(stat_gap * 1e4 + 0.5)), int(math.floor(span * 1e4 + 0.5)), thr)
@@ -2162,6 +2321,74 @@ def _build_cp_pose_chain_solution(
             assert best_choice is not None
             _, best_thr, best_zl = best_choice
             stages.append((compat, motions, best_thr, best_zl, stage_layer, arc_ply))
+
+        def _build_crease_edges(underside: bool) -> List[Tuple[int, int, int, float, float, str]]:
+            if not step.crease_segments:
+                return []
+            top_tris: Set[int] = set()
+            for tids in pre_cells.values():
+                best_t = (
+                    min(tids, key=lambda i: (z_pre[i], i))
+                    if underside
+                    else max(tids, key=lambda i: (z_pre[i], i))
+                )
+                top_tris.add(best_t)
+            pre_xy = pose_tri_v[0]
+            edge_best: Dict[
+                Tuple[int, int, int, int],
+                Tuple[Tuple[int, int], int, int, int, float, float, str],
+            ] = {}
+            for (ax, ay), (bx, by), pol in step.crease_segments:
+                dx = bx - ax
+                dy = by - ay
+                seg_len2 = dx * dx + dy * dy
+                if seg_len2 < 1e-12:
+                    continue
+                seg_len = math.sqrt(seg_len2)
+                for tid in top_tris:
+                    v = pre_xy[tid]
+                    for k0, k1 in ((0, 1), (1, 2), (2, 0)):
+                        x0, y0 = v[k0]
+                        x1, y1 = v[k1]
+                        if (
+                            abs((x0 - ax) * dy - (y0 - ay) * dx) > 1e-4 * seg_len
+                            or abs((x1 - ax) * dy - (y1 - ay) * dx) > 1e-4 * seg_len
+                        ):
+                            continue
+                        ex = x1 - x0
+                        ey = y1 - y0
+                        elen2 = ex * ex + ey * ey
+                        if elen2 < 1e-12:
+                            continue
+                        sa = ((ax - x0) * ex + (ay - y0) * ey) / elen2
+                        sb = ((bx - x0) * ex + (by - y0) * ey) / elen2
+                        s_lo = max(0.0, min(sa, sb))
+                        s_hi = min(1.0, max(sa, sb))
+                        if s_hi - s_lo <= 1e-4:
+                            continue
+                        if s_lo < 1e-6:
+                            s_lo = 0.0
+                        if s_hi > 1.0 - 1e-6:
+                            s_hi = 1.0
+                        cx0 = x0 + s_lo * ex
+                        cy0 = y0 + s_lo * ey
+                        cx1 = x0 + s_hi * ex
+                        cy1 = y0 + s_hi * ey
+                        p0k = (int(round(cx0 * 1000.0)), int(round(cy0 * 1000.0)))
+                        p1k = (int(round(cx1 * 1000.0)), int(round(cy1 * 1000.0)))
+                        ek = (
+                            (p0k[0], p0k[1], p1k[0], p1k[1])
+                            if p0k <= p1k
+                            else (p1k[0], p1k[1], p0k[0], p0k[1])
+                        )
+                        pri = (-z_post[tid], tid) if underside else (z_post[tid], tid)
+                        cur = edge_best.get(ek)
+                        if cur is None or pri > cur[0]:
+                            edge_best[ek] = (pri, tid, k0, k1, s_lo, s_hi, pol)
+            return [
+                (tid, k0, k1, s_lo, s_hi, pol)
+                for _, (_, tid, k0, k1, s_lo, s_hi, pol) in sorted(edge_best.items())
+            ]
 
         return {
             "stages": stages,
@@ -2178,6 +2405,8 @@ def _build_cp_pose_chain_solution(
             "z_scale": z_scale,
             "post_xy": pose_tri_v[-1],
             "gw": float(gw),
+            "crease_edges_front": _build_crease_edges(False),
+            "crease_edges_back": _build_crease_edges(True),
         }
 
     sol = _compute()
@@ -2203,8 +2432,32 @@ def _eval_cp_pose_chain_3d(
     layer_step: float,
     base_hover: float,
 ) -> MultiCreaseSolveResult:
-    """Evaluate cached bridged pose-chain CP collapse solution at progress `t`."""
+    """Evaluate cached pose-chain CP collapse solution (bridged when disconnected) at progress `t`."""
     num_tris = len(pre_state)
+
+    def _eval_creases(
+        tris_out: Sequence[MultiCreaseTriResult],
+    ) -> Optional[List[Tuple[Vec3, Vec3, str]]]:
+        # Map every crease directly onto its owning triangle's 3D edge so
+        # separated layers never bridge across empty air with floating chords.
+        edges: List[Tuple[int, int, int, float, float, str]] = sol[
+            "crease_edges_back" if underside_view else "crease_edges_front"
+        ]
+        if not edges:
+            return None
+        creases: List[Tuple[Vec3, Vec3, str]] = []
+        for tid, k0, k1, s_lo, s_hi, pol in edges:
+            pts3 = tris_out[tid].verts_3d
+            a3, b3 = pts3[k0], pts3[k1]
+            dx3, dy3, dz3 = b3[0] - a3[0], b3[1] - a3[1], b3[2] - a3[2]
+            pol_v = ("V" if pol == "M" else ("M" if pol == "V" else pol)) if underside_view else pol
+            creases.append((
+                (a3[0] + s_lo * dx3, a3[1] + s_lo * dy3, a3[2] + s_lo * dz3 + 0.025),
+                (a3[0] + s_hi * dx3, a3[1] + s_hi * dy3, a3[2] + s_hi * dz3 + 0.025),
+                pol_v,
+            ))
+        return creases
+
     if sin_t < 1e-6:
         use_post = t >= 0.5
         out_tris: List[MultiCreaseTriResult] = []
@@ -2227,7 +2480,12 @@ def _eval_cp_pose_chain_3d(
             )
             if tid in moving_set:
                 mov_pts.extend(pts3)
-        return MultiCreaseSolveResult(tris=out_tris, moving_pts=mov_pts, hover_lift=0.0)
+        return MultiCreaseSolveResult(
+            tris=out_tris,
+            moving_pts=mov_pts,
+            hover_lift=0.0,
+            coarse_creases_3d=_eval_creases(out_tris),
+        )
 
     gw: float = sol["gw"]
     z_pre: List[int] = sol["z_pre"]
@@ -2266,7 +2524,12 @@ def _eval_cp_pose_chain_3d(
             )
             if tid in moving_set:
                 mov_pts.extend(pts3)
-        return MultiCreaseSolveResult(tris=out_tris, moving_pts=mov_pts, hover_lift=0.0)
+        return MultiCreaseSolveResult(
+            tris=out_tris,
+            moving_pts=mov_pts,
+            hover_lift=0.0,
+            coarse_creases_3d=_eval_creases(out_tris),
+        )
 
     intervals: List[Tuple[float, float]] = sol["intervals"]
     st = len(intervals) - 1
@@ -2276,14 +2539,23 @@ def _eval_cp_pose_chain_3d(
             break
     t0_s, t1_s = intervals[st]
     u = max(0.0, min(1.0, (t - t0_s) / (t1_s - t0_s)))
-    eu = u * u * (3.0 - 2.0 * u)
-    ang = math.pi * eu
+    compat, motions, thr, zl, stage_layer, arc_ply = sol["stages"][st]
+    if compat:
+        eu = u * u * (3.0 - 2.0 * u)
+        ang = math.pi * eu
+        sh_zl = math.sin(ang)
+        sh_dp = sh_zl
+    else:
+        eu_z = u * u * (3.0 - 2.0 * u)
+        sh_zl = math.sin(math.pi * eu_z)
+        um = max(0.0, min(1.0, (u - 0.12) / 0.88))
+        eu = um * um * (3.0 - 2.0 * um)
+        ang = math.pi * eu
+        sh_dp = math.sin(ang)
     cos_a = math.cos(ang)
     al = 0.5 * (1.0 - cos_a)
-    sh = math.sin(ang)
-    sh2 = sh * sh
+    sh2 = sh_dp * sh_dp
     sh_dn = sh2 * sh2
-    _, motions, thr, zl, stage_layer, arc_ply = sol["stages"][st]
     zp_a: List[float] = sol["z_pose"][st]
     zp_b: List[float] = sol["z_pose"][st + 1]
 
@@ -2299,7 +2571,7 @@ def _eval_cp_pose_chain_3d(
         if ap is not None:
             zmi, zmo, w0, w1, ux, uy = ap
             dz_ply = (w0 * cos_a) if cos_a >= 0.0 else (-w1 * cos_a)
-            z_base_c = (1.0 - al) * zmi + al * zmo + dz_ply + sh * zl[zp]
+            z_base_c = (1.0 - al) * zmi + al * zmo + dz_ply + sh_zl * zl[zp]
             dn = s_t * (0.5 * (w0 - w1)) * sh_dn
             xy = (
                 (xy[0][0] + dn * ux, xy[0][1] + dn * uy),
@@ -2307,10 +2579,10 @@ def _eval_cp_pose_chain_3d(
                 (xy[2][0] + dn * ux, xy[2][1] + dn * uy),
             )
         else:
-            z_base_c = (1.0 - al) * zp_a[tid] + al * zp_b[tid] + sh * zl[zp]
-        c0 = z_base_c + sh * s_t * dp[0]
-        c1 = z_base_c + sh * s_t * dp[1]
-        c2 = z_base_c + sh * s_t * dp[2]
+            z_base_c = (1.0 - al) * zp_a[tid] + al * zp_b[tid] + sh_zl * zl[zp]
+        c0 = z_base_c + sh_dp * s_t * dp[0]
+        c1 = z_base_c + sh_dp * s_t * dp[1]
+        c2 = z_base_c + sh_dp * s_t * dp[2]
         if underside_view:
             z_base_v = max_z_mono - z_base_c
             z0, z1, z2 = max_z_mono - c0, max_z_mono - c1, max_z_mono - c2
@@ -2360,7 +2632,7 @@ def _eval_cp_pose_chain_3d(
             (rv[1][0], rv[1][1], z_lift + (rv[1][2] - min_z) + delta),
             (rv[2][0], rv[2][1], z_lift + (rv[2][2] - min_z) + delta),
         )
-        is_flat_tri = sh < 1e-6 or motions[tid][0] in ("STAT", "TRANS", "ROT")
+        is_flat_tri = sh_dp < 1e-6 or motions[tid][0] in ("STAT", "TRANS", "ROT")
         z_rank = (z_base_views[tid] - min_z) + delta - min_adj
         out_tris.append(
             MultiCreaseTriResult(
@@ -2373,7 +2645,12 @@ def _eval_cp_pose_chain_3d(
         )
         if tid in moving_set:
             mov_pts.extend(pts3)
-    return MultiCreaseSolveResult(tris=out_tris, moving_pts=mov_pts, hover_lift=0.0)
+    return MultiCreaseSolveResult(
+        tris=out_tris,
+        moving_pts=mov_pts,
+        hover_lift=0.0,
+        coarse_creases_3d=_eval_creases(out_tris),
+    )
 
 
 _MCVKey = Tuple[int, int, int]
@@ -4080,17 +4357,21 @@ def _solve_squash_3d(
         )
     if not is_flat:
         # Hold the entire lifted flap B above/below D's active rest rank while open
-        # so D cannot pierce B or invert painter order in late fold steps.
-        if z_dir > 0.0:
-            b_rank_floor = max(rank_of[tid] for tid in d_tids) + 1.0
-            for tid in b_tids:
-                if rank_of[tid] < b_rank_floor:
-                    rank_of[tid] = b_rank_floor
-        else:
-            b_rank_cap = min(rank_of[tid] for tid in d_tids) - 1.0
-            for tid in b_tids:
-                if rank_of[tid] > b_rank_cap:
-                    rank_of[tid] = b_rank_cap
+        # so D cannot pierce B or invert painter order in late fold steps, while
+        # relaxing smoothly to h_pre/h_post as alpha closes to 0 at endpoints.
+        u_b = min(1.0, max(0.0, alpha / max(1e-6, 0.012 * _SQUASH_OPEN_RAD)))
+        b_open_w = u_b * u_b * (3.0 - 2.0 * u_b)
+        if b_open_w > 0.0:
+            if z_dir > 0.0:
+                b_rank_floor = max(rank_of[tid] for tid in d_tids) + 1.0
+                for tid in b_tids:
+                    if rank_of[tid] < b_rank_floor:
+                        rank_of[tid] += b_open_w * (b_rank_floor - rank_of[tid])
+            else:
+                b_rank_cap = min(rank_of[tid] for tid in d_tids) - 1.0
+                for tid in b_tids:
+                    if rank_of[tid] > b_rank_cap:
+                        rank_of[tid] += b_open_w * (b_rank_cap - rank_of[tid])
 
     raw_verts: List[Tuple[Vec3, Vec3, Vec3]] = []
     min_z = base_hover
@@ -4887,16 +5168,41 @@ def _solve_multi_crease_3d(
                 math.dist(a, b) > sub * min(gw, gh)
                 for i in moving_ids for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
             )
+            sum_ps_m = sum(pass_side[i] for i in moving_ids)
+            mov_under_stat_m = False
+            if joined_m and z_post_fn is not None:
+                stat_max_m: Dict[Tuple[int, int], int] = {}
+                mov_max_m: Dict[Tuple[int, int], int] = {}
+                for i in range(num_tris):
+                    p4 = post_state[i].pos_4x
+                    zv = z_post_fn(post_state[i])
+                    if i not in moving_set:
+                        if p4 not in stat_max_m or zv > stat_max_m[p4]:
+                            stat_max_m[p4] = zv
+                    else:
+                        if p4 not in mov_max_m or zv > mov_max_m[p4]:
+                            mov_max_m[p4] = zv
+                top_stat_m = 0
+                top_mov_m = 0
+                for p4, m_max in mov_max_m.items():
+                    s_max = stat_max_m.get(p4)
+                    if s_max is not None:
+                        if s_max > m_max:
+                            top_stat_m += 1
+                        else:
+                            top_mov_m += 1
+                if top_stat_m > top_mov_m:
+                    mov_under_stat_m = True
             below_m = (
                 joined_m
-                and sum(pass_side[i] for i in moving_ids) < 0
+                and (sum_ps_m < 0 or mov_under_stat_m)
                 and (deep_m or all(
                     math.dist(a, b) <= 4 * sub * _MC_BELOW_LIFT_MAX_FRAC * max(gw, gh)
                     for i in moving_ids
                     for a, b in zip(pre_state[i].verts_2x, post_state[i].verts_2x)
                 ))
             )
-            stage_dir_m = -1 if (below_m or (not joined_m and sum(pass_side[i] for i in moving_ids) < 0)) else 1
+            stage_dir_m = -1 if (below_m or (not joined_m and sum_ps_m < 0)) else 1
             miter_stages = _build_miter_stages(
                 topo, pre_state, post_state, moving_ids, moving_set, pass_side,
                 z_post_fn if z_post_fn is not None else attrgetter("z"), stage_dir_m,
@@ -5045,10 +5351,15 @@ def _solve_multi_crease_3d(
                         s1_by_pos[post_state[i].pos_4x].append((i, ax, h_2x, s1_v))
                         break
         # Determine Stage-0 swing side per connected same-layer component from Stage-0-only landings.
+        # Only connect across vertices that actually move in Stage 0 so static Stage-0 hinge
+        # vertices never glue opposite-side wings into one component.
         m0_by_vk: Dict[_MCVKey, List[int]] = defaultdict(list)
         for i in m0_tids:
+            v0 = pre_state[i].verts_2x
+            v1 = strip_waypoints[str(i)][0]
             for k in range(3):
-                m0_by_vk[_vkey(i, k)].append(i)
+                if v0[k][0] != v1[k][0] or v0[k][1] != v1[k][1]:
+                    m0_by_vk[_vkey(i, k)].append(i)
         seen_m0: Set[int] = set()
         s0_tri_view: Dict[int, int] = {}
         for seed_i in m0_tids:
@@ -5060,17 +5371,26 @@ def _solve_multi_crease_3d(
             while stk:
                 u_i = stk.pop()
                 comp.append(u_i)
+                v0_u = pre_state[u_i].verts_2x
+                v1_u = strip_waypoints[str(u_i)][0]
                 for k in range(3):
+                    if v0_u[k][0] == v1_u[k][0] and v0_u[k][1] == v1_u[k][1]:
+                        continue
                     for nb in m0_by_vk[_vkey(u_i, k)]:
                         if nb not in seen_m0:
                             seen_m0.add(nb)
                             stk.append(nb)
             vote = sum(1 if hq_eff[i] > stat_hq else -1 for i in comp if i not in m1_set)
+            if vote == 0:
+                vote = sum(1 if hq_eff[i] > stat_hq else -1 for i in comp)
             s0_v = (1 if vote > 0 else -1) if vote != 0 else -swivel_view
             for i in comp:
                 s0_tri_view[i] = s0_v
+                v0_i = pre_state[i].verts_2x
+                v1_i = strip_waypoints[str(i)][0]
                 for k in range(3):
-                    swivel_s0_view[_vkey(i, k)] = s0_v
+                    if v0_i[k][0] != v1_i[k][0] or v0_i[k][1] != v1_i[k][1]:
+                        swivel_s0_view[_vkey(i, k)] = s0_v
         # Keep m0+m1 triangles on their Stage-0 arrival side of wp[0]-overlapping
         # Stage-1 partners until Stage 1 rotates past vertical.
         wp0_m1_only: Dict[Tuple[int, int], List[int]] = defaultdict(list)
@@ -5109,13 +5429,19 @@ def _solve_multi_crease_3d(
                     swivel_inner_ax = 0 if m0_d < m1_d else 1
         r0 = _smooth_ramp(progress_t, 0.06, 0.20)
         r1 = _smooth_ramp(progress_t, 0.28, 0.36) if swivel_inner_ax >= 0 else _smooth_ramp(progress_t, 0.30, 0.40)
+        r_cp_start = _smooth_ramp(progress_t, 0.0, 0.02) if use_cp_monotone else 1.0
+        r_cp_end = _smooth_ramp(progress_t, 0.55, 0.90) if use_cp_monotone else 0.0
         swivel_h_eff = []
         for tid in range(num_tris):
             if tid in h_mid:
                 h_s0 = (1.0 - r0) * hp_eff[tid] + r0 * h_mid[tid]
-                swivel_h_eff.append((1.0 - r1) * h_s0 + r1 * hq_eff[tid])
+                h_sw = (1.0 - r1) * h_s0 + r1 * hq_eff[tid]
             else:
-                swivel_h_eff.append((1.0 - r0) * hp_eff[tid] + r0 * hq_eff[tid])
+                h_sw = (1.0 - r0) * hp_eff[tid] + r0 * hq_eff[tid]
+            if use_cp_monotone:
+                h_sw = (1.0 - r_cp_start) * h_pre[tid] + r_cp_start * h_sw
+                h_sw = (1.0 - r_cp_end) * h_sw + r_cp_end * h_post[tid]
+            swivel_h_eff.append(h_sw)
         rank_mix = r0
         # Identify Stage-0-only cover sheets that lie outside incoming Stage-1 flaps so they open cleanly.
         cov_by_vk: Dict[_MCVKey, List[int]] = defaultdict(list)
@@ -6363,6 +6689,7 @@ def _solve_multi_crease_3d(
             pt[:] = x + along * dx, y + along * dy, z_vk_mean[vk] + height * math.hypot(dx, dy)
 
     miter_plane_meta: Optional[Tuple[Any, int, bool, bool, bool, float]] = None
+    miter_skin: Optional[Dict[int, float]] = None
     if mechanism is not None:
         miter = fold_type == "miter_squash"
         twist = fold_type == "twist"
@@ -6384,7 +6711,10 @@ def _solve_multi_crease_3d(
         else:
             separate = _smooth_ramp(progress_t, 0.84, 0.94)
         miter_stages = step_cache["miter_stages"]
-        separate = max(1 - _smooth_ramp(progress_t, 0.0, 0.04 if miter_stages else 0.12), separate)
+        separate = max(
+            1 - _smooth_ramp(progress_t, 0.0, 0.02 if swivel_sides else (0.04 if miter_stages else 0.12)),
+            separate,
+        )
         swivel_stage = 0
         swivel_u = 0.0
         miter_stage_idx = 0
@@ -6508,9 +6838,34 @@ def _solve_multi_crease_3d(
         if has_below_base:
             top = min(top, base_hover + (2 + 3 * _smooth_ramp(progress_t, 0.5, 0.56)) * layer_step)
         # Deep packets can use the underside arc with projected clearance.
+        sum_ps = sum(pass_side[i] for i in moving_ids)
+        mov_under_stat = False
+        if miter and joined and z_post_fn is not None:
+            stat_max_post_by_pos: Dict[Tuple[int, int], int] = {}
+            mov_max_post_by_pos: Dict[Tuple[int, int], int] = {}
+            for i in range(num_tris):
+                p4 = post_state[i].pos_4x
+                zv = z_post_fn(post_state[i])
+                if i not in moving_set:
+                    if p4 not in stat_max_post_by_pos or zv > stat_max_post_by_pos[p4]:
+                        stat_max_post_by_pos[p4] = zv
+                else:
+                    if p4 not in mov_max_post_by_pos or zv > mov_max_post_by_pos[p4]:
+                        mov_max_post_by_pos[p4] = zv
+            top_stat_cells = 0
+            top_mov_cells = 0
+            for p4, m_max in mov_max_post_by_pos.items():
+                s_max = stat_max_post_by_pos.get(p4)
+                if s_max is not None:
+                    if s_max > m_max:
+                        top_stat_cells += 1
+                    else:
+                        top_mov_cells += 1
+            if top_stat_cells > top_mov_cells:
+                mov_under_stat = True
         below = (
             joined
-            and sum(pass_side[i] for i in moving_ids) < 0
+            and (sum_ps < 0 or mov_under_stat)
             and (deep_miter or all(
                 math.dist(a, b) <= 4 * sub * _MC_BELOW_LIFT_MAX_FRAC * max(gw, gh)
                 for i in moving_ids
@@ -6562,6 +6917,58 @@ def _solve_multi_crease_3d(
         layer_off_w = separate
         if miter and not corridor_miter:
             miter_plane_meta = (miter_stages, miter_stage_idx, joined, below, under_packet, separate)
+            if miter_sort_h is not None and moving_ids:
+                gz_pre = [float(z_pre_eff(pre_state[i])) for i in range(num_tris)]
+                gz_post = [
+                    float(z_post_fn(post_state[i]) if z_post_fn is not None else post_state[i].z)
+                    for i in range(num_tris)
+                ]
+                if miter_stages is not None:
+                    stages_g = miter_stages["stages"]
+                    intervals_g = miter_stages["intervals"]
+                    stage_dir_g = miter_stages["stage_dir"]
+                    g_states: List[List[float]] = [gz_pre]
+                    for _, _, act_set_g in stages_g[:-1]:
+                        prev_g = g_states[-1]
+                        inact_g = [prev_g[i] for i in moving_ids if i not in act_set_g]
+                        act_g = [prev_g[i] for i in moving_ids if i in act_set_g]
+                        nxt_g = list(prev_g)
+                        if stage_dir_g > 0:
+                            base_g = (max(inact_g) + 1.0) if inact_g else 0.0
+                            hi_g = max(act_g)
+                            for i in act_set_g:
+                                nxt_g[i] = base_g + (hi_g - prev_g[i])
+                        else:
+                            base_g = (min(inact_g) - 1.0) if inact_g else 0.0
+                            lo_g = min(act_g)
+                            for i in act_set_g:
+                                nxt_g[i] = base_g - (prev_g[i] - lo_g)
+                        g_states.append(nxt_g)
+                    g_states.append(gz_post)
+                    if progress_t <= intervals_g[0][0]:
+                        gz_cur = g_states[0]
+                    elif progress_t >= intervals_g[-1][1]:
+                        gz_cur = g_states[-1]
+                    else:
+                        t0_g, t1_g = intervals_g[miter_stage_idx]
+                        u_g = max(0.0, min(1.0, (progress_t - t0_g) / (t1_g - t0_g)))
+                        w_g = _smooth_ramp(u_g, 0.47, 0.53)
+                        g0 = g_states[miter_stage_idx]
+                        g1 = g_states[miter_stage_idx + 1]
+                        gz_cur = [(1.0 - w_g) * g0[i] + w_g * g1[i] for i in range(num_tris)]
+                else:
+                    r_g = _smooth_ramp(progress_t, 0.27, 0.33)
+                    gz_cur = [(1.0 - r_g) * gz_pre[i] + r_g * gz_post[i] for i in range(num_tris)]
+                m_h_lo = min(gz_cur[i] for i in moving_ids)
+                m_h_hi = max(gz_cur[i] for i in moving_ids)
+                miter_skin_step = min(0.5 * layer_step, 0.001)
+                miter_skin = {}
+                for i in moving_ids:
+                    dir_i = -1 if (below or under_packet) else (pass_side[i] if not joined else 1)
+                    if dir_i >= 0:
+                        miter_skin[i] = (gz_cur[i] - m_h_lo + 1.0) * miter_skin_step
+                    else:
+                        miter_skin[i] = (gz_cur[i] - m_h_hi - 1.0) * miter_skin_step
         if staged_strip:
             skin = dict.fromkeys(moving_ids, 0.001)
             if swivel_sides:
@@ -6569,7 +6976,16 @@ def _solve_multi_crease_3d(
                 # stationary receiver while preserving stack order.
                 stacks = {}
                 for i in moving_ids:
-                    stacks.setdefault(partners.get(i, i), []).append(i)
+                    if strip_waypoints:
+                        if swivel_stage >= 1:
+                            s_key = post_state[i].pos_4x
+                        else:
+                            v1_i = strip_waypoints[str(i)][0]
+                            wp0_pos = (sum(p[0] for p in v1_i), sum(p[1] for p in v1_i))
+                            s_key = (pre_state[i].pos_4x, wp0_pos)
+                    else:
+                        s_key = partners.get(i, i)
+                    stacks.setdefault(s_key, []).append(i)
                 stat_h_cur = swivel_h_eff[swivel_stat_tid] if (swivel_h_eff is not None and swivel_stat_tid is not None) else 0.0
                 stat_hq_cur = hq_eff[swivel_stat_tid] if swivel_stat_tid is not None else 0.0
                 for stack in stacks.values():
@@ -6584,9 +7000,9 @@ def _solve_multi_crease_3d(
                         below_s.sort(key=lambda i: (z_stat_base_of[i], hq_eff[i], i))
                         above_s.sort(key=lambda i: (z_stat_base_of[i], hq_eff[i], i))
                         for rank, i in enumerate(below_s):
-                            skin[i] = 0.001 * (len(below_s) - rank)
+                            skin[i] = 0.001 + 0.0005 * (len(below_s) - 1 - rank)
                         for rank, i in enumerate(above_s):
-                            skin[i] = -0.001 * (rank + 1)
+                            skin[i] = -(0.001 + 0.0005 * rank)
                     else:
                         stack.sort(key=z_stat_base_of.__getitem__)
                         for rank, i in enumerate(stack):
@@ -6604,6 +7020,8 @@ def _solve_multi_crease_3d(
             z = pv[2] + _corner_z_off(tid, vk)
             if mechanism and staged_strip:
                 z -= (1 - separate) * skin[tid]
+            elif miter_skin is not None:
+                z += (1.0 - separate) * miter_skin[tid]
             pts_m.append((pv[0], pv[1], z))
         raw_mov_verts[tid] = pts_m
 
@@ -6790,7 +7208,8 @@ def _solve_multi_crease_3d(
                     dir_m = -1 if (m_below or m_under) else (pass_side[tid] if not m_joined else 1)
                     h_ref = (miter_h_hi + 1.0) if dir_m >= 0 else (miter_h_lo - 1.0)
                     p_nrm_m = (nx, ny, nz)
-                    p_off_m = cx * nx + cy * ny + cz * nz + (miter_h_arr[tid] - h_ref) * miter_eps_scale
+                    eps_w = max(0.0, 1.0 - 8.0 * abs(nz)) if miter_skin is not None else 1.0
+                    p_off_m = cx * nx + cy * ny + cz * nz + (miter_h_arr[tid] - h_ref) * miter_eps_scale * eps_w
             out_tris.append(
                 MultiCreaseTriResult(
                     verts_3d=pts3,
@@ -7345,14 +7764,27 @@ def build_step_3d_scene(
                         if pin_dist is None or d_p < pin_dist:
                             pin_dist = d_p
 
+    ir_pocket_tuck = (
+        step.fold_type == "inside_reverse"
+        and bool(lifted_pocket_set)
+        and is_hinged_fold
+        and hinge is not None
+        and not locking_packet
+        and not split_tip
+    )
+
     # A boundary packet starts outside the stack. Bring it to insertion
     # height before it crosses the hinge, not after it overlaps the base.
     s_late = (_smooth_ramp(t, 0, _LOCKING_SWING_END / 2) if locking_packet
               else _smooth_ramp(t, 0.5, 0.88))
     peel_amp = 0.0
     if lifted_pocket_set and not locking_packet:
-        peel_curve = sin_t ** 0.7 if t <= 0.5 else 1.0 - s_late
-        scale = 0.55 if step.fold_type == "inside_reverse" else 1.15 if step.fold_type == "weave_tuck" else 0.95
+        if ir_pocket_tuck:
+            peel_curve = sin_t ** 0.7 if t <= 0.5 else 1.0 - _smooth_ramp(t, 0.74, 0.94)
+            scale = 0.45
+        else:
+            peel_curve = sin_t ** 0.7 if t <= 0.5 else 1.0 - s_late
+            scale = 1.15 if step.fold_type == "weave_tuck" else 0.95
         peel_amp = scale * peel_curve
 
     max_reach = 0.0
@@ -7365,19 +7797,42 @@ def build_step_3d_scene(
                     max_reach = abs(sd)
     arch_z_scale = 0.65 if max_reach > 1.8 else 0.78
 
+    # Detect "inner pocket" moving triangles (e.g., TL in Pinwheel Step 4): moving triangles at the
+    # same z-layer as `lifted_pocket_set` that are physically edge-connected to `lifted_pocket_set`.
+    # When `lifted_pocket_set` (TC) lifts upward while the main moving flap (CL) folds, this corner
+    # (TL) opens into a real 3D inner pocket joining TC's lifted mouth to CL's edge!
+    inner_pocket_mov: Set[int] = set()
+    if not locking_packet and not split_tip and lifted_pocket_set and lifted_anchor_edge is not None and hinge is not None:
+        lifted_pre_zs = {_z_pre(pre_state[t_id]) for t_id in lifted_pocket_set}
+        seeds = []
+        for tid in moving_set:
+            if _z_pre(pre_state[tid]) not in lifted_pre_zs:
+                continue
+            if any(nb in lifted_pocket_set for nb, _ in topo.adj[tid]):
+                seeds.append(tid)
+        stack = list(seeds)
+        inner_pocket_mov.update(seeds)
+        while stack:
+            cur = stack.pop()
+            cz = _z_pre(pre_state[cur])
+            for nb, _ in topo.adj[cur]:
+                if nb in moving_set and nb not in inner_pocket_mov and _z_pre(pre_state[nb]) == cz:
+                    inner_pocket_mov.add(nb)
+                    stack.append(nb)
+
     hinge_stack_clear = False
     if (
         is_hinged_fold
         and hinge is not None
         and not locking_packet
         and not split_tip
-        and not lifted_pocket_set
-        and step.fold_type in ("simple", "flap", "subset")
+        and not ir_pocket_tuck
+        and step.fold_type in ("simple", "flap", "subset", "pocket_tuck")
     ):
         mov_pre_mean: Dict[int, float] = {}
         mov_pre_stacked: Set[int] = set()
         for grp_ts in pre_by_pos.values():
-            grp_ids = [ts.tri_id for ts in grp_ts if ts.tri_id in moving_set]
+            grp_ids = [ts.tri_id for ts in grp_ts if ts.tri_id in moving_set and ts.tri_id not in inner_pocket_mov]
             if len(grp_ids) >= 2:
                 mzp = sum(h_pre[i] for i in grp_ids) / len(grp_ids)
                 mzq = sum(h_post[i] for i in grp_ids) / len(grp_ids)
@@ -7386,12 +7841,14 @@ def build_step_3d_scene(
                         mov_pre_mean[i] = mzp
                         mov_pre_stacked.add(i)
         for m_tid in moving_set:
+            if m_tid in inner_pocket_mov:
+                continue
             is_stk = m_tid in mov_pre_stacked
             m_base_h = mov_pre_mean[m_tid] if is_stk else h_pre[m_tid]
             m_post = post_state[m_tid]
             for other in post_by_pos[m_post.pos_4x]:
                 o_tid = other.tri_id
-                if o_tid not in moving_set and _z_post(m_post) > _z_post(other):
+                if o_tid not in moving_set and o_tid not in lifted_pocket_set and _z_post(m_post) > _z_post(other):
                     s_top = max(h_pre[o_tid], h_post[o_tid])
                     if s_top > m_base_h + (-1e-6 if is_stk else 1e-6):
                         hinge_stack_clear = True
@@ -7428,6 +7885,15 @@ def build_step_3d_scene(
         s_late_mov = _smooth_ramp(t, 0.5, 0.58)
         swing = t if t <= 0.5 else (0.5 if t <= 0.58 else 0.5 + 0.5 * (t - 0.58) / 0.42)
         sin_t = math.sin(math.pi * swing)
+        if lifted_pocket_set:
+            peel_curve = sin_t ** 0.7 if t <= 0.5 else 1.0 - _smooth_ramp(t, 0.78, 0.96)
+            peel_amp = (1.15 if step.fold_type == "weave_tuck" else 0.95) * peel_curve
+    elif ir_pocket_tuck:
+        # Hold the corner at the crease while opening the pocket mouth and
+        # lowering the tip below the lifted roof over [0.50, 0.58], then tuck
+        # smoothly underneath the outer pocket wall without poking through.
+        swing = t if t <= 0.5 else (0.5 if t <= 0.58 else 0.5 + 0.5 * (t - 0.58) / 0.42)
+        sin_t = math.sin(math.pi * swing)
 
     # Exact resting Z interpolating smoothly from local pre-fold stack rank to post-fold rank
     def _layer_z(active_rank: float) -> float:
@@ -7439,28 +7905,8 @@ def build_step_3d_scene(
     def _rest_z_mov(zp_val: float, zq_val: float) -> float:
         return _layer_z((1.0 - s_late_mov) * zp_val + s_late_mov * zq_val)
 
-    # Detect "inner pocket" moving triangles (e.g., TL in Pinwheel Step 4): moving triangles at the
-    # same z-layer as `lifted_pocket_set` that are physically edge-connected to `lifted_pocket_set`.
-    # When `lifted_pocket_set` (TC) lifts upward while the main moving flap (CL) folds, this corner
-    # (TL) opens into a real 3D inner pocket joining TC's lifted mouth to CL's edge!
-    inner_pocket_mov: Set[int] = set()
-    if not locking_packet and lifted_pocket_set and lifted_anchor_edge is not None and hinge is not None:
-        lifted_pre_zs = {_z_pre(pre_state[t]) for t in lifted_pocket_set}
-        seeds = []
-        for tid in moving_set:
-            if _z_pre(pre_state[tid]) not in lifted_pre_zs:
-                continue
-            if any(nb in lifted_pocket_set for nb, _ in topo.adj[tid]):
-                seeds.append(tid)
-        stack = list(seeds)
-        inner_pocket_mov.update(seeds)
-        while stack:
-            cur = stack.pop()
-            cz = _z_pre(pre_state[cur])
-            for nb, _ in topo.adj[cur]:
-                if nb in moving_set and nb not in inner_pocket_mov and _z_pre(pre_state[nb]) == cz:
-                    inner_pocket_mov.add(nb)
-                    stack.append(nb)
+    ir_mouth_open = _smooth_ramp(t, 0.5, 0.58) if (ir_pocket_tuck and t > 0.5) else 0.0
+    pocket_hinge_clear = hinge_stack_clear and bool(lifted_pocket_set)
 
     def _eval_lifted_pt(px: float, py: float, zp_val: int, zq_val: int) -> Vec3:
         assert hinge is not None
@@ -7503,8 +7949,9 @@ def build_step_3d_scene(
                 d_min = min(math.hypot(px - lx, py - ly) for lx, ly in local_lift_pts)
                 u = max(0.0, 1.0 - d_min / local_lift_radius)
                 _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
-                u_h = min(1.0, abs(sdist_h) / 0.5)
-                hinge_w = u_h * u_h * (3.0 - 2.0 * u_h)
+                hinge_w = min(1.0, abs(sdist_h) / 1.0)
+                if ir_mouth_open > 0.0:
+                    hinge_w = hinge_w + ir_mouth_open * (1.0 - hinge_w)
                 z3 += peel_amp * u * u * (3.0 - 2.0 * u) * hinge_w
             else:
                 _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
@@ -7520,6 +7967,118 @@ def build_step_3d_scene(
     if split_tip:
         # The diagonal cover loses one unit of clearance per unit of inward travel.
         arch_alpha = min(1.0, 1.0 + cos_th)
+    elif (ir_pocket_tuck or pocket_hinge_clear) and t > 0.5 and sin_th > 1e-6:
+        ha_l, hb_l = hinge
+        # Precompute lifted roof triangles in 3D so moving vertices stay strictly
+        # beneath the actual piecewise-linear pocket roof mesh at every live XY.
+        roof_tris_3d: List[Tuple[int, float, Tuple[Vec3, Vec3, Vec3], float, float, float, float]] = []
+        for ts_s in pre_state:
+            s_tid = ts_s.tri_id
+            if s_tid in moving_set:
+                continue
+            szp, szq = h_pre[s_tid], h_post[s_tid]
+            if s_tid in lifted_pocket_set and peel_amp > 0.0:
+                pts_r = tuple(_eval_lifted_pt(_gx(vx), _gy(vy), szp, szq) for vx, vy in ts_s.verts_2x)
+            else:
+                zb_s = _rest_z(szp, szq)
+                pts_r = tuple((_gx(vx), _gy(vy), zb_s) for vx, vy in ts_s.verts_2x)
+            xs_r = (pts_r[0][0], pts_r[1][0], pts_r[2][0])
+            ys_r = (pts_r[0][1], pts_r[1][1], pts_r[2][1])
+            roof_tris_3d.append((
+                s_tid,
+                _z_post(post_state[s_tid]),
+                (pts_r[0], pts_r[1], pts_r[2]),
+                min(xs_r),
+                max(xs_r),
+                min(ys_r),
+                max(ys_r),
+            ))
+        raw_alpha = 1.0
+        for m_tid in moving_set:
+            if m_tid in inner_pocket_mov and peel_amp > 1e-6:
+                continue
+            m_post = post_state[m_tid]
+            m_zpost = _z_post(m_post)
+            base_mov_z = _rest_z_mov(h_pre[m_tid], h_post[m_tid])
+            for vx, vy in pre_state[m_tid].verts_2x:
+                px, py = _gx(vx), _gy(vy)
+                fx, fy, sd, nx, ny = _project_point_to_line(px, py, ha_l, hb_l)
+                v_arch = abs(sd) * sin_th * arch_z_scale
+                if v_arch <= 1e-6:
+                    continue
+                min_roof_z: Optional[float] = None
+                if pocket_hinge_clear and not ir_pocket_tuck:
+                    # Clip the vertex's full receiving-side path u in [1e-3, 1.0] against
+                    # every roof triangle so the active roof bound is t-invariant in XY
+                    # and smoothly blended in by roof_clamp_w without mid-fold snaps.
+                    ax_p, ay_p = fx, fy
+                    bx_p, by_p = fx - sd * nx, fy - sd * ny
+                    sx0 = min(ax_p, bx_p)
+                    sx1 = max(ax_p, bx_p)
+                    sy0 = min(ay_p, by_p)
+                    sy1 = max(ay_p, by_p)
+                    for _stid, s_zpost, rpts, rx0, rx1, ry0, ry1 in roof_tris_3d:
+                        if s_zpost <= m_zpost:
+                            continue
+                        if sx1 < rx0 - 1e-6 or sx0 > rx1 + 1e-6 or sy1 < ry0 - 1e-6 or sy0 > ry1 + 1e-6:
+                            continue
+                        (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = rpts
+                        den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+                        if abs(den) < 1e-12:
+                            continue
+                        ba0 = ((y1 - y2) * (ax_p - x2) + (x2 - x1) * (ay_p - y2)) / den
+                        bb0 = ((y2 - y0) * (ax_p - x2) + (x0 - x2) * (ay_p - y2)) / den
+                        bc0 = 1.0 - ba0 - bb0
+                        ba1 = ((y1 - y2) * (bx_p - x2) + (x2 - x1) * (by_p - y2)) / den
+                        bb1 = ((y2 - y0) * (bx_p - x2) + (x0 - x2) * (by_p - y2)) / den
+                        bc1 = 1.0 - ba1 - bb1
+                        u_lo = 1e-3
+                        u_hi = 1.0
+                        hit = True
+                        for b0, b1 in ((ba0, ba1), (bb0, bb1), (bc0, bc1)):
+                            db = b1 - b0
+                            if abs(db) < 1e-12:
+                                if b0 < -1e-5:
+                                    hit = False
+                                    break
+                            elif db > 0.0:
+                                u_lo = max(u_lo, (-1e-5 - b0) / db)
+                            else:
+                                u_hi = min(u_hi, (-1e-5 - b0) / db)
+                        if hit and u_lo <= u_hi:
+                            za = ba0 * z0 + bb0 * z1 + bc0 * z2
+                            zb = ba1 * z0 + bb1 * z1 + bc1 * z2
+                            rz = min(za + u_lo * (zb - za), za + u_hi * (zb - za))
+                            if min_roof_z is None or rz < min_roof_z:
+                                min_roof_z = rz
+                else:
+                    # Probe the live vertex XY (or a tiny step onto the receiving side while
+                    # holding at d=0) so entry into the pocket stays continuously under the roof.
+                    probe_cos = min(cos_th, -1e-3)
+                    probe_x = fx + (sd * probe_cos) * nx
+                    probe_y = fy + (sd * probe_cos) * ny
+                    for _stid, s_zpost, rpts, rx0, rx1, ry0, ry1 in roof_tris_3d:
+                        if s_zpost <= m_zpost:
+                            continue
+                        if probe_x < rx0 - 1e-6 or probe_x > rx1 + 1e-6 or probe_y < ry0 - 1e-6 or probe_y > ry1 + 1e-6:
+                            continue
+                        (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = rpts
+                        den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+                        if abs(den) < 1e-12:
+                            continue
+                        ba = ((y1 - y2) * (probe_x - x2) + (x2 - x1) * (probe_y - y2)) / den
+                        bb = ((y2 - y0) * (probe_x - x2) + (x0 - x2) * (probe_y - y2)) / den
+                        bc = 1.0 - ba - bb
+                        if ba >= -1e-5 and bb >= -1e-5 and bc >= -1e-5:
+                            rz = ba * z0 + bb * z1 + bc * z2
+                            if min_roof_z is None or rz < min_roof_z:
+                                min_roof_z = rz
+                if min_roof_z is not None:
+                    allowed = max(0.0, (min_roof_z - 0.35 * layer_step - base_mov_z) / v_arch)
+                    if allowed < raw_alpha:
+                        raw_alpha = allowed
+        roof_clamp_w = _smooth_ramp(t, 0.5, 0.58)
+        arch_alpha = (1.0 - roof_clamp_w) + roof_clamp_w * raw_alpha
     elif not locking_packet and is_hinged_fold and hinge is not None and lifted_pocket_set and t > 0.68 and sin_th > 1e-6:
         ha_l, hb_l = hinge
         stat_c_z: Dict[int, float] = {}
@@ -7538,7 +8097,7 @@ def build_step_3d_scene(
                 continue
             m_post = post_state[m_tid]
             m_zp, m_zq = h_pre[m_tid], h_post[m_tid]
-            base_mov_z = _rest_z(m_zp, m_zq)
+            base_mov_z = _rest_z_mov(m_zp, m_zq)
             max_sd = max(abs(_project_point_to_line(_gx(vx), _gy(vy), ha_l, hb_l)[2]) for vx, vy in pre_state[m_tid].verts_2x)
             max_arch = max_sd * sin_th * arch_z_scale
             if max_arch <= 1e-6:
@@ -7558,9 +8117,12 @@ def build_step_3d_scene(
     mov_pre_stacks: Dict[Tuple[int, int], List[int]] = defaultdict(list)
     mov_stack_meta: Dict[int, Tuple[float, float, float, float]] = {}
     if is_hinged_fold and hinge is not None:
+        ha_s, hb_s = hinge
         for tid in moving_set:
             if tid not in inner_pocket_mov:
                 mov_pre_stacks[pre_state[tid].pos_4x].append(tid)
+        flipping_grps: List[Tuple[List[int], float, float, float, int]] = []
+        base_max_d = 0.0
         for grp in mov_pre_stacks.values():
             if len(grp) < 2:
                 continue
@@ -7570,20 +8132,50 @@ def build_step_3d_scene(
                 max_abs_d = max(
                     max(abs(h_pre[i] - mean_zp), abs(mean_zq - h_post_eff[i])) for i in grp
                 )
-                xy_sep = min(layer_step, 0.14 / max(0.5, max_abs_d))
-                z_mid = _rest_z_mov(mean_zp, mean_zq)
-                w_vert = (
-                    _smooth_ramp(t, 0.39, 0.46) * (1.0 - _smooth_ramp(t, 0.58, 0.64))
+                n_hinge_v = (
+                    sum(
+                        1
+                        for vx, vy in pre_state[grp[0]].verts_2x
+                        if abs(_project_point_to_line(_gx(vx), _gy(vy), ha_s, hb_s)[2]) < 1e-6
+                    )
                     if hinge_stack_clear
-                    else 0.0
+                    else 0
                 )
+                if n_hinge_v == 2 and max_abs_d > base_max_d:
+                    base_max_d = max_abs_d
+                flipping_grps.append((grp, mean_zp, mean_zq, max_abs_d, n_hinge_v))
+        for grp, mean_zp, mean_zq, max_abs_d, n_hinge_v in flipping_grps:
+            xy_sep = min(layer_step, 0.14 / max(0.5, max_abs_d))
+            z_mid = _rest_z_mov(mean_zp, mean_zq)
+            w_vert = (
+                _smooth_ramp(t, 0.39, 0.46) * (1.0 - _smooth_ramp(t, 0.58, 0.64))
+                if hinge_stack_clear
+                else 0.0
+            )
+            if n_hinge_v == 2:
+                # Keep base-on-hinge stacks tightly fanned with 0.00045 step across
+                # vertical and early receiving-side swing so they clear _OVERLAP_DEPTH_EPS
+                # while staying closer to the hinge than tip-on-hinge stacks.
+                w_hinge = _smooth_ramp(t, 0.39, 0.46) * (1.0 - _smooth_ramp(t, 0.72, 0.82))
+                xy_sep_hinge = min(xy_sep, 0.00045)
+                xy_sep_eff = xy_sep + w_hinge * (xy_sep_hinge - xy_sep)
+                dt_xy_off = -w_hinge * max_abs_d
+            elif n_hinge_v == 1:
+                w_hinge = _smooth_ramp(t, 0.39, 0.46) * (1.0 - _smooth_ramp(t, 0.72, 0.82))
+                w_tip_neg = _smooth_ramp(t, 0.39, 0.46) * (1.0 - _smooth_ramp(t, 0.58, 0.62))
+                w_tip_pos = _smooth_ramp(t, 0.58, 0.62) * (1.0 - _smooth_ramp(t, 0.72, 0.82))
+                xy_sep_hinge = min(xy_sep, 0.00045)
+                xy_sep_eff = xy_sep + w_hinge * (xy_sep_hinge - xy_sep)
+                dt_xy_off = -w_tip_neg * (max_abs_d + 2.0 * base_max_d + 1.0) + w_tip_pos * max_abs_d
+            else:
                 xy_sep_vert = max(0.50001 * xy_sep, min(xy_sep, 0.50001 * _LAYER_STEP_HINGED))
                 xy_sep_eff = xy_sep + w_vert * (xy_sep_vert - xy_sep)
-                for i in grp:
-                    d0 = h_pre[i] - mean_zp
-                    d1 = mean_zq - h_post_eff[i]
-                    dt = (1.0 - s_late_mov) * d0 + s_late_mov * d1
-                    mov_stack_meta[i] = (z_mid, dt, dt - w_vert * max_abs_d, xy_sep_eff)
+                dt_xy_off = -w_vert * max_abs_d
+            for i in grp:
+                d0 = h_pre[i] - mean_zp
+                d1 = mean_zq - h_post_eff[i]
+                dt = (1.0 - s_late_mov) * d0 + s_late_mov * d1
+                mov_stack_meta[i] = (z_mid, dt, dt + dt_xy_off, xy_sep_eff)
 
     # Hinge normal vector for computing tilted plane_normal N(theta)
     hinge_n: Vec2 = (0.0, 1.0)

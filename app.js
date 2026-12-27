@@ -15,8 +15,9 @@
     return d && d.guide_states && d.guide_states.length > 0 ? d.guide_states : d ? d.states_by_step : [];
   }
 
-  // Unstaged and staged coupled pleats both use the continuous bridged
-  // pose-chain solver, so Studio 3D always exposes the full fold slider.
+  // Unstaged and staged coupled pleats both use the continuous pose-chain
+  // solver (bridged when start and end poses are disconnected), so Studio 3D
+  // always exposes the full fold slider.
   function compareCollapsePoses(_step) {
     return false;
   }
@@ -1651,7 +1652,13 @@
     if (
       !step ||
       step.fold_type !== "cp_collapse" ||
-      (cpTmpl != null && cpTmpl !== "bilateral_double_pleat" && cpTmpl !== "asym_chevron_double") ||
+      (
+        cpTmpl != null &&
+        cpTmpl !== "bilateral_double_pleat" &&
+        cpTmpl !== "asym_chevron_double" &&
+        cpTmpl !== "bilateral_band_pleat" &&
+        cpTmpl !== "asym_chevron_band"
+      ) ||
       cp.use_cp_pockets ||
       cp.strip_waypoints ||
       !movingIds ||
@@ -1660,18 +1667,34 @@
     ) {
       return null;
     }
-    let allPreZero = true;
-    for (let i = 0; i < preState.length; i++) {
-      if (preState[i].z !== 0) {
-        allPreZero = false;
-        break;
+    // Keep CP-solver single-sheet collapses (which carry cp_template,
+    // cp_name, or folded_edges) on the coarse/signed-arch solvers, while
+    // allowing guide-synthesized template-less single-sheet collapses
+    // (e.g. Master seed 13 Step 3) to route through the pose-chain solver
+    // instead of the legacy multi-crease fallback.
+    const hasCpMeta = (
+      cpTmpl != null
+      || Boolean(cp.folded_edges && cp.folded_edges.length)
+      || Boolean(cp.cp_name)
+    );
+    if (hasCpMeta) {
+      let allPreZero = true;
+      for (let i = 0; i < preState.length; i++) {
+        if (preState[i].z !== 0) {
+          allPreZero = false;
+          break;
+        }
       }
+      if (allPreZero) return null;
     }
-    if (allPreZero) return null;
 
+    const creaseKey = Array.isArray(step.crease_segments) && step.crease_segments.length > 0
+      ? JSON.stringify(step.crease_segments)
+      : "";
     let byPost = _cpPoseChainCacheJS.get(preState);
-    if (byPost && byPost.has(postState)) {
-      return byPost.get(postState);
+    let byCrease = byPost ? byPost.get(postState) : null;
+    if (byCrease && byCrease.has(creaseKey)) {
+      return byCrease.get(creaseKey);
     }
 
     const compute = () => {
@@ -1828,7 +1851,7 @@
         todo.splice(bestIdx, 1);
       }
 
-      if (poses.length > 128) return null;
+      if (poses.length > 256) return null;
       const poseEq = (a, b) => {
         for (let k = 0; k < nV; k++) {
           if (a[k][0] !== b[k][0] || a[k][1] !== b[k][1]) return false;
@@ -1891,55 +1914,71 @@
       };
 
       const [p0, d0] = bfs(si);
-      if (p0.has(ei)) return null;
-      const [p1, d1] = bfs(ei);
-      const p0Keys = Array.from(p0.keys()).sort((a, b) => a - b);
-      const p1Keys = Array.from(p1.keys()).sort((a, b) => a - b);
-      let bestKey = null;
-      let aBr = -1, bBr = -1;
-      for (let ia = 0; ia < p0Keys.length; ia++) {
-        const aP = p0Keys[ia];
-        for (let ib = 0; ib < p1Keys.length; ib++) {
-          const bP = p1Keys[ib];
-          const vbad = compatViolations(poses[aP], poses[bP]);
-          let chordD2 = 0;
-          for (let k = 0; k < nV; k++) chordD2 += sq(poses[aP][k], poses[bP][k]);
-          const keyB = [vbad, d0.get(aP) + d1.get(bP), chordD2, aP, bP];
-          let better = bestKey === null;
-          if (!better) {
-            for (let t = 0; t < 5; t++) {
-              if (keyB[t] !== bestKey[t]) {
-                better = keyB[t] < bestKey[t];
-                break;
+      let chain;
+      let isCompat;
+      if (p0.has(ei)) {
+        // Leave single half-turn collapses to the existing solver; multi-stage
+        // compatible chains (e.g. asym_chevron_band) animate stage-by-stage here.
+        if (d0.get(ei) < 2) return null;
+        chain = [];
+        let cur = ei;
+        while (cur !== -1) {
+          chain.push(cur);
+          cur = p0.get(cur);
+        }
+        chain.reverse();
+        isCompat = [];
+        for (let i = 0; i < chain.length - 1; i++) isCompat.push(true);
+      } else {
+        const [p1, d1] = bfs(ei);
+        const p0Keys = Array.from(p0.keys()).sort((a, b) => a - b);
+        const p1Keys = Array.from(p1.keys()).sort((a, b) => a - b);
+        let bestKey = null;
+        let aBr = -1, bBr = -1;
+        for (let ia = 0; ia < p0Keys.length; ia++) {
+          const aP = p0Keys[ia];
+          for (let ib = 0; ib < p1Keys.length; ib++) {
+            const bP = p1Keys[ib];
+            const vbad = compatViolations(poses[aP], poses[bP]);
+            let chordD2 = 0;
+            for (let k = 0; k < nV; k++) chordD2 += sq(poses[aP][k], poses[bP][k]);
+            const keyB = [vbad, d0.get(aP) + d1.get(bP), chordD2, aP, bP];
+            let better = bestKey === null;
+            if (!better) {
+              for (let t = 0; t < 5; t++) {
+                if (keyB[t] !== bestKey[t]) {
+                  better = keyB[t] < bestKey[t];
+                  break;
+                }
               }
             }
-          }
-          if (better) {
-            bestKey = keyB;
-            aBr = aP;
-            bBr = bP;
+            if (better) {
+              bestKey = keyB;
+              aBr = aP;
+              bBr = bP;
+            }
           }
         }
+        if (bestKey === null) return null;
+        const path0 = [];
+        let cur = aBr;
+        while (cur !== -1) {
+          path0.push(cur);
+          cur = p0.get(cur);
+        }
+        path0.reverse();
+        const path1 = [];
+        cur = bBr;
+        while (cur !== -1) {
+          path1.push(cur);
+          cur = p1.get(cur);
+        }
+        chain = path0.concat(path1);
+        isCompat = [];
+        for (let i = 0; i < path0.length - 1; i++) isCompat.push(true);
+        isCompat.push(false);
+        for (let i = 0; i < path1.length - 1; i++) isCompat.push(true);
       }
-      if (bestKey === null) return null;
-      const path0 = [];
-      let cur = aBr;
-      while (cur !== -1) {
-        path0.push(cur);
-        cur = p0.get(cur);
-      }
-      path0.reverse();
-      const path1 = [];
-      cur = bBr;
-      while (cur !== -1) {
-        path1.push(cur);
-        cur = p1.get(cur);
-      }
-      const chain = path0.concat(path1);
-      const isCompat = [];
-      for (let i = 0; i < path0.length - 1; i++) isCompat.push(true);
-      isCompat.push(false);
-      for (let i = 0; i < path1.length - 1; i++) isCompat.push(true);
 
       const scale = 1.0 / (2.0 * sub);
       const nTris = preState.length;
@@ -2075,11 +2114,32 @@
         zPose[nStages][i] = zPost[i] * lsMono;
       }
 
+      const postCells = new Map();
+      for (let i = 0; i < nTris; i++) {
+        const pk = `${postState[i].pos_4x[0]},${postState[i].pos_4x[1]}`;
+        let list = postCells.get(pk);
+        if (!list) {
+          list = [];
+          postCells.set(pk, list);
+        }
+        list.push(i);
+      }
+
+      // Detect multi-ply rigid ARC flaps that flip together on their first move
+      // and land packed on `anc` in post_state order at pose[stF + 1],
+      // including right before a bridge stage (bridge lead-in clears layers).
+      // On the final stage (where zPose[nStages] is unpacked), if a flipped
+      // pack straddles intervening co-traveling ARC plies in the same
+      // (start, end) cell, unify all co-traveling ARC plies into one
+      // reversed-zPost flipped pack so every ply flips together cleanly
+      // without landing pass-throughs.
       const flippedPacks = [];
+      const coTransPacks = [];
+      const finalRevPacks = [];
       for (const tids of preCells.values()) {
         if (tids.length < 2) continue;
         const stF = firstMov[tids[0]];
-        if (stF + 1 >= nStages || !isCompat[stF + 1]) continue;
+        if (stF >= nStages) continue;
         let allArcFirst = true;
         for (let ti = 0; ti < tids.length; ti++) {
           const id = tids[ti];
@@ -2098,7 +2158,9 @@
           }
         }
         if (!inv) continue;
+        const vaStage = poseTriV[stF];
         const vbStage = poseTriV[stF + 1];
+        const va0 = vaStage[uFlip[0]];
         const vb0 = vbStage[uFlip[0]];
         const c0x = vb0[0][0] + vb0[1][0] + vb0[2][0];
         const c0y = vb0[0][1] + vb0[1][1] + vb0[2][1];
@@ -2126,15 +2188,81 @@
         }
         if (bestMag <= 1e-9) continue;
         let anc = Infinity;
+        let maxZp = -Infinity;
+        const uFlipSet = new Set();
         for (let k = 0; k < uFlip.length; k++) {
-          if (zPost[uFlip[k]] < anc) anc = zPost[uFlip[k]];
+          const id = uFlip[k];
+          uFlipSet.add(id);
+          if (zPost[id] < anc) anc = zPost[id];
+          if (zPost[id] > maxZp) maxZp = zPost[id];
         }
-        flippedPacks.push({ stF, uFlip, anc, ux, uy });
+        // Only apply arcPly when stage stF actually flips 2D triangle
+        // orientation; flat-translating stacks keep constant zPre ply
+        // separation through stF until a later stage flips/separates them.
+        const saA = (va0[1][0] - va0[0][0]) * (va0[2][1] - va0[0][1]) - (va0[1][1] - va0[0][1]) * (va0[2][0] - va0[0][0]);
+        const saB = (vb0[1][0] - vb0[0][0]) * (vb0[2][1] - vb0[0][1]) - (vb0[1][1] - vb0[0][1]) * (vb0[2][0] - vb0[0][0]);
+        if (saA * saB >= -1e-12) {
+          coTransPacks.push({ stF, uTrans: uFlip, anc });
+          continue;
+        }
+        let expandedPack = null;
+        if (stF === nStages - 1 && stF >= 1) {
+          const pk = `${postState[uFlip[0]].pos_4x[0]},${postState[uFlip[0]].pos_4x[1]}`;
+          const pCell = postCells.get(pk) || [];
+          let hasInter = false;
+          for (let k = 0; k < pCell.length; k++) {
+            const o = pCell[k];
+            if (!uFlipSet.has(o) && zPost[o] > anc && zPost[o] < maxZp) {
+              hasInter = true;
+              break;
+            }
+          }
+          if (hasInter) {
+            const a0x = va0[0][0] + va0[1][0] + va0[2][0];
+            const a0y = va0[0][1] + va0[1][1] + va0[2][1];
+            const gTids = [];
+            for (let k = 0; k < pCell.length; k++) {
+              const o = pCell[k];
+              if (allMotions[stF][o].kind !== "ARC") continue;
+              const vao = vaStage[o];
+              if (
+                Math.abs((vao[0][0] + vao[1][0] + vao[2][0]) - a0x) < 1e-5
+                && Math.abs((vao[0][1] + vao[1][1] + vao[2][1]) - a0y) < 1e-5
+              ) {
+                gTids.push(o);
+              }
+            }
+            const gRev = gTids.slice().sort((a, b) => (zPost[b] - zPost[a]) || (a - b));
+            let okOrd = true;
+            let prevPos = -1;
+            for (let k = 0; k < uFlip.length; k++) {
+              const pos = gRev.indexOf(uFlip[k]);
+              if (pos <= prevPos) {
+                okOrd = false;
+                break;
+              }
+              prevPos = pos;
+            }
+            if (okOrd) expandedPack = gRev;
+          }
+        }
+        if (expandedPack !== null) {
+          let ancG = Infinity;
+          for (let k = 0; k < expandedPack.length; k++) {
+            if (zPost[expandedPack[k]] < ancG) ancG = zPost[expandedPack[k]];
+          }
+          flippedPacks.push({ stF, uFlip: expandedPack, anc: ancG, ux, uy });
+          finalRevPacks.push({ stF, gRev: expandedPack, ancG });
+        } else {
+          flippedPacks.push({ stF, uFlip, anc, ux, uy });
+        }
       }
 
       for (let s = 1; s < nStages; s++) {
         for (let i = 0; i < nTris; i++) zPose[s][i] = zPost[i] * lsMono;
         for (const tids of preCells.values()) {
+          // Keep unmoved stacked plies in pre-fold order right up to the
+          // stage where they first move so stationary faces never swap early.
           const uS = [];
           for (let ti = 0; ti < tids.length; ti++) {
             const id = tids[ti];
@@ -2170,16 +2298,51 @@
             }
           }
         }
+        for (let ci = 0; ci < coTransPacks.length; ci++) {
+          const cpPack = coTransPacks[ci];
+          if (s === cpPack.stF + 1) {
+            const kU = cpPack.uTrans.length;
+            for (let rU = 0; rU < kU; rU++) {
+              zPose[s][cpPack.uTrans[rU]] = (cpPack.anc + (rU / kU) * 0.5) * lsMono;
+            }
+          }
+        }
+        for (let ri = 0; ri < finalRevPacks.length; ri++) {
+          const fr = finalRevPacks[ri];
+          if (s === fr.stF) {
+            const kG = fr.gRev.length;
+            for (let rG = 0; rG < kG; rG++) {
+              zPose[s][fr.gRev[rG]] = (fr.ancG + (rG / kG) * 0.5) * lsMono;
+            }
+          }
+        }
       }
 
+      let revTotal = 0;
+      for (let ri = 0; ri < finalRevPacks.length; ri++) revTotal += finalRevPacks[ri].gRev.length;
+      const layerStride = 1 + flippedPacks.length + coTransPacks.length + revTotal;
+      const statZsScaled = statZs.map((z) => z * layerStride);
+      const statRefScaled = statRef * layerStride;
+
       const stages = [];
-      const compatUs = [0.10, 0.28, 0.46, 0.49, 0.51, 0.54, 0.72, 0.90];
-      const bridgeUs = [0.04, 0.10, 0.16, 0.22, 0.28, 0.34, 0.40, 0.46, 0.49, 0.51, 0.54, 0.60, 0.66, 0.72, 0.78, 0.84, 0.90, 0.96];
+      const compatUs = [
+        0.06, 0.12, 0.18, 0.24, 0.30, 0.36, 0.42, 0.46, 0.49,
+        0.51, 0.54, 0.58, 0.64, 0.70, 0.76, 0.82, 0.88, 0.94,
+      ];
+      // In non-compatible bridge stages, smooth vertical layer separation
+      // (shZl) leads over u in [0, 0.12] before rigid-body tilt begins on
+      // [0.12, 1.0] so packed static stacks and flippedPacks clear without
+      // bridge-entry crossings or a sharp 1% Z jump at stage start.
+      const bridgeUs = [
+        0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.36, 0.40, 0.44, 0.48,
+        0.51, 0.54, 0.55, 0.56, 0.57, 0.59, 0.62, 0.66, 0.70, 0.74,
+        0.78, 0.82, 0.86, 0.90, 0.94, 0.97,
+      ];
 
       for (let st = 0; st < nStages; st++) {
         const compat = isCompat[st];
         const motions = allMotions[st];
-        const stageLayer = zPost.slice();
+        const stageLayer = zPost.map((z) => z * layerStride);
         const zpA = zPose[st];
         const zpB = zPose[st + 1];
         if (st + 1 < nStages) {
@@ -2203,11 +2366,75 @@
             for (let k = 0; k < uNext.length; k++) {
               if (zPost[uNext[k]] < anc) anc = zPost[uNext[k]];
             }
-            for (let k = 0; k < uNext.length; k++) stageLayer[uNext[k]] = anc;
+            for (let k = 0; k < uNext.length; k++) stageLayer[uNext[k]] = anc * layerStride;
           }
         }
 
         const arcPly = new Array(nTris).fill(null);
+        for (let ci = 0; ci < coTransPacks.length; ci++) {
+          const cpPack = coTransPacks[ci];
+          if (st === cpPack.stF) {
+            const transLayer = cpPack.anc * layerStride + 1 + flippedPacks.length + ci;
+            for (let k = 0; k < cpPack.uTrans.length; k++) {
+              stageLayer[cpPack.uTrans[k]] = transLayer;
+            }
+          }
+        }
+
+        let revSubOff = 0;
+        for (let ri = 0; ri < finalRevPacks.length; ri++) {
+          const fr = finalRevPacks[ri];
+          if (st === fr.stF - 1) {
+            const baseSub = fr.ancG * layerStride + 1 + flippedPacks.length + coTransPacks.length + revSubOff;
+            const reflByStart = new Map();
+            const vaSt = poseTriV[st];
+            for (let rG = 0; rG < fr.gRev.length; rG++) {
+              const id = fr.gRev[rG];
+              stageLayer[id] = baseSub + rG;
+              if (motions[id].kind === "REFL") {
+                const vaI = vaSt[id];
+                const ck = `${Math.round((vaI[0][0] + vaI[1][0] + vaI[2][0]) * 1000.0)},${Math.round((vaI[0][1] + vaI[1][1] + vaI[2][1]) * 1000.0)}`;
+                let grp = reflByStart.get(ck);
+                if (!grp) {
+                  grp = [];
+                  reflByStart.set(ck, grp);
+                }
+                grp.push([rG, id]);
+              }
+            }
+            for (const grp of reflByStart.values()) {
+              if (grp.length < 2) continue;
+              let invR = false;
+              for (let k = 0; k < grp.length - 1; k++) {
+                if (zpA[grp[k][1]] > zpA[grp[k + 1][1]]) {
+                  invR = true;
+                  break;
+                }
+              }
+              if (invR) {
+                const m0 = motions[grp[0][1]];
+                const uxR = -m0.sdSign * m0.nx;
+                const uyR = -m0.sdSign * m0.ny;
+                let sumIn = 0.0, sumOut = 0.0;
+                for (let k = 0; k < grp.length; k++) {
+                  const id = grp[k][1];
+                  sumIn += zpA[id];
+                  sumOut += zpB[id];
+                }
+                const zMidIn = sumIn / grp.length;
+                const zMidOut = sumOut / grp.length;
+                const packSub = baseSub + grp[0][0];
+                for (let k = 0; k < grp.length; k++) {
+                  const id = grp[k][1];
+                  stageLayer[id] = packSub;
+                  arcPly[id] = [zMidIn, zMidOut, zpA[id] - zMidIn, zpB[id] - zMidOut, uxR, uyR];
+                }
+              }
+            }
+          }
+          revSubOff += fr.gRev.length;
+        }
+
         for (let pi = 0; pi < flippedPacks.length; pi++) {
           const fp = flippedPacks[pi];
           if (st === fp.stF) {
@@ -2219,9 +2446,13 @@
             }
             const zMidIn = sumIn / fp.uFlip.length;
             const zMidOut = sumOut / fp.uFlip.length;
+            // Give each flippedPack its own sub-layer strictly between
+            // anc and anc + 1 so unrelated cells sharing anc are still
+            // separated by the DAG rather than colliding unchecked.
+            const packLayer = fp.anc * layerStride + 1 + pi;
             for (let k = 0; k < fp.uFlip.length; k++) {
               const id = fp.uFlip[k];
-              stageLayer[id] = fp.anc;
+              stageLayer[id] = packLayer;
               arcPly[id] = [zMidIn, zMidOut, zpA[id] - zMidIn, zpB[id] - zMidOut, fp.ux, fp.uy];
             }
           }
@@ -2238,20 +2469,33 @@
           lt.push(i);
         }
         const layersSorted = Array.from(layerTris.keys()).sort((a, b) => a - b);
-        const thresholds = [-1, layersSorted[layersSorted.length - 1] + 1].concat(statZs);
+        const thresholds = [-1, layersSorted[layersSorted.length - 1] + 1].concat(statZsScaled);
 
         const sampleUs = compat ? compatUs : bridgeUs;
         const margin = compat ? 0.035 : 0.055;
         const req4 = new Map();
 
         for (let ui = 0; ui < sampleUs.length; ui++) {
-          const ang = Math.PI * sampleUs[ui];
+          const uS = sampleUs[ui];
+          let ang, shZl, shDp;
+          if (compat) {
+            ang = Math.PI * uS;
+            shZl = Math.sin(ang);
+            shDp = shZl;
+          } else {
+            const euZ = uS * uS * (3.0 - 2.0 * uS);
+            shZl = Math.sin(Math.PI * euZ);
+            const um = Math.max(0.0, Math.min(1.0, (uS - 0.12) / 0.88));
+            const eum = um * um * (3.0 - 2.0 * um);
+            ang = Math.PI * eum;
+            shDp = Math.sin(ang);
+          }
           const cosA = Math.cos(ang);
           const al = 0.5 * (1.0 - cosA);
-          const sh = Math.sin(ang);
-          const sh2 = sh * sh;
+          const sh2 = shDp * shDp;
           const shDn = sh2 * sh2;
-          const shDenom = sh > 0.15 ? sh : 0.15;
+          const dpRatio = shZl > 1e-9 ? shDp / shZl : 0.0;
+          const shDenom = shZl > 0.10 ? shZl : 0.10;
           const triXY = new Array(nTris);
           const triXYP = new Array(nTris);
           const triXYM = new Array(nTris);
@@ -2260,7 +2504,10 @@
           const triDabs = new Float64Array(nTris);
           const triZb = new Float64Array(nTris);
           for (let i = 0; i < nTris; i++) {
-            const [xy, dp] = cpPoseEvalTriXYDposJS(motions[i], ang, al, zScale);
+            let [xy, dp] = cpPoseEvalTriXYDposJS(motions[i], ang, al, zScale);
+            if (!compat) {
+              dp = [dp[0] * dpRatio, dp[1] * dpRatio, dp[2] * dpRatio];
+            }
             triXY[i] = xy;
             triDp[i] = dp;
             const ap = arcPly[i];
@@ -2469,7 +2716,7 @@
             }
             zl.set(zb, bestZ);
           }
-          const shift = zl.has(statRef) ? zl.get(statRef) : 0.0;
+          const shift = zl.has(statRefScaled) ? zl.get(statRefScaled) : 0.0;
           let mnAll = Infinity, mxAll = -Infinity;
           for (const [k, v] of zl.entries()) {
             const nv = v - shift;
@@ -2479,8 +2726,8 @@
           }
           let statGap = 0.0;
           let mnS = Infinity, mxS = -Infinity, statCnt = 0;
-          for (let si2 = 0; si2 < statZs.length; si2++) {
-            const sk = statZs[si2];
+          for (let si2 = 0; si2 < statZsScaled.length; si2++) {
+            const sk = statZsScaled[si2];
             if (!zl.has(sk)) continue;
             const sv = zl.get(sk);
             if (sv < mnS) mnS = sv;
@@ -2512,6 +2759,87 @@
       for (let i = 0; i < nTris; i++) {
         if (zPre[i] < minZPre) minZPre = zPre[i];
       }
+      const buildCreaseEdges = (underside) => {
+        if (!Array.isArray(step.crease_segments) || step.crease_segments.length === 0) {
+          return [];
+        }
+        const topTris = [];
+        for (const tids of preCells.values()) {
+          let bestT = tids[0];
+          for (let ti = 1; ti < tids.length; ti++) {
+            const id = tids[ti];
+            if (underside) {
+              if (zPre[id] < zPre[bestT] || (zPre[id] === zPre[bestT] && id < bestT)) bestT = id;
+            } else {
+              if (zPre[id] > zPre[bestT] || (zPre[id] === zPre[bestT] && id > bestT)) bestT = id;
+            }
+          }
+          topTris.push(bestT);
+        }
+        const preXY = poseTriV[0];
+        const edgeBest = new Map();
+        const edgePairs = [[0, 1], [1, 2], [2, 0]];
+        for (let sIdx = 0; sIdx < step.crease_segments.length; sIdx++) {
+          const seg = step.crease_segments[sIdx];
+          const ax = seg[0][0], ay = seg[0][1];
+          const bx = seg[1][0], by = seg[1][1];
+          const pol = seg[2];
+          const dx = bx - ax, dy = by - ay;
+          const segLen2 = dx * dx + dy * dy;
+          if (segLen2 < 1e-12) continue;
+          const segLen = Math.sqrt(segLen2);
+          for (let ti = 0; ti < topTris.length; ti++) {
+            const tid = topTris[ti];
+            const v = preXY[tid];
+            for (let ei = 0; ei < 3; ei++) {
+              const k0 = edgePairs[ei][0], k1 = edgePairs[ei][1];
+              const x0 = v[k0][0], y0 = v[k0][1];
+              const x1 = v[k1][0], y1 = v[k1][1];
+              if (
+                Math.abs((x0 - ax) * dy - (y0 - ay) * dx) > 1e-4 * segLen
+                || Math.abs((x1 - ax) * dy - (y1 - ay) * dx) > 1e-4 * segLen
+              ) {
+                continue;
+              }
+              const ex = x1 - x0, ey = y1 - y0;
+              const elen2 = ex * ex + ey * ey;
+              if (elen2 < 1e-12) continue;
+              const sa = ((ax - x0) * ex + (ay - y0) * ey) / elen2;
+              const sb = ((bx - x0) * ex + (by - y0) * ey) / elen2;
+              let sLo = Math.max(0.0, Math.min(sa, sb));
+              let sHi = Math.min(1.0, Math.max(sa, sb));
+              if (sHi - sLo <= 1e-4) continue;
+              if (sLo < 1e-6) sLo = 0.0;
+              if (sHi > 1.0 - 1e-6) sHi = 1.0;
+              const cx0 = x0 + sLo * ex, cy0 = y0 + sLo * ey;
+              const cx1 = x0 + sHi * ex, cy1 = y0 + sHi * ey;
+              const rx0 = Math.round(cx0 * 1000.0), ry0 = Math.round(cy0 * 1000.0);
+              const rx1 = Math.round(cx1 * 1000.0), ry1 = Math.round(cy1 * 1000.0);
+              const swap = rx0 > rx1 || (rx0 === rx1 && ry0 > ry1);
+              const ek = swap ? [rx1, ry1, rx0, ry0] : [rx0, ry0, rx1, ry1];
+              const ekStr = `${ek[0]},${ek[1]},${ek[2]},${ek[3]}`;
+              const pri0 = underside ? -zPost[tid] : zPost[tid];
+              const cur = edgeBest.get(ekStr);
+              if (
+                !cur
+                || pri0 > cur.pri0
+                || (pri0 === cur.pri0 && tid > cur.tid)
+              ) {
+                edgeBest.set(ekStr, { ek, pri0, tid, k0, k1, sLo, sHi, pol });
+              }
+            }
+          }
+        }
+        const entries = Array.from(edgeBest.values());
+        entries.sort((a, b) => (
+          (a.ek[0] - b.ek[0])
+          || (a.ek[1] - b.ek[1])
+          || (a.ek[2] - b.ek[2])
+          || (a.ek[3] - b.ek[3])
+        ));
+        return entries.map((e) => [e.tid, e.k0, e.k1, e.sLo, e.sHi, e.pol]);
+      };
+
       return {
         stages,
         intervals,
@@ -2527,6 +2855,8 @@
         zScale,
         postXY: poseTriV[poseTriV.length - 1],
         gw,
+        creaseEdgesFront: buildCreaseEdges(false),
+        creaseEdgesBack: buildCreaseEdges(true),
       };
     };
 
@@ -2535,7 +2865,11 @@
       byPost = new Map();
       _cpPoseChainCacheJS.set(preState, byPost);
     }
-    byPost.set(postState, sol);
+    if (!byCrease) {
+      byCrease = new Map();
+      byPost.set(postState, byCrease);
+    }
+    byCrease.set(creaseKey, sol);
     return sol;
   }
 
@@ -2547,6 +2881,27 @@
     const outNormals = new Array(numTris);
     const outPlaneOffsets = new Array(numTris);
     const movPts = [];
+
+    const evalCreases = () => {
+      // Map every crease directly onto its owning triangle's 3D edge so
+      // separated layers never bridge across empty air with floating chords.
+      const edges = undersideView ? sol.creaseEdgesBack : sol.creaseEdgesFront;
+      if (!edges || edges.length === 0) return null;
+      const creases = [];
+      for (let i = 0; i < edges.length; i++) {
+        const [tid, k0, k1, sLo, sHi, pol] = edges[i];
+        const pts = outVerts[tid];
+        const a3 = pts[k0], b3 = pts[k1];
+        const dx3 = b3[0] - a3[0], dy3 = b3[1] - a3[1], dz3 = b3[2] - a3[2];
+        const polV = undersideView ? (pol === "M" ? "V" : (pol === "V" ? "M" : pol)) : pol;
+        creases.push([
+          [a3[0] + sLo * dx3, a3[1] + sLo * dy3, a3[2] + sLo * dz3 + 0.025],
+          [a3[0] + sHi * dx3, a3[1] + sHi * dy3, a3[2] + sHi * dz3 + 0.025],
+          polV,
+        ]);
+      }
+      return creases;
+    };
 
     if (sinT < 1e-6) {
       const usePost = t >= 0.5;
@@ -2570,7 +2925,7 @@
         outPlaneOffsets,
         outRigidFids: null,
         coarseFaceTris: null,
-        coarseCreases3d: null,
+        coarseCreases3d: evalCreases(),
         movPts,
         hoverLift: 0.0,
         outPocketSide: null,
@@ -2606,7 +2961,7 @@
         outPlaneOffsets,
         outRigidFids: null,
         coarseFaceTris: null,
-        coarseCreases3d: null,
+        coarseCreases3d: evalCreases(),
         movPts,
         hoverLift: 0.0,
         outPocketSide: null,
@@ -2623,14 +2978,25 @@
     }
     const [t0S, t1S] = intervals[st];
     const u = Math.max(0.0, Math.min(1.0, (t - t0S) / (t1S - t0S)));
-    const eu = u * u * (3.0 - 2.0 * u);
-    const ang = Math.PI * eu;
+    const { compat, motions, thr, zl, stageLayer, arcPly } = sol.stages[st];
+    let eu, ang, shZl, shDp;
+    if (compat) {
+      eu = u * u * (3.0 - 2.0 * u);
+      ang = Math.PI * eu;
+      shZl = Math.sin(ang);
+      shDp = shZl;
+    } else {
+      const euZ = u * u * (3.0 - 2.0 * u);
+      shZl = Math.sin(Math.PI * euZ);
+      const um = Math.max(0.0, Math.min(1.0, (u - 0.12) / 0.88));
+      eu = um * um * (3.0 - 2.0 * um);
+      ang = Math.PI * eu;
+      shDp = Math.sin(ang);
+    }
     const cosA = Math.cos(ang);
     const al = 0.5 * (1.0 - cosA);
-    const sh = Math.sin(ang);
-    const sh2 = sh * sh;
+    const sh2 = shDp * shDp;
     const shDn = sh2 * sh2;
-    const { motions, thr, zl, stageLayer, arcPly } = sol.stages[st];
     const zpA = sol.zPose[st];
     const zpB = sol.zPose[st + 1];
 
@@ -2646,7 +3012,7 @@
       let zBaseC;
       if (ap !== null) {
         const dzPly = cosA >= 0.0 ? ap[2] * cosA : -ap[3] * cosA;
-        zBaseC = (1.0 - al) * ap[0] + al * ap[1] + dzPly + sh * zl.get(zp);
+        zBaseC = (1.0 - al) * ap[0] + al * ap[1] + dzPly + shZl * zl.get(zp);
         const dn = sT * (0.5 * (ap[2] - ap[3])) * shDn;
         const ux = ap[4], uy = ap[5];
         xy = [
@@ -2655,11 +3021,11 @@
           [xy[2][0] + dn * ux, xy[2][1] + dn * uy],
         ];
       } else {
-        zBaseC = (1.0 - al) * zpA[tid] + al * zpB[tid] + sh * zl.get(zp);
+        zBaseC = (1.0 - al) * zpA[tid] + al * zpB[tid] + shZl * zl.get(zp);
       }
-      const c0 = zBaseC + sh * sT * dp[0];
-      const c1 = zBaseC + sh * sT * dp[1];
-      const c2 = zBaseC + sh * sT * dp[2];
+      const c0 = zBaseC + shDp * sT * dp[0];
+      const c1 = zBaseC + shDp * sT * dp[1];
+      const c2 = zBaseC + shDp * sT * dp[2];
       let zBaseV, z0, z1, z2, pts;
       if (undersideView) {
         zBaseV = maxZMono - zBaseC;
@@ -2710,7 +3076,7 @@
         [rv[2][0], rv[2][1], zLift + (rv[2][2] - minZ) + delta],
       ];
       const kd = motions[tid].kind;
-      const isFlatTri = sh < 1e-6 || kd === "STAT" || kd === "TRANS" || kd === "ROT";
+      const isFlatTri = shDp < 1e-6 || kd === "STAT" || kd === "TRANS" || kd === "ROT";
       const zRank = (zBaseViews[tid] - minZ) + delta - minAdj;
       outVerts[tid] = pts;
       outPasses[tid] = 1;
@@ -2727,7 +3093,7 @@
       outPlaneOffsets,
       outRigidFids: null,
       coarseFaceTris: null,
-      coarseCreases3d: null,
+      coarseCreases3d: evalCreases(),
       movPts,
       hoverLift: 0.0,
       outPocketSide: null,
@@ -3803,7 +4169,33 @@
       }));
       const maxChordM = 4 * sub * MC_BELOW_LIFT_MAX_FRAC * Math.max(gw, gh);
       const sumPassM = movingIds.reduce((sum, i) => sum + passSide[i], 0);
-      const belowM = joinedM && sumPassM < 0 && (deepM || movingIds.every(i =>
+      let movUnderStatM = false;
+      if (joinedM) {
+        const statMaxM = new Map();
+        const movMaxM = new Map();
+        for (let i = 0; i < numTris; i++) {
+          const p4 = triPosKey(postState[i]);
+          const zv = zPostFn(postState[i]);
+          if (!movingSet.has(i)) {
+            const prevMax = statMaxM.get(p4);
+            if (prevMax === undefined || zv > prevMax) statMaxM.set(p4, zv);
+          } else {
+            const prevMax = movMaxM.get(p4);
+            if (prevMax === undefined || zv > prevMax) movMaxM.set(p4, zv);
+          }
+        }
+        let topStatM = 0;
+        let topMovM = 0;
+        for (const [p4, mMax] of movMaxM) {
+          const sMax = statMaxM.get(p4);
+          if (sMax !== undefined) {
+            if (sMax > mMax) topStatM++;
+            else topMovM++;
+          }
+        }
+        if (topStatM > topMovM) movUnderStatM = true;
+      }
+      const belowM = joinedM && (sumPassM < 0 || movUnderStatM) && (deepM || movingIds.every(i =>
         preState[i].verts_2x.every(([x, y], k) => {
           const [a, b] = postState[i].verts_2x[k];
           return Math.hypot(a - x, b - y) <= maxChordM;
@@ -4071,24 +4463,31 @@
     }
     if (!isFlat) {
       // Hold the entire lifted flap B above/below D's active rest rank while open
-      // so D cannot pierce B or invert painter order in late fold steps.
-      if (zDir > 0.0) {
-        let bRankFloor = -Infinity;
-        for (let i = 0; i < dTids.length; i++) {
-          if (rankOf[dTids[i]] > bRankFloor) bRankFloor = rankOf[dTids[i]];
-        }
-        bRankFloor += 1.0;
-        for (let i = 0; i < bTids.length; i++) {
-          if (rankOf[bTids[i]] < bRankFloor) rankOf[bTids[i]] = bRankFloor;
-        }
-      } else {
-        let bRankCap = Infinity;
-        for (let i = 0; i < dTids.length; i++) {
-          if (rankOf[dTids[i]] < bRankCap) bRankCap = rankOf[dTids[i]];
-        }
-        bRankCap -= 1.0;
-        for (let i = 0; i < bTids.length; i++) {
-          if (rankOf[bTids[i]] > bRankCap) rankOf[bTids[i]] = bRankCap;
+      // so D cannot pierce B or invert painter order in late fold steps, while
+      // relaxing smoothly to hPre/hPost as alpha closes to 0 at endpoints.
+      const uB = Math.min(1.0, Math.max(0.0, alpha / Math.max(1e-6, 0.012 * SQUASH_OPEN_RAD_3D)));
+      const bOpenW = uB * uB * (3.0 - 2.0 * uB);
+      if (bOpenW > 0.0) {
+        if (zDir > 0.0) {
+          let bRankFloor = -Infinity;
+          for (let i = 0; i < dTids.length; i++) {
+            if (rankOf[dTids[i]] > bRankFloor) bRankFloor = rankOf[dTids[i]];
+          }
+          bRankFloor += 1.0;
+          for (let i = 0; i < bTids.length; i++) {
+            const tidB = bTids[i];
+            if (rankOf[tidB] < bRankFloor) rankOf[tidB] += bOpenW * (bRankFloor - rankOf[tidB]);
+          }
+        } else {
+          let bRankCap = Infinity;
+          for (let i = 0; i < dTids.length; i++) {
+            if (rankOf[dTids[i]] < bRankCap) bRankCap = rankOf[dTids[i]];
+          }
+          bRankCap -= 1.0;
+          for (let i = 0; i < bTids.length; i++) {
+            const tidB = bTids[i];
+            if (rankOf[tidB] > bRankCap) rankOf[tidB] += bOpenW * (bRankCap - rankOf[tidB]);
+          }
         }
       }
     }
@@ -5414,6 +5813,7 @@
       edgeList,
       panels,
       fpList,
+      zPreFn,
       zPostFn,
       isBelowBase,
       hasBelowBase,
@@ -5511,10 +5911,14 @@
       }
       const m0ByNid = new Map();
       for (const i of m0Tids) {
+        const v0 = preState[i].verts_2x;
+        const v1 = swivelWaypoints[i][0];
         for (let k = 0; k < 3; k++) {
-          const nid = nodeIdOf[i * 3 + k];
-          if (!m0ByNid.has(nid)) m0ByNid.set(nid, []);
-          m0ByNid.get(nid).push(i);
+          if (v0[k][0] !== v1[k][0] || v0[k][1] !== v1[k][1]) {
+            const nid = nodeIdOf[i * 3 + k];
+            if (!m0ByNid.has(nid)) m0ByNid.set(nid, []);
+            m0ByNid.get(nid).push(i);
+          }
         }
       }
       const seenM0 = new Set();
@@ -5527,7 +5931,10 @@
         while (stk.length) {
           const uI = stk.pop();
           comp.push(uI);
+          const v0U = preState[uI].verts_2x;
+          const v1U = swivelWaypoints[uI][0];
           for (let k = 0; k < 3; k++) {
+            if (v0U[k][0] === v1U[k][0] && v0U[k][1] === v1U[k][1]) continue;
             const list = m0ByNid.get(nodeIdOf[uI * 3 + k]) || [];
             for (const nb of list) {
               if (!seenM0.has(nb)) { seenM0.add(nb); stk.push(nb); }
@@ -5538,10 +5945,19 @@
         for (const i of comp) {
           if (!m1Set.has(i)) vote += hqEff[i] > statHq ? 1 : -1;
         }
+        if (vote === 0) {
+          for (const i of comp) vote += hqEff[i] > statHq ? 1 : -1;
+        }
         const s0V = vote !== 0 ? (vote > 0 ? 1 : -1) : -swivelView;
         for (const i of comp) {
           s0TriView.set(i, s0V);
-          for (let k = 0; k < 3; k++) swivelS0View.set(nodeIdOf[i * 3 + k], s0V);
+          const v0I = preState[i].verts_2x;
+          const v1I = swivelWaypoints[i][0];
+          for (let k = 0; k < 3; k++) {
+            if (v0I[k][0] !== v1I[k][0] || v0I[k][1] !== v1I[k][1]) {
+              swivelS0View.set(nodeIdOf[i * 3 + k], s0V);
+            }
+          }
         }
       }
       const wp0M1Only = new Map();
@@ -5581,14 +5997,22 @@
       }
       const r0 = smoothRamp(t, 0.06, 0.20);
       const r1 = swivelInnerAx >= 0 ? smoothRamp(t, 0.28, 0.36) : smoothRamp(t, 0.30, 0.40);
+      const rCpStart = isCpCollapse ? smoothRamp(t, 0.0, 0.02) : 1.0;
+      const rCpEnd = isCpCollapse ? smoothRamp(t, 0.55, 0.90) : 0.0;
       swivelHEff = new Float64Array(numTris);
       for (let tid = 0; tid < numTris; tid++) {
+        let hSw;
         if (hMid.has(tid)) {
           const hS0 = (1.0 - r0) * hpFrame[tid] + r0 * hMid.get(tid);
-          swivelHEff[tid] = (1.0 - r1) * hS0 + r1 * hqEff[tid];
+          hSw = (1.0 - r1) * hS0 + r1 * hqEff[tid];
         } else {
-          swivelHEff[tid] = (1.0 - r0) * hpFrame[tid] + r0 * hqEff[tid];
+          hSw = (1.0 - r0) * hpFrame[tid] + r0 * hqEff[tid];
         }
+        if (isCpCollapse) {
+          hSw = (1.0 - rCpStart) * hPre[tid] + rCpStart * hSw;
+          hSw = (1.0 - rCpEnd) * hSw + rCpEnd * hPost[tid];
+        }
+        swivelHEff[tid] = hSw;
       }
       rankMix = r0;
       const covByNid = new Map();
@@ -6975,12 +7399,13 @@
     let swivelStage = 0, swivelU = 0, swivelAngle = 0, swivelReceiver = 0, swivelRise = 0, swivelSeparate = 1;
     let swivelUAx = [0, 0], swivelAngAx = [0, 0];
     let miterPlaneMeta = null;
+    let miterSkin = null;
     if (mechanism) {
       const miter = step.fold_type === "miter_squash";
       const twist = step.fold_type === "twist";
       const planned = stagedStrip && step.compound_params.strip_waypoints;
       const miterStages = cache.miterStages;
-      const separate = Math.max(1-smoothRamp(t, 0, miterStages ? 0.04 : 0.12),
+      const separate = Math.max(1-smoothRamp(t, 0, swivelSides ? 0.02 : (miterStages ? 0.04 : 0.12)),
         swivelSides ? Math.max(0.008 / Math.max(layerStep * Math.max(...hqEff), 0.008), smoothRamp(t, 0.42, 0.50)) :
         stagedStrip ? smoothRamp(t, 0.46, 0.50) :
         miter ? smoothRamp(t, 0.60, 0.625) :
@@ -7104,7 +7529,34 @@
       // Keep joined hinges within the adjacent layers as the stack opens.
       if (hasBelowBase) top = Math.min(top, baseHover + (2 + 3*smoothRamp(t, 0.5, 0.56))*layerStep);
       const maxChord = 4 * d.subgrid * MC_BELOW_LIFT_MAX_FRAC * Math.max(gw, gh);
-      const below = joined && movingIds.reduce((sum, i) => sum + passSide[i], 0) < 0 &&
+      const sumPs = movingIds.reduce((sum, i) => sum + passSide[i], 0);
+      let movUnderStat = false;
+      if (miter && joined) {
+        const statMaxPostByPos = new Map();
+        const movMaxPostByPos = new Map();
+        for (let i = 0; i < numTris; i++) {
+          const p4 = triPosKey(postState[i]);
+          const zv = zPostFn(postState[i]);
+          if (!movingSet.has(i)) {
+            const prevMax = statMaxPostByPos.get(p4);
+            if (prevMax === undefined || zv > prevMax) statMaxPostByPos.set(p4, zv);
+          } else {
+            const prevMax = movMaxPostByPos.get(p4);
+            if (prevMax === undefined || zv > prevMax) movMaxPostByPos.set(p4, zv);
+          }
+        }
+        let topStatCells = 0;
+        let topMovCells = 0;
+        for (const [p4, mMax] of movMaxPostByPos) {
+          const sMax = statMaxPostByPos.get(p4);
+          if (sMax !== undefined) {
+            if (sMax > mMax) topStatCells++;
+            else topMovCells++;
+          }
+        }
+        if (topStatCells > topMovCells) movUnderStat = true;
+      }
+      const below = joined && (sumPs < 0 || movUnderStat) &&
         (deepMiter || movingIds.every(i => preState[i].verts_2x.every(([x, y], k) => {
           const [a, b] = postState[i].verts_2x[k];
           return Math.hypot(a - x, b - y) <= maxChord;
@@ -7158,6 +7610,81 @@
       layerOffW = separate;
       if (miter && !corridorMiter) {
         miterPlaneMeta = { miterStages, miterStageIdx, joined, below, underPacket, separate };
+        if (miterSortH && movingIds.length > 0) {
+          const gzPre = new Float64Array(numTris);
+          const gzPost = new Float64Array(numTris);
+          for (let i = 0; i < numTris; i++) {
+            gzPre[i] = zPreFn(preState[i]);
+            gzPost[i] = zPostFn(postState[i]);
+          }
+          let gzCur;
+          if (miterStages) {
+            const stagesG = miterStages.stages;
+            const intervalsG = miterStages.intervals;
+            const stageDirG = miterStages.stageDir;
+            const gStates = [gzPre];
+            for (let sIdx = 0; sIdx < stagesG.length - 1; sIdx++) {
+              const actSetG = stagesG[sIdx][2];
+              const prevG = gStates[gStates.length - 1];
+              const nxtG = new Float64Array(prevG);
+              let maxInact = -Infinity, minInact = Infinity, hasInact = false;
+              let maxAct = -Infinity, minAct = Infinity;
+              for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+                const mi = movingIds[mIdx];
+                if (actSetG.has(mi)) {
+                  if (prevG[mi] > maxAct) maxAct = prevG[mi];
+                  if (prevG[mi] < minAct) minAct = prevG[mi];
+                } else {
+                  hasInact = true;
+                  if (prevG[mi] > maxInact) maxInact = prevG[mi];
+                  if (prevG[mi] < minInact) minInact = prevG[mi];
+                }
+              }
+              if (stageDirG > 0) {
+                const baseG = hasInact ? (maxInact + 1.0) : 0.0;
+                for (const mi of actSetG) nxtG[mi] = baseG + (maxAct - prevG[mi]);
+              } else {
+                const baseG = hasInact ? (minInact - 1.0) : 0.0;
+                for (const mi of actSetG) nxtG[mi] = baseG - (prevG[mi] - minAct);
+              }
+              gStates.push(nxtG);
+            }
+            gStates.push(gzPost);
+            if (t <= intervalsG[0][0]) {
+              gzCur = gStates[0];
+            } else if (t >= intervalsG[intervalsG.length - 1][1]) {
+              gzCur = gStates[gStates.length - 1];
+            } else {
+              const [t0G, t1G] = intervalsG[miterStageIdx];
+              const uG = Math.max(0.0, Math.min(1.0, (t - t0G) / (t1G - t0G)));
+              const wG = smoothRamp(uG, 0.47, 0.53);
+              const g0 = gStates[miterStageIdx];
+              const g1 = gStates[miterStageIdx + 1];
+              gzCur = new Float64Array(numTris);
+              for (let i = 0; i < numTris; i++) gzCur[i] = (1.0 - wG) * g0[i] + wG * g1[i];
+            }
+          } else {
+            const rG = smoothRamp(t, 0.27, 0.33);
+            gzCur = new Float64Array(numTris);
+            for (let i = 0; i < numTris; i++) gzCur[i] = (1.0 - rG) * gzPre[i] + rG * gzPost[i];
+          }
+          let mHLo = Infinity;
+          let mHHi = -Infinity;
+          for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+            const hv = gzCur[movingIds[mIdx]];
+            if (hv < mHLo) mHLo = hv;
+            if (hv > mHHi) mHHi = hv;
+          }
+          const miterSkinStep = Math.min(0.5 * layerStep, 0.001);
+          miterSkin = new Float64Array(numTris);
+          for (let mIdx = 0; mIdx < movingIds.length; mIdx++) {
+            const mi = movingIds[mIdx];
+            const dirI = (below || underPacket) ? -1 : (!joined ? passSide[mi] : 1);
+            miterSkin[mi] = dirI >= 0
+              ? (gzCur[mi] - mHLo + 1.0) * miterSkinStep
+              : (gzCur[mi] - mHHi - 1.0) * miterSkinStep;
+          }
+        }
       }
     }
     const skin = new Map();
@@ -7166,7 +7693,18 @@
       // stationary receiver while preserving stack order.
       const stacks = new Map();
       for (const i of movingIds) {
-        const key = partners.get(i) ?? i;
+        let key;
+        if (swivelWaypoints) {
+          if (swivelStage >= 1) {
+            key = triPosKey(postState[i]);
+          } else {
+            const v1I = swivelWaypoints[i][0];
+            const wp0Pos = `${v1I[0][0] + v1I[1][0] + v1I[2][0]},${v1I[0][1] + v1I[1][1] + v1I[2][1]}`;
+            key = `${triPosKey(preState[i])}|${wp0Pos}`;
+          }
+        } else {
+          key = partners.get(i) ?? i;
+        }
         if (!stacks.has(key)) stacks.set(key, []);
         stacks.get(key).push(i);
       }
@@ -7186,8 +7724,8 @@
           const cmp = (a, b) => (zStatBaseOf[a] - zStatBaseOf[b]) || (hqEff[a] - hqEff[b]) || (a - b);
           belowS.sort(cmp);
           aboveS.sort(cmp);
-          belowS.forEach((i, rank) => skin.set(i, 0.001 * (belowS.length - rank)));
-          aboveS.forEach((i, rank) => skin.set(i, -0.001 * (rank + 1)));
+          belowS.forEach((i, rank) => skin.set(i, 0.001 + 0.0005 * (belowS.length - 1 - rank)));
+          aboveS.forEach((i, rank) => skin.set(i, -(0.001 + 0.0005 * rank)));
         } else {
           stack.sort((a,b) => zStatBaseOf[a] - zStatBaseOf[b]);
           stack.forEach((i, rank) => skin.set(i, 0.001 * ((stack.length - 1) / 2 - rank)));
@@ -7206,8 +7744,13 @@
       for (let k = 0; k < 3; k++) {
         const nid = nodeIdOf[tid * 3 + k];
         const pv = pos[nid];
-        const gap = mechanism && stagedStrip ? (1-layerOffW)*(skin.get(tid) ?? 0.001) : 0;
-        ptsM[k] = [pv[0], pv[1], pv[2] + cornerZOff(tid, nid) - gap];
+        let zVal = pv[2] + cornerZOff(tid, nid);
+        if (mechanism && stagedStrip) {
+          zVal -= (1 - layerOffW) * (skin.get(tid) ?? 0.001);
+        } else if (miterSkin) {
+          zVal += (1.0 - layerOffW) * miterSkin[tid];
+        }
+        ptsM[k] = [pv[0], pv[1], zVal];
       }
       rawMovVerts[tid] = ptsM;
     }
@@ -7396,7 +7939,8 @@
             const dirM = (mBelow || mUnder) ? -1 : (!mJoined ? passSide[tid] : 1);
             const hRef = dirM >= 0 ? (miterHHi + 1.0) : (miterHLo - 1.0);
             pNrmM = [nx, ny, nz];
-            pOffM = cx * nx + cy * ny + cz * nz + (miterHArr[tid] - hRef) * miterEpsScale;
+            const epsW = miterSkin ? Math.max(0.0, 1.0 - 8.0 * Math.abs(nz)) : 1.0;
+            pOffM = cx * nx + cy * ny + cz * nz + (miterHArr[tid] - hRef) * miterEpsScale * epsW;
           }
         }
         outNormals[tid] = pNrmM;
@@ -7579,57 +8123,6 @@
     }
 
     let hingeStackClear = false;
-    if (
-      isHingedFold &&
-      hinge !== null &&
-      !lockingPacket &&
-      !splitTip &&
-      (step.fold_type === "simple" || step.fold_type === "flap" || step.fold_type === "subset")
-    ) {
-      const movPreMean = new Map();
-      preByPos.forEach((grpTs) => {
-        const grpIds = [];
-        for (let j = 0; j < grpTs.length; j++) {
-          if (movingSet.has(grpTs[j].tri_id)) grpIds.push(grpTs[j].tri_id);
-        }
-        if (grpIds.length >= 2) {
-          let mzp = 0, mzq = 0;
-          for (let j = 0; j < grpIds.length; j++) {
-            mzp += hPre[grpIds[j]];
-            mzq += hPost[grpIds[j]];
-          }
-          mzp /= grpIds.length;
-          mzq /= grpIds.length;
-          if (grpIds.every((id) => (hPre[id] - mzp) * (mzq - hPost[id]) >= -1e-9)) {
-            for (let j = 0; j < grpIds.length; j++) movPreMean.set(grpIds[j], mzp);
-          }
-        }
-      });
-      for (const mTid of movingSet) {
-        const isStk = movPreMean.has(mTid);
-        const mBaseH = isStk ? movPreMean.get(mTid) : hPre[mTid];
-        const mPost = postState[mTid];
-        const list = postByPos.get(triPosKey(mPost)) || [];
-        for (let j = 0; j < list.length; j++) {
-          const other = list[j];
-          const oTid = other.tri_id;
-          if (!movingSet.has(oTid) && zDir * zPostFn(mPost) > zDir * zPostFn(other)) {
-            const sTop = Math.max(zDir * hPre[oTid], zDir * hPost[oTid]);
-            if (sTop > zDir * mBaseH + (isStk ? -1e-6 : 1e-6)) {
-              hingeStackClear = true;
-              break;
-            }
-          }
-        }
-        if (hingeStackClear) break;
-      }
-      if (hingeStackClear) {
-        sLateMov = smoothRamp(t, 0.5, 0.58);
-        if (!swingsUp) sLate = sLateMov;
-        swing = t <= 0.5 ? t : (t <= 0.58 ? 0.5 : 0.5 + 0.5 * (t - 0.58) / 0.42);
-        sinT = Math.sin(Math.PI * swing);
-      }
-    }
 
     const aboveDirect = new Set();
     const belowDirect = new Set();
@@ -7877,7 +8370,7 @@
       });
     }
     const archZScale = maxReach > 1.8 ? 0.65 : 0.78;
-    const baseHover = (isHingedFold && !swingsUp) ? (0.12 + maxReach * archZScale * sinT) : BASE_HOVER_3D;
+    let baseHover = (isHingedFold && !swingsUp) ? (0.12 + maxReach * archZScale * sinT) : BASE_HOVER_3D;
 
     let preCx = gw * 0.5, preCy = gh * 0.5, postCx = gw * 0.5, postCy = gh * 0.5, mdx = 0.0, mdy = 0.0;
     if (movingSet.size > 0) {
@@ -8151,34 +8644,20 @@
       }
     }
 
-    let peelAmp = 0.0;
-    if (splitTip) {
-      // Only the triangular cover over the tucked half opens, in either view.
-      const cover = swingsUp ? aboveDirect : belowDirect;
-      cover.forEach(tid => liftedPocketSet.add(tid));
-      peelAmp = archZScale * sinT;
-    } else if (lockingPacket) {
-      // Measure depth in the direction of the swing. Flipping the view
-      // must open the same physical layers on the opposite side.
-      const roof = movingIds.reduce((z, tid) => Math.max(z, zDir * zPostFn(postState[tid])), -Infinity);
-      const settle = smoothRamp(t, LOCKING_SWING_END, 1);
-      postState.forEach((ts, tid) => {
-        if (zDir * zPostFn(ts) > roof) liftedPocketSet.add(tid);
-        const rank = zPostFn(ts) * maxZAll / Math.max(1, maxZPost);
-        hPost[tid] = (1 - settle) * rank + settle * hPost[tid];
-      });
-      peelAmp = maxReach * archZScale * sinT;
-    } else if (swingsUp && liftedPocketSet.size > 0 && isAction) {
-      const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - sLate);
-      peelAmp = (step.fold_type === "inside_reverse" ? 0.55 : step.fold_type === "weave_tuck" ? 1.15 : 0.95) * peelCurve;
-    }
-
-    const layerZ = (activeRank) => baseHover + activeRank * layerStep;
-    const restZ = (zpVal, zqVal) => layerZ((1.0 - sLate) * zpVal + sLate * zqVal);
-    const restZMov = (zpVal, zqVal) => layerZ((1.0 - sLateMov) * zpVal + sLateMov * zqVal);
+    const irPocketTuck = Boolean(
+      isAction
+      && step
+      && step.fold_type === "inside_reverse"
+      && swingsUp
+      && liftedPocketSet.size > 0
+      && isHingedFold
+      && hinge !== null
+      && !lockingPacket
+      && !splitTip
+    );
 
     const innerPocketMov = new Set();
-    if (!lockingPacket && swingsUp && liftedPocketSet.size > 0 && liftedAnchorEdge !== null && hinge !== null) {
+    if (!lockingPacket && !splitTip && swingsUp && liftedPocketSet.size > 0 && liftedAnchorEdge !== null && hinge !== null) {
       const liftedPreZs = new Set();
       liftedPocketSet.forEach((tid) => liftedPreZs.add(zPreFn(preState[tid])));
       const seeds = [];
@@ -8207,6 +8686,105 @@
         }
       }
     }
+
+    if (
+      isHingedFold &&
+      hinge !== null &&
+      !lockingPacket &&
+      !splitTip &&
+      !irPocketTuck &&
+      (step.fold_type === "simple" || step.fold_type === "flap" || step.fold_type === "subset" || step.fold_type === "pocket_tuck")
+    ) {
+      const movPreMean = new Map();
+      preByPos.forEach((grpTs) => {
+        const grpIds = [];
+        for (let j = 0; j < grpTs.length; j++) {
+          const tid = grpTs[j].tri_id;
+          if (movingSet.has(tid) && !innerPocketMov.has(tid)) grpIds.push(tid);
+        }
+        if (grpIds.length >= 2) {
+          let mzp = 0, mzq = 0;
+          for (let j = 0; j < grpIds.length; j++) {
+            mzp += hPre[grpIds[j]];
+            mzq += hPost[grpIds[j]];
+          }
+          mzp /= grpIds.length;
+          mzq /= grpIds.length;
+          if (grpIds.every((id) => (hPre[id] - mzp) * (mzq - hPost[id]) >= -1e-9)) {
+            for (let j = 0; j < grpIds.length; j++) movPreMean.set(grpIds[j], mzp);
+          }
+        }
+      });
+      for (const mTid of movingSet) {
+        if (innerPocketMov.has(mTid)) continue;
+        const isStk = movPreMean.has(mTid);
+        const mBaseH = isStk ? movPreMean.get(mTid) : hPre[mTid];
+        const mPost = postState[mTid];
+        const list = postByPos.get(triPosKey(mPost)) || [];
+        for (let j = 0; j < list.length; j++) {
+          const other = list[j];
+          const oTid = other.tri_id;
+          if (!movingSet.has(oTid) && !liftedPocketSet.has(oTid) && zDir * zPostFn(mPost) > zDir * zPostFn(other)) {
+            const sTop = Math.max(zDir * hPre[oTid], zDir * hPost[oTid]);
+            if (sTop > zDir * mBaseH + (isStk ? -1e-6 : 1e-6)) {
+              hingeStackClear = true;
+              break;
+            }
+          }
+        }
+        if (hingeStackClear) break;
+      }
+      if (hingeStackClear) {
+        sLateMov = smoothRamp(t, 0.5, 0.58);
+        if (!swingsUp) sLate = sLateMov;
+        swing = t <= 0.5 ? t : (t <= 0.58 ? 0.5 : 0.5 + 0.5 * (t - 0.58) / 0.42);
+        sinT = Math.sin(Math.PI * swing);
+        if (!swingsUp) baseHover = 0.12 + maxReach * archZScale * sinT;
+      }
+    } else if (irPocketTuck) {
+      // Hold the corner at the crease while opening the pocket mouth and
+      // lowering the tip below the lifted roof over [0.50, 0.58], then tuck
+      // smoothly underneath the outer pocket wall without poking through.
+      swing = t <= 0.5 ? t : (t <= 0.58 ? 0.5 : 0.5 + 0.5 * (t - 0.58) / 0.42);
+      sinT = Math.sin(Math.PI * swing);
+    }
+
+    let peelAmp = 0.0;
+    if (splitTip) {
+      // Only the triangular cover over the tucked half opens, in either view.
+      const cover = swingsUp ? aboveDirect : belowDirect;
+      cover.forEach(tid => liftedPocketSet.add(tid));
+      peelAmp = archZScale * sinT;
+    } else if (lockingPacket) {
+      // Measure depth in the direction of the swing. Flipping the view
+      // must open the same physical layers on the opposite side.
+      const roof = movingIds.reduce((z, tid) => Math.max(z, zDir * zPostFn(postState[tid])), -Infinity);
+      const settle = smoothRamp(t, LOCKING_SWING_END, 1);
+      postState.forEach((ts, tid) => {
+        if (zDir * zPostFn(ts) > roof) liftedPocketSet.add(tid);
+        const rank = zPostFn(ts) * maxZAll / Math.max(1, maxZPost);
+        hPost[tid] = (1 - settle) * rank + settle * hPost[tid];
+      });
+      peelAmp = maxReach * archZScale * sinT;
+    } else if (swingsUp && liftedPocketSet.size > 0 && isAction) {
+      if (irPocketTuck) {
+        const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - smoothRamp(t, 0.74, 0.94));
+        peelAmp = 0.45 * peelCurve;
+      } else if (hingeStackClear) {
+        const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - smoothRamp(t, 0.78, 0.96));
+        peelAmp = (step.fold_type === "weave_tuck" ? 1.15 : 0.95) * peelCurve;
+      } else {
+        const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - sLate);
+        peelAmp = (step.fold_type === "weave_tuck" ? 1.15 : 0.95) * peelCurve;
+      }
+    }
+
+    const layerZ = (activeRank) => baseHover + activeRank * layerStep;
+    const restZ = (zpVal, zqVal) => layerZ((1.0 - sLate) * zpVal + sLate * zqVal);
+    const restZMov = (zpVal, zqVal) => layerZ((1.0 - sLateMov) * zpVal + sLateMov * zqVal);
+
+    const irMouthOpen = (irPocketTuck && t > 0.5) ? smoothRamp(t, 0.5, 0.58) : 0.0;
+    const pocketHingeClear = Boolean(hingeStackClear && swingsUp && liftedPocketSet.size > 0);
 
     const evalLiftedPt = (px, py, zpVal, zqVal) => {
       const [ha, hb] = hinge;
@@ -8258,8 +8836,10 @@
           }
           const u = Math.max(0.0, 1.0 - dMin / localLiftRadius);
           const sdistH = projectPtToLine2D(px, py, ha, hb)[2];
-          const uH = Math.min(1.0, Math.abs(sdistH) / 0.5);
-          const hingeW = uH * uH * (3.0 - 2.0 * uH);
+          let hingeW = Math.min(1.0, Math.abs(sdistH) / 1.0);
+          if (irMouthOpen > 0.0) {
+            hingeW = hingeW + irMouthOpen * (1.0 - hingeW);
+          }
           z3 += peelAmp * u * u * (3.0 - 2.0 * u) * hingeW;
         } else {
           const sdistH = projectPtToLine2D(px, py, ha, hb)[2];
@@ -8278,6 +8858,117 @@
     if (splitTip) {
       // The diagonal cover loses one unit of clearance per unit of inward travel.
       archAlpha = Math.min(1, 1 + cosThH);
+    } else if ((irPocketTuck || pocketHingeClear) && t > 0.5 && sinThH > 1e-6) {
+      const [haL, hbL] = hinge;
+      const roofTris3d = [];
+      for (let i = 0; i < preState.length; i++) {
+        const tsS = preState[i];
+        const sTid = tsS.tri_id;
+        if (movingSet.has(sTid)) continue;
+        const szp = hPre[sTid], szq = hPost[sTid];
+        const vs = tsS.verts_2x;
+        let p0, p1, p2;
+        if (liftedPocketSet.has(sTid) && peelAmp > 0.0) {
+          p0 = evalLiftedPt(gxFn(vs[0][0]), gyFn(vs[0][1]), szp, szq);
+          p1 = evalLiftedPt(gxFn(vs[1][0]), gyFn(vs[1][1]), szp, szq);
+          p2 = evalLiftedPt(gxFn(vs[2][0]), gyFn(vs[2][1]), szp, szq);
+        } else {
+          const zbS = restZ(szp, szq);
+          p0 = [gxFn(vs[0][0]), gyFn(vs[0][1]), zbS];
+          p1 = [gxFn(vs[1][0]), gyFn(vs[1][1]), zbS];
+          p2 = [gxFn(vs[2][0]), gyFn(vs[2][1]), zbS];
+        }
+        roofTris3d.push([
+          zPostFn(postState[sTid]),
+          p0, p1, p2,
+          Math.min(p0[0], p1[0], p2[0]),
+          Math.max(p0[0], p1[0], p2[0]),
+          Math.min(p0[1], p1[1], p2[1]),
+          Math.max(p0[1], p1[1], p2[1]),
+        ]);
+      }
+      let rawAlpha = 1.0;
+      const probeCos = Math.min(cosThH, -1e-3);
+      movingSet.forEach((mTid) => {
+        if (innerPocketMov.has(mTid) && peelAmp > 1e-6) return;
+        const mZpost = zPostFn(postState[mTid]);
+        const baseMovZ = restZMov(hPre[mTid], hPost[mTid]);
+        const vs = preState[mTid].verts_2x;
+        for (let k = 0; k < 3; k++) {
+          const px = gxFn(vs[k][0]), py = gyFn(vs[k][1]);
+          const [fx, fy, sd, nx, ny] = projectPtToLine2D(px, py, haL, hbL);
+          const vArch = Math.abs(sd) * sinThH * archZScale;
+          if (vArch <= 1e-6) continue;
+          let minRoofZ = null;
+          if (pocketHingeClear && !irPocketTuck) {
+            const axP = fx, ayP = fy;
+            const bxP = fx - sd * nx, byP = fy - sd * ny;
+            const sx0 = Math.min(axP, bxP), sx1 = Math.max(axP, bxP);
+            const sy0 = Math.min(ayP, byP), sy1 = Math.max(ayP, byP);
+            for (let j = 0; j < roofTris3d.length; j++) {
+              const rt = roofTris3d[j];
+              if (rt[0] <= mZpost) continue;
+              if (sx1 < rt[4] - 1e-6 || sx0 > rt[5] + 1e-6 || sy1 < rt[6] - 1e-6 || sy0 > rt[7] + 1e-6) {
+                continue;
+              }
+              const p0 = rt[1], p1 = rt[2], p2 = rt[3];
+              const den = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+              if (Math.abs(den) < 1e-12) continue;
+              const ba0 = ((p1[1] - p2[1]) * (axP - p2[0]) + (p2[0] - p1[0]) * (ayP - p2[1])) / den;
+              const bb0 = ((p2[1] - p0[1]) * (axP - p2[0]) + (p0[0] - p2[0]) * (ayP - p2[1])) / den;
+              const bc0 = 1.0 - ba0 - bb0;
+              const ba1 = ((p1[1] - p2[1]) * (bxP - p2[0]) + (p2[0] - p1[0]) * (byP - p2[1])) / den;
+              const bb1 = ((p2[1] - p0[1]) * (bxP - p2[0]) + (p0[0] - p2[0]) * (byP - p2[1])) / den;
+              const bc1 = 1.0 - ba1 - bb1;
+              let uLo = 1e-3, uHi = 1.0, hit = true;
+              const pairs = [[ba0, ba1], [bb0, bb1], [bc0, bc1]];
+              for (let c = 0; c < 3; c++) {
+                const b0 = pairs[c][0], b1 = pairs[c][1];
+                const db = b1 - b0;
+                if (Math.abs(db) < 1e-12) {
+                  if (b0 < -1e-5) { hit = false; break; }
+                } else if (db > 0.0) {
+                  uLo = Math.max(uLo, (-1e-5 - b0) / db);
+                } else {
+                  uHi = Math.min(uHi, (-1e-5 - b0) / db);
+                }
+              }
+              if (hit && uLo <= uHi) {
+                const za = ba0 * p0[2] + bb0 * p1[2] + bc0 * p2[2];
+                const zb = ba1 * p0[2] + bb1 * p1[2] + bc1 * p2[2];
+                const rz = Math.min(za + uLo * (zb - za), za + uHi * (zb - za));
+                if (minRoofZ === null || rz < minRoofZ) minRoofZ = rz;
+              }
+            }
+          } else {
+            const probeX = fx + (sd * probeCos) * nx;
+            const probeY = fy + (sd * probeCos) * ny;
+            for (let j = 0; j < roofTris3d.length; j++) {
+              const rt = roofTris3d[j];
+              if (rt[0] <= mZpost) continue;
+              if (probeX < rt[4] - 1e-6 || probeX > rt[5] + 1e-6 || probeY < rt[6] - 1e-6 || probeY > rt[7] + 1e-6) {
+                continue;
+              }
+              const p0 = rt[1], p1 = rt[2], p2 = rt[3];
+              const den = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+              if (Math.abs(den) < 1e-12) continue;
+              const ba = ((p1[1] - p2[1]) * (probeX - p2[0]) + (p2[0] - p1[0]) * (probeY - p2[1])) / den;
+              const bb = ((p2[1] - p0[1]) * (probeX - p2[0]) + (p0[0] - p2[0]) * (probeY - p2[1])) / den;
+              const bc = 1.0 - ba - bb;
+              if (ba >= -1e-5 && bb >= -1e-5 && bc >= -1e-5) {
+                const rz = ba * p0[2] + bb * p1[2] + bc * p2[2];
+                if (minRoofZ === null || rz < minRoofZ) minRoofZ = rz;
+              }
+            }
+          }
+          if (minRoofZ !== null) {
+            const allowed = Math.max(0.0, (minRoofZ - 0.35 * layerStep - baseMovZ) / vArch);
+            if (allowed < rawAlpha) rawAlpha = allowed;
+          }
+        }
+      });
+      const roofClampW = smoothRamp(t, 0.5, 0.58);
+      archAlpha = (1.0 - roofClampW) + roofClampW * rawAlpha;
     } else if (!lockingPacket && isHingedFold && hinge !== null && swingsUp && liftedPocketSet.size > 0 && t > 0.68 && sinThH > 1e-6) {
       const [haL, hbL] = hinge;
       const statCZ = new Float64Array(preState.length).fill(-1.0);
@@ -8300,7 +8991,7 @@
       movingSet.forEach((mTid) => {
         if (innerPocketMov.has(mTid) && peelAmp > 1e-6) return;
         const mPost = postState[mTid];
-        const baseMovZ = restZ(hPre[mTid], hPost[mTid]);
+        const baseMovZ = restZMov(hPre[mTid], hPost[mTid]);
         const vs = preState[mTid].verts_2x;
         let maxSd = 0;
         for (let k = 0; k < 3; k++) {
@@ -8327,6 +9018,7 @@
     const movPreStacks = new Map();
     const movStackMeta = new Map();
     if (isHingedFold && hinge !== null) {
+      const [haS, hbS] = hinge;
       movingSet.forEach((tid) => {
         if (!innerPocketMov.has(tid)) {
           const pk = triPosKey(preState[tid]);
@@ -8335,6 +9027,8 @@
           arr.push(tid);
         }
       });
+      const flippingGrps = [];
+      let baseMaxD = 0.0;
       movPreStacks.forEach((grp) => {
         if (grp.length < 2) return;
         let meanZp = 0, meanZq = 0;
@@ -8353,22 +9047,53 @@
             if (a > maxAbsD) maxAbsD = a;
             if (b > maxAbsD) maxAbsD = b;
           }
-          const xySep = Math.min(layerStep, 0.14 / Math.max(0.5, maxAbsD));
-          const zMid = restZMov(meanZp, meanZq);
-          const wVert = hingeStackClear
-            ? smoothRamp(t, 0.39, 0.46) * (1.0 - smoothRamp(t, 0.58, 0.64))
-            : 0.0;
-          const xySepVert = Math.max(0.50001 * xySep, Math.min(xySep, 0.50001 * LAYER_STEP_3D));
-          const xySepEff = xySep + wVert * (xySepVert - xySep);
-          for (let j = 0; j < grp.length; j++) {
-            const i = grp[j];
-            const d0 = hPre[i] - meanZp;
-            const d1 = meanZq - hPost[i];
-            const dt = (1.0 - sLateMov) * d0 + sLateMov * d1;
-            movStackMeta.set(i, [zMid, dt, dt - wVert * zDir * maxAbsD, xySepEff]);
+          let nHingeV = 0;
+          if (hingeStackClear) {
+            const vs0 = preState[grp[0]].verts_2x;
+            for (let k = 0; k < 3; k++) {
+              if (Math.abs(projectPtToLine2D(gxFn(vs0[k][0]), gyFn(vs0[k][1]), haS, hbS)[2]) < 1e-6) {
+                nHingeV += 1;
+              }
+            }
           }
+          if (nHingeV === 2 && maxAbsD > baseMaxD) baseMaxD = maxAbsD;
+          flippingGrps.push([grp, meanZp, meanZq, maxAbsD, nHingeV]);
         }
       });
+      for (let gIdx = 0; gIdx < flippingGrps.length; gIdx++) {
+        const [grp, meanZp, meanZq, maxAbsD, nHingeV] = flippingGrps[gIdx];
+        const xySep = Math.min(layerStep, 0.14 / Math.max(0.5, maxAbsD));
+        const zMid = restZMov(meanZp, meanZq);
+        const wVert = hingeStackClear
+          ? smoothRamp(t, 0.39, 0.46) * (1.0 - smoothRamp(t, 0.58, 0.64))
+          : 0.0;
+        let xySepEff;
+        let dtXyOff;
+        if (nHingeV === 2) {
+          const wHinge = smoothRamp(t, 0.39, 0.46) * (1.0 - smoothRamp(t, 0.72, 0.82));
+          const xySepHinge = Math.min(xySep, 0.00045);
+          xySepEff = xySep + wHinge * (xySepHinge - xySep);
+          dtXyOff = -wHinge * zDir * maxAbsD;
+        } else if (nHingeV === 1) {
+          const wHinge = smoothRamp(t, 0.39, 0.46) * (1.0 - smoothRamp(t, 0.72, 0.82));
+          const wTipNeg = smoothRamp(t, 0.39, 0.46) * (1.0 - smoothRamp(t, 0.58, 0.62));
+          const wTipPos = smoothRamp(t, 0.58, 0.62) * (1.0 - smoothRamp(t, 0.72, 0.82));
+          const xySepHinge = Math.min(xySep, 0.00045);
+          xySepEff = xySep + wHinge * (xySepHinge - xySep);
+          dtXyOff = (-wTipNeg * (maxAbsD + 2.0 * baseMaxD + 1.0) + wTipPos * maxAbsD) * zDir;
+        } else {
+          const xySepVert = Math.max(0.50001 * xySep, Math.min(xySep, 0.50001 * LAYER_STEP_3D));
+          xySepEff = xySep + wVert * (xySepVert - xySep);
+          dtXyOff = -wVert * zDir * maxAbsD;
+        }
+        for (let j = 0; j < grp.length; j++) {
+          const i = grp[j];
+          const d0 = hPre[i] - meanZp;
+          const d1 = meanZq - hPost[i];
+          const dt = (1.0 - sLateMov) * d0 + sLateMov * d1;
+          movStackMeta.set(i, [zMid, dt, dt + dtXyOff, xySepEff]);
+        }
+      }
     }
 
     let hingeN = [0.0, 1.0];
