@@ -7415,7 +7415,7 @@
       const planned = stagedStrip && step.compound_params.strip_waypoints;
       const miterStages = cache.miterStages;
       const separate = Math.max(1-smoothRamp(t, 0, swivelSides ? 0.02 : (miterStages ? 0.04 : 0.12)),
-        swivelSides ? Math.max(0.008 / Math.max(layerStep * Math.max(...hqEff), 0.008), smoothRamp(t, 0.42, 0.50)) :
+        swivelSides ? Math.max(0.008 / Math.max(layerStep * Math.max(...hqEff), 0.008), smoothRamp(t, 0.46, 0.50)) :
         stagedStrip ? smoothRamp(t, 0.46, 0.50) :
         miter ? smoothRamp(t, 0.60, 0.625) :
         twist ? smoothRamp(t, 0.62, 0.68) : smoothRamp(t, 0.84, 0.94));
@@ -7461,8 +7461,8 @@
       let swivelAlongAx = [along, along];
       let swivelHeightAx = [height, height];
       if (swivelSides && swivelStage === 1 && swivelInnerAx >= 0) {
-        const uIn = Math.min(1.0, swivelU / 0.72);
-        const uOut = Math.max(0.0, Math.min(1.0, (swivelU - 0.16) / 0.84));
+        const uIn = Math.max(0.0, Math.min(1.0, (swivelU - 0.20) / 0.40));
+        const uOut = Math.max(0.0, Math.min(1.0, (swivelU - 0.20) / 0.80));
         const aIn = Math.PI * (uIn**3 * (10 + uIn * (-15 + 6 * uIn)));
         const aOut = Math.PI * (uOut**3 * (10 + uOut * (-15 + 6 * uOut)));
         if (swivelInnerAx === 0) {
@@ -7772,9 +7772,22 @@
       for (const [tid, hingeInfo] of swivelCoverHinge) {
         const [ax, h2x, s1V, hKey] = hingeInfo;
         const uC = swivelUAx[ax];
-        if (!(uC > 0.0 && uC < 1.0)) continue;
-        const angC = swivelAngAx[ax];
-        const phi = uC < 0.5 ? angC : (Math.PI - angC);
+        let phi;
+        if (swivelInnerAx >= 0 && ax === 1 - swivelInnerAx) {
+          if (!(swivelU > 0.0 && swivelU < 1.0)) continue;
+          if (swivelU < 0.20) {
+            const uOp = swivelU / 0.20;
+            phi = 0.5 * Math.PI * (uOp**3 * (10 + uOp * (-15 + 6 * uOp)));
+          } else if (uC < 0.5) {
+            phi = 0.5 * Math.PI;
+          } else {
+            phi = Math.PI - swivelAngAx[ax];
+          }
+        } else {
+          if (!(uC > 0.0 && uC < 1.0)) continue;
+          const angC = swivelAngAx[ax];
+          phi = uC < 0.5 ? angC : (Math.PI - angC);
+        }
         const cosP = Math.cos(phi);
         const sinP = Math.sin(phi);
         activeHinges.add(hKey);
@@ -7880,7 +7893,10 @@
     for (let tid = 0; tid < numTris; tid++) {
       const zEff = swivelHEff ? swivelHEff[tid] : (miterSortH ? miterSortH[tid] : ((1.0 - rankMix) * hpFrame[tid] + rankMix * hqEff[tid]));
       if (!movingSet.has(tid)) {
-        const zStat = zStatBaseOf[tid] + zLift;
+        const zStatBase = (mechanism && swivelSides)
+          ? (swivelReceiver + swivelSeparate * (zStatBaseOf[tid] - swivelReceiver))
+          : zStatBaseOf[tid];
+        const zStat = zStatBase + zLift;
         if (hasZInfo && useMcPockets && mcLiftedSet.has(tid)) {
           outVerts[tid] = isCpCollapse
             ? vPreAll[tid].map(([px0, py0]) => cpRigidPt(cpLiftComp.get(tid), true, px0, py0, zStat))

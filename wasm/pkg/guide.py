@@ -2165,12 +2165,12 @@ def _split_residual_swivel_pleat(
     for i in mov_rem:
         t = target[i]
         zs = fixed_zs[t.pos_4x]
-        # Moving hinges anchor at dom_z (receiver); reject any cell where a
-        # moving triangle lands on or past a secondary stationary layer on the
-        # same side of dom_z, since Stage-1 closing would slice through it.
-        if t.z == dom_z or any((t.z - dom_z) * (sz - dom_z) > 0 for sz in zs):
+        # Reject any moving triangle that lands on or strictly between
+        # stationary layers; outer same-side layers are cleared by the
+        # swivel_sides stationary-layer compression and stagger schedule.
+        if min(zs) <= t.z <= max(zs):
             return None
-        side = 1 if t.z > dom_z else -1
+        side = 1 if t.z > max(zs) else -1
         for p, q in zip(paths[str(i)][1], t.verts_2x):
             if p != q:
                 seen_sides[int(p[0] == q[0])].add(side)

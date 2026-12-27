@@ -4870,10 +4870,19 @@ def optimize_design_orientation_for_image(
             best_score = sc
             best_g = g
 
-    # Chevron families use a fixed, clipping-tested layer order. Always
-    # selecting the strongest gradient would erase their seeded variation.
+    # Fixed-layer-order Master CP families use a clipping-tested layer order.
+    # Always selecting the strongest gradient would erase their seeded variation.
     # Keep the choice within 5% of the best image alignment.
-    if best_score > 0 and ":asym_chevron_" in _candidate_motif_family(design):
+    motif_fam = _candidate_motif_family(design)
+    if best_score > 0 and (
+        ":asym_chevron_" in motif_fam
+        or motif_fam.rsplit(":", 1)[-1]
+        in (
+            "asym_coupled_double",
+            "asym_coupled_swivel",
+            "asym_coupled_band",
+        )
+    ):
         shortlist = [g for score, g in sorted(scores, reverse=True) if score >= 0.95 * best_score]
         best_g = random.Random(design.seed).choice(shortlist)
 

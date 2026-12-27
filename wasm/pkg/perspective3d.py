@@ -6700,7 +6700,7 @@ def _solve_multi_crease_3d(
             # Keep a thin ordered stack around the receiving plane while
             # turning. Restore display spacing as the packet lands.
             separate = max(0.008 / max(layer_step * max(hq_eff.values()), 0.008),
-                           _smooth_ramp(progress_t, 0.42, 0.50))
+                           _smooth_ramp(progress_t, 0.46, 0.50))
             receiver = (
                 z_stat_base_of[swivel_stat_tid]
                 if swivel_stat_tid is not None
@@ -6757,8 +6757,8 @@ def _solve_multi_crease_3d(
         swivel_along_ax = (along, along)
         swivel_height_ax = (height, height)
         if swivel_sides and swivel_stage == 1 and swivel_inner_ax >= 0:
-            u_in = min(1.0, swivel_u / 0.72)
-            u_out = max(0.0, min(1.0, (swivel_u - 0.16) / 0.84))
+            u_in = max(0.0, min(1.0, (swivel_u - 0.20) / 0.40))
+            u_out = max(0.0, min(1.0, (swivel_u - 0.20) / 0.80))
             a_in = math.pi * (u_in**3 * (10 + u_in * (-15 + 6 * u_in)))
             a_out = math.pi * (u_out**3 * (10 + u_out * (-15 + 6 * u_out)))
             if swivel_inner_ax == 0:
@@ -7036,10 +7036,21 @@ def _solve_multi_crease_3d(
         for tid, hinge_key in swivel_cover_hinge.items():
             ax, h_2x, s1_v = hinge_key
             u_c = swivel_u_ax[ax]
-            if not (0.0 < u_c < 1.0):
-                continue
-            ang_c = swivel_ang_ax[ax]
-            phi = ang_c if u_c < 0.5 else (math.pi - ang_c)
+            if swivel_inner_ax >= 0 and ax == 1 - swivel_inner_ax:
+                if not (0.0 < swivel_u < 1.0):
+                    continue
+                if swivel_u < 0.20:
+                    u_op = swivel_u / 0.20
+                    phi = 0.5 * math.pi * (u_op**3 * (10 + u_op * (-15 + 6 * u_op)))
+                elif u_c < 0.5:
+                    phi = 0.5 * math.pi
+                else:
+                    phi = math.pi - swivel_ang_ax[ax]
+            else:
+                if not (0.0 < u_c < 1.0):
+                    continue
+                ang_c = swivel_ang_ax[ax]
+                phi = ang_c if u_c < 0.5 else (math.pi - ang_c)
             cos_p = math.cos(phi)
             sin_p = math.sin(phi)
             active_hinges.add(hinge_key)
@@ -7127,7 +7138,12 @@ def _solve_multi_crease_3d(
             else (miter_sort_h[tid] if miter_sort_h is not None else ((1.0 - rank_mix) * hp_eff[tid] + rank_mix * hq_eff[tid]))
         )
         if tid not in moving_set:
-            z_stat = z_stat_base_of[tid] + z_lift
+            z_stat_base = (
+                receiver + separate * (z_stat_base_of[tid] - receiver)
+                if (mechanism and swivel_sides)
+                else z_stat_base_of[tid]
+            )
+            z_stat = z_stat_base + z_lift
             if has_z_info and use_mc_pockets and tid in mc_lifted_set:
                 if is_cp_collapse:
                     cid = cp_lift_comp[tid]

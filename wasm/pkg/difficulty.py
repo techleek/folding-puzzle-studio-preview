@@ -58,6 +58,8 @@ DEFAULT_SOLVER_BEAM_WIDTH = 12
 DEFAULT_SOLVER_MAX_DEPTH = 8
 DEFAULT_SOLVER_MAX_NODES = 60
 _INTACT_BACK_DEDUCTIVE_PENALTY = 3.0
+MASTER_MIRROR_SYMMETRY_DEDUCTIVE_PENALTY = 2.0
+MASTER_MIRROR_SYMMETRY_RERANK_PENALTY = 2.5
 DEDUCTIVE_SINGLE_AXIS_SLAB_SLOPE = 45.0
 DEDUCTIVE_SINGLE_AXIS_SLAB_CAP = 8.0
 
@@ -221,6 +223,7 @@ class VisualClueReport:
     clue_reveal_ratio: float
     stealth_crease_ratio: float
     floating_front_islands: int = 0
+    mirror_symmetric: bool = False
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -232,6 +235,7 @@ class VisualClueReport:
             "clue_reveal_ratio": round(self.clue_reveal_ratio, 4),
             "stealth_crease_ratio": round(self.stealth_crease_ratio, 4),
             "floating_front_islands": self.floating_front_islands,
+            "mirror_symmetric": self.mirror_symmetric,
         }
 
 
@@ -319,6 +323,67 @@ def grade_deductive_score(score: float) -> str:
     return "Grandmaster"
 
 
+def has_clue_mirror_symmetry(
+    topo: SheetTopology,
+    front_ids: Set[int],
+    back_ids: Set[int],
+) -> bool:
+    """Return True if the unfolded front/back/gray role mask has a reflection symmetry.
+
+    Checks vertical (`x <-> W-1-x`), horizontal (`y <-> H-1-y`), and on square
+    sheets both diagonal reflections (`x <-> y` and anti-diagonal). Strictly
+    invariant under D4 sheet transforms (D2 on rectangles).
+    """
+    gw = topo.grid_w
+    gh = topo.grid_h
+    n = topo.num_tris
+    if n != 4 * gw * gh or (not front_ids and not back_ids):
+        return False
+    roles = [0] * n
+    for t in front_ids:
+        if 0 <= t < n:
+            roles[t] = 1
+    for t in back_ids:
+        if 0 <= t < n:
+            roles[t] = 2
+
+    # Quarter-square triangle order inside cell (x, y): 0=Top, 1=Right, 2=Bottom, 3=Left.
+    # Vertical mirror (x -> gw-1-x): (0, 3, 2, 1)
+    if all(
+        roles[4 * (y * gw + x) + k1] == roles[4 * (y * gw + (gw - 1 - x)) + k2]
+        for y in range(gh)
+        for x in range(gw)
+        for k1, k2 in ((0, 0), (1, 3), (2, 2), (3, 1))
+    ):
+        return True
+    # Horizontal mirror (y -> gh-1-y): (2, 1, 0, 3)
+    if all(
+        roles[4 * (y * gw + x) + k1] == roles[4 * ((gh - 1 - y) * gw + x) + k2]
+        for y in range(gh)
+        for x in range(gw)
+        for k1, k2 in ((0, 2), (1, 1), (2, 0), (3, 3))
+    ):
+        return True
+    if gw == gh:
+        # Main diagonal mirror (x, y) -> (y, x): (3, 2, 1, 0)
+        if all(
+            roles[4 * (y * gw + x) + k1] == roles[4 * (x * gw + y) + k2]
+            for y in range(gh)
+            for x in range(gw)
+            for k1, k2 in ((0, 3), (1, 2), (2, 1), (3, 0))
+        ):
+            return True
+        # Anti-diagonal mirror (x, y) -> (gw-1-y, gw-1-x): (1, 0, 3, 2)
+        if all(
+            roles[4 * (y * gw + x) + k1] == roles[4 * ((gw - 1 - x) * gw + (gw - 1 - y)) + k2]
+            for y in range(gh)
+            for x in range(gw)
+            for k1, k2 in ((0, 1), (1, 0), (2, 3), (3, 2))
+        ):
+            return True
+    return False
+
+
 def analyze_visual_clues_raw(
     topo: SheetTopology,
     front_map: Dict[int, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
@@ -379,6 +444,7 @@ def analyze_visual_clues_raw(
 
     denom = max(1, len(true_creases))
     reveal_weighted = forced_clue_edges + 0.5 * boundary_clue_edges
+    mirror_sym = has_clue_mirror_symmetry(topo, front_set, back_set)
     return VisualClueReport(
         true_creases=len(true_creases),
         forced_clue_edges=forced_clue_edges,
@@ -388,6 +454,7 @@ def analyze_visual_clues_raw(
         clue_reveal_ratio=round(reveal_weighted / denom, 4),
         stealth_crease_ratio=round(stealth_creases / denom, 4),
         floating_front_islands=floating_front_islands,
+        mirror_symmetric=mirror_sym,
     )
 
 
@@ -1402,6 +1469,12 @@ def evaluate_deductive_difficulty(
             cp_pts += 2.5 if (m.cp_collapses >= 2 or m.compound_folds >= 1) else 1.5
     tech_pts = min(28.0, diag_pts + adv_seq_pts + max(compound_pts, cp_pts) + hg_pts)
 
+    mirror_sym_pen = (
+        MASTER_MIRROR_SYMMETRY_DEDUCTIVE_PENALTY
+        if (design.difficulty.lower() == "master" and vc.mirror_symmetric)
+        else 0.0
+    )
+
     total = (
         solver_pts
         + reveal_pts
@@ -1415,6 +1488,7 @@ def evaluate_deductive_difficulty(
         - intact_back_pen
         - chunk_pen
         - single_axis_slab_pen
+        - mirror_sym_pen
     )
     deductive_score = round(max(0.0, min(100.0, total)), 2)
     difficulty_grade = grade_deductive_score(deductive_score)
@@ -1490,4 +1564,5 @@ def adversarial_rerank_adjustment(
     stealth_adj = min(
         5.0, vc.stealth_crease_ratio * 6.0 + max(0.0, (0.52 - vc.clue_reveal_ratio) * 10.0)
     )
-    return sol_adj + stealth_adj
+    sym_adj = -MASTER_MIRROR_SYMMETRY_RERANK_PENALTY if vc.mirror_symmetric else 0.0
+    return sol_adj + stealth_adj + sym_adj

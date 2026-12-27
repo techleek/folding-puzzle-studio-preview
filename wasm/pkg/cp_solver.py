@@ -2752,6 +2752,55 @@ def _master_chevron_pleats() -> List[Tuple[str, List[Tuple[Tuple[float, float], 
     return variants
 
 
+def _master_asymmetric_coupled_pleats() -> List[
+    Tuple[str, List[Tuple[Tuple[float, float], Tuple[float, float]]], Tuple[Tuple[bool, int], ...]]
+]:
+    """Build verified full-sheet asymmetric integer 8x8 -> 4x4 coupled pleats.
+
+    Each entry returns `(variant, segments, canonical_orders)` coupling a complex
+    left half-molecule with a distinct right-side diagonal swivel or offset
+    diagonal staircase. Every `(flip_orientation, canonical_seed)` pair in
+    `canonical_orders` produces a distinct front/back clue mask with zero mirror
+    symmetry, high compound-vertex density, low forced-hinge giveaways, and zero
+    3D panel crossings across all 8 D4 orientations.
+    """
+    double_segs = _cp_asymmetric_chimera_segs(8, "double")
+    swivel_segs = _cp_asymmetric_chimera_segs(8, "swivel")
+    assert double_segs is not None and swivel_segs is not None
+
+    # Double left half + right diagonal swivel across (5,1)-(6,2)-(8,4) + top chevron
+    double_coupled = list(double_segs) + [
+        ((6.0, 0.0), (5.0, 1.0)),
+        ((5.0, 1.0), (8.0, 4.0)),
+        ((5.0, 0.0), (6.0, 1.0)),
+        ((6.0, 1.0), (7.0, 0.0)),
+    ]
+    # Swivel left half + right diagonal swivel across (8,2)-(5,5)-(8,8) + bottom chevron
+    swivel_coupled = list(swivel_segs) + [
+        ((8.0, 2.0), (5.0, 5.0)),
+        ((5.0, 5.0), (8.0, 8.0)),
+        ((5.0, 8.0), (6.0, 7.0)),
+        ((6.0, 7.0), (7.0, 8.0)),
+    ]
+    # Band left half + offset right diagonal staircase (8,3)-(3,8) breaking y=6,7 + top chevron
+    band_coupled = list(_BILATERAL_HALF_MOLECULES["band"][0]) + [
+        ((4.0, 1.0), (8.0, 1.0)),
+        ((4.0, 5.0), (8.0, 5.0)),
+        ((4.0, 6.0), (5.0, 6.0)),
+        ((5.0, 6.0), (5.0, 8.0)),
+        ((4.0, 7.0), (4.0, 8.0)),
+        ((6.0, 0.0), (6.0, 8.0)),
+        ((8.0, 3.0), (3.0, 8.0)),
+        ((5.0, 0.0), (6.0, 1.0)),
+        ((6.0, 1.0), (7.0, 0.0)),
+    ]
+    return [
+        ("double", double_coupled, ((True, 6), (True, 1), (True, 19))),
+        ("swivel", swivel_coupled, ((False, 26), (False, 32), (False, 16))),
+        ("band", band_coupled, ((True, 4), (True, 28), (True, 3))),
+    ]
+
+
 def _synthesize_asymmetric_cp_variants(
     sim_grid: int,
     rng: random.Random,
@@ -3503,6 +3552,7 @@ def generate_multistage_cp_puzzle(
 
 
 _MULTISTAGE_CP_CANONICAL_CACHE: Dict[Tuple[int, int, str], Optional[PuzzleDesign]] = {}
+_MASTER_COUPLED_CANONICAL_CACHE: Dict[Tuple[str, bool, int, str], Optional[PuzzleDesign]] = {}
 
 
 def generate_cp_candidates(
@@ -3822,6 +3872,38 @@ def generate_cp_candidates(
             if sig not in seen_signatures:
                 seen_signatures.add(sig)
                 results.append(design)
+
+        # Emit one full-sheet asymmetric coupled pleat with a verified
+        # zero-crossing layer order using an isolated sub-RNG so existing
+        # template streams remain unchanged.
+        coupled_rng = random.Random(seed ^ 0xC044)
+        c_variant, c_segments, c_orders = coupled_rng.choice(_master_asymmetric_coupled_pleats())
+        c_flip, c_seed = coupled_rng.choice(c_orders)
+        c_key = (c_variant, c_flip, c_seed, difficulty)
+        if c_key not in _MASTER_COUPLED_CANONICAL_CACHE:
+            _MASTER_COUPLED_CANONICAL_CACHE[c_key] = generate_puzzle_from_crease_pattern(
+                sim_grid,
+                sim_target,
+                c_segments,
+                difficulty=difficulty,
+                seed=c_seed,
+                cp_name=f"Asymmetric Coupled {c_variant.title()}-Pleat",
+                cp_template=f"asym_coupled_{c_variant}",
+                flip_orientation=c_flip,
+                prefer_cyclic=False,
+            )
+        c_canonical = _MASTER_COUPLED_CANONICAL_CACHE[c_key]
+        if c_canonical is not None:
+            c_design = transform_design_d4(
+                replace(copy.deepcopy(c_canonical), seed=seed),
+                coupled_rng.choice((False, True)),
+                coupled_rng.choice((False, True)),
+                coupled_rng.choice((False, True)),
+            )
+            c_sig = (subgrid, frozenset(c_design.front_tri_to_target), frozenset(c_design.back_tri_ids))
+            if c_sig not in seen_signatures:
+                seen_signatures.add(c_sig)
+                results.append(c_design)
 
     if allow_diagonal and subgrid == 1 and difficulty in ("expert", "master"):
         ms_rng = random.Random(seed ^ 0x5A17)
