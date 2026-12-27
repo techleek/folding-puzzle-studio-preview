@@ -2121,6 +2121,179 @@ def _split_strip_turns(
     return None
 
 
+def _split_residual_swivel_pleat(
+    topo: SheetTopology,
+    step: FoldStep,
+    before: list[TriangleState],
+    target: list[TriangleState],
+) -> tuple[list[FoldStep], list[list[TriangleState]]] | None:
+    """Decompose a residual multi-layer swivel-pleat collapse into simple + flap + SWIVEL & CLOSE."""
+    mov_rem = tuple(sorted(_remaining_cp_tris(before, target)))
+    if not mov_rem:
+        return None
+    mov_set = set(mov_rem)
+    if set(step.moved_tri_ids) != mov_set:
+        return None
+    paths = _strip_waypoints(before, target, mov_rem)
+    if not paths or len(next(iter(paths.values()))) != 2:
+        return None
+
+    # Validate multi-layer stationary base and axis-aligned closing chords before searching pleats.
+    fixed_zs: dict[tuple[int, int], list[int]] = defaultdict(list)
+    stat_z_counts: dict[int, int] = defaultdict(int)
+    for t in target:
+        if t.tri_id not in mov_set:
+            fixed_zs[t.pos_4x].append(t.z)
+            stat_z_counts[t.z] += 1
+    if not stat_z_counts:
+        return None
+    ranked_z = sorted(stat_z_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    dom_z, dom_cnt = ranked_z[0]
+    if len(ranked_z) > 1 and dom_cnt == ranked_z[1][1]:
+        return None
+    if not all(dom_z in zs for zs in fixed_zs.values()):
+        return None
+    if any(target[i].pos_4x not in fixed_zs for i in mov_rem):
+        return None
+    if any(
+        p[0] != q[0] and p[1] != q[1]
+        for i in mov_rem
+        for p, q in zip(paths[str(i)][1], target[i].verts_2x)
+    ):
+        return None
+    seen_sides: list[set[int]] = [set(), set()]
+    for i in mov_rem:
+        t = target[i]
+        zs = fixed_zs[t.pos_4x]
+        # Moving hinges anchor at dom_z (receiver); reject any cell where a
+        # moving triangle lands on or past a secondary stationary layer on the
+        # same side of dom_z, since Stage-1 closing would slice through it.
+        if t.z == dom_z or any((t.z - dom_z) * (sz - dom_z) > 0 for sz in zs):
+            return None
+        side = 1 if t.z > dom_z else -1
+        for p, q in zip(paths[str(i)][1], t.verts_2x):
+            if p != q:
+                seen_sides[int(p[0] == q[0])].add(side)
+                break
+    if len(seen_sides[0]) != 1 or len(seen_sides[1]) != 1:
+        return None
+    swivel_sides = [next(iter(seen_sides[0])), next(iter(seen_sides[1]))]
+
+    goal = extract_mv_assignment(topo, target)
+    before_fe = extract_folded_edges(topo, before)
+    pose0 = [tuple(paths[str(i)][0]) if str(i) in paths else t.verts_2x for i, t in enumerate(before)]
+    pending = _pending_lines(topo, before, frozenset(goal))
+
+    best_key: tuple[int, str, int, int, int, int, tuple[int, ...]] | None = None
+    best_res: tuple[list[FoldStep], list[list[TriangleState]]] | None = None
+    for axis in ("H", "V"):
+        lines = sorted({p for k, p in pending if k == axis})
+        if len(lines) < 2:
+            continue
+        for sign in (-1, 1):
+            for inner in lines:
+                ids1 = tuple(
+                    t.tri_id for t in before
+                    if eval_side_4x(axis, inner, *t.pos_4x) * sign > 0
+                )
+                if not ids1 or len(ids1) == topo.num_tris or not set(ids1) <= mov_set:
+                    continue
+                for v_open in (True, False):
+                    wrap = apply_fold_to_subset(before, ids1, axis, inner, v_open)
+                    wrap_fe = extract_folded_edges(topo, wrap)
+                    if not (before_fe < wrap_fe <= goal.keys()):
+                        continue
+                    if not (
+                        check_mesh_isometry(topo, wrap)
+                        and check_non_crossing(topo, wrap)
+                        and _in_bounds(wrap, topo.grid_w, topo.grid_h)
+                    ):
+                        continue
+                    for line in lines:
+                        if (line - inner) * sign >= 0:
+                            continue
+                        flaps = _compute_subset_flap_candidates_for_valleys(
+                            topo, wrap, axis, line, -sign, (v_open,),
+                        )
+                        for is_sub, f_ids in flaps[v_open]:
+                            if not is_sub or not (set(f_ids) < set(ids1)):
+                                continue
+                            pleat = apply_fold_to_subset(wrap, f_ids, axis, line, v_open)
+                            if [t.verts_2x for t in pleat] != pose0:
+                                continue
+                            last = _remaining_cp_tris(pleat, target)
+                            if (
+                                last != mov_set
+                                or not _non_moving_order_matches(topo, pleat, target, last)
+                                or not (
+                                    check_mesh_isometry(topo, pleat)
+                                    and check_non_crossing(topo, pleat)
+                                    and _in_bounds(pleat, topo.grid_w, topo.grid_h)
+                                )
+                            ):
+                                continue
+                            old = extract_mv_assignment(topo, pleat)
+                            if not (wrap_fe < old.keys() <= goal.keys()):
+                                continue
+                            changed = {e: pol for e, pol in goal.items() if old.get(e) != pol}
+                            marks = _extract_folded_crease_segments(
+                                topo, pleat, changed, 1, split_overlaps=True,
+                            )
+                            if not marks:
+                                continue
+                            revs = sum(1 for e in old if e in changed)
+                            cand_key = (revs, axis, sign, inner, line, 0 if v_open else 1, f_ids)
+                            if best_key is not None and cand_key >= best_key:
+                                continue
+                            direction = "forward" if v_open else "behind"
+                            first = FoldStep(
+                                step_index=0,
+                                kind=axis,
+                                param=inner,
+                                move_sign=sign,
+                                valley=v_open,
+                                is_subset=False,
+                                moved_tri_ids=ids1,
+                                fold_type="simple",
+                                description=(
+                                    f"Fold the {_side_word(axis, sign)} strip {direction} across "
+                                    f"{_line_label(axis, inner, 1)}."
+                                ),
+                            )
+                            second = FoldStep(
+                                step_index=0,
+                                kind=axis,
+                                param=line,
+                                move_sign=-sign,
+                                valley=v_open,
+                                is_subset=True,
+                                moved_tri_ids=f_ids,
+                                fold_type="flap",
+                                description=(
+                                    f"Fold just the exposed flap back along {_line_label(axis, line, 1)} "
+                                    "to form a pleat. Leave the sheet underneath in place."
+                                ),
+                            )
+                            close = replace(
+                                step,
+                                moved_tri_ids=mov_rem,
+                                crease_segments=marks,
+                                compound_params={
+                                    **(step.compound_params or {}),
+                                    "staged_strip": True,
+                                    "swivel_sides": swivel_sides,
+                                    "strip_waypoints": {i: path[1:] for i, path in paths.items()},
+                                },
+                                description=(
+                                    "Swivel the diagonal corner inward, then close the linked flaps "
+                                    "together along the remaining marks."
+                                ),
+                            )
+                            best_key = cand_key
+                            best_res = ([first, second, close], [before, wrap, pleat, target])
+    return best_res
+
+
 def _decompose_sequential_cp_prefix(
     topo: SheetTopology,
     design: PuzzleDesign,
@@ -2657,6 +2830,21 @@ def _decompose_cp_step(
             if corridor_miter:
                 # The strip still passes through the original collapse's pocket.
                 step = replace(step, compound_params={"use_cp_pockets": True})
+        elif (
+            step.fold_type == "cp_collapse"
+            and not is_cyclic
+            and design.subgrid == 1
+            and not (step.compound_params or {}).get("swivel_sides")
+            and not (step.compound_params or {}).get("staged_strip")
+            and not (step.compound_params or {}).get("use_cp_pockets")
+            and not (step.compound_params or {}).get("strip_waypoints")
+            and not all(ts.z == 0 for ts in states[-1])
+        ):
+            split = _split_residual_swivel_pleat(topo, step, states[-1], target)
+            if split is not None:
+                steps.extend(split[0])
+                states.extend(split[1][1:])
+                continue
         steps.append(step)
         states.append(target)
     if not _states_equal(states[-1], final_state):

@@ -1652,15 +1652,10 @@
     if (
       !step ||
       step.fold_type !== "cp_collapse" ||
-      (
-        cpTmpl != null &&
-        cpTmpl !== "bilateral_double_pleat" &&
-        cpTmpl !== "asym_chevron_double" &&
-        cpTmpl !== "bilateral_band_pleat" &&
-        cpTmpl !== "asym_chevron_band"
-      ) ||
       cp.use_cp_pockets ||
       cp.strip_waypoints ||
+      cp.swivel_sides ||
+      cp.is_cyclic ||
       !movingIds ||
       movingIds.length === 0 ||
       movingIds.length > 256
@@ -5868,8 +5863,22 @@
     let swivelStatTid = -1;
     let swivelInnerAx = -1;
     if (swivelWaypoints) {
+      const statZCounts = new Map();
       for (let i = 0; i < numTris; i++) {
-        if (!movingSet.has(i)) { swivelStatTid = i; break; }
+        if (!movingSet.has(i)) {
+          const pz = postState[i].z;
+          statZCounts.set(pz, (statZCounts.get(pz) || 0) + 1);
+        }
+      }
+      let domStatZ = 0, domStatCount = -1;
+      statZCounts.forEach((cnt, pz) => {
+        if (cnt > domStatCount || (cnt === domStatCount && pz < domStatZ)) {
+          domStatCount = cnt;
+          domStatZ = pz;
+        }
+      });
+      for (let i = 0; i < numTris; i++) {
+        if (!movingSet.has(i) && postState[i].z === domStatZ) { swivelStatTid = i; break; }
       }
       const statHq = hqEff[swivelStatTid];
       const swivelView = undersideView ? -1 : 1;
@@ -7577,7 +7586,9 @@
         }
         if (ovStatTop > top) top = ovStatTop;
       }
-      const receiver = swivelSides && zStatBaseOf.find((z, i) => !movingSet.has(i));
+      const receiver = swivelSides && (
+        swivelStatTid >= 0 ? zStatBaseOf[swivelStatTid] : zStatBaseOf.find((z, i) => !movingSet.has(i))
+      );
       swivelReceiver = receiver || 0;
       function sheetZ(v) {
         const upper = passSide[nodesList[v].entries[0].tid] > 0;

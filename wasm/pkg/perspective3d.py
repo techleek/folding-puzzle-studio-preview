@@ -1578,24 +1578,18 @@ def _build_cp_pose_chain_solution(
     cp_tmpl = cp.get("cp_template")
     if (
         step.fold_type != "cp_collapse"
-        or (
-            cp_tmpl is not None
-            and cp_tmpl not in (
-                "bilateral_double_pleat",
-                "asym_chevron_double",
-                "bilateral_band_pleat",
-                "asym_chevron_band",
-            )
-        )
         or cp.get("use_cp_pockets")
         or cp.get("strip_waypoints")
+        or cp.get("swivel_sides")
+        or cp.get("is_cyclic")
         or not moving_ids
         or len(moving_ids) > 256
         # Keep CP-solver single-sheet collapses (which carry cp_template,
         # cp_name, or folded_edges) on the coarse/signed-arch solvers, while
         # allowing guide-synthesized template-less single-sheet collapses
-        # (e.g. Master seed 13 Step 3) to route through the pose-chain solver
-        # instead of the legacy multi-crease fallback.
+        # (e.g. Master seed 13 Step 3) and all acyclic multi-layer CP collapses
+        # (including asym_swivel_pleat and band pleats) to route through the
+        # pose-chain solver instead of the legacy multi-crease fallback.
         or (
             (cp_tmpl is not None or bool(cp.get("folded_edges")) or bool(cp.get("cp_name")))
             and all(ts.z == 0 for ts in pre_state)
@@ -5321,7 +5315,14 @@ def _solve_multi_crease_3d(
     swivel_stat_tid: Optional[int] = None
     swivel_inner_ax: int = -1
     if swivel_sides and strip_waypoints:
-        swivel_stat_tid = next(i for i in range(num_tris) if i not in moving_set)
+        stat_z_counts: Dict[int, int] = defaultdict(int)
+        for i in range(num_tris):
+            if i not in moving_set:
+                stat_z_counts[post_state[i].z] += 1
+        dom_stat_z = max(stat_z_counts.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+        swivel_stat_tid = next(
+            i for i in range(num_tris) if i not in moving_set and post_state[i].z == dom_stat_z
+        )
         stat_hq = hq_eff[swivel_stat_tid]
         swivel_view = -1 if gx_fn(0) > gx_fn(2) else 1
         m0_tids: List[int] = []
@@ -6700,7 +6701,11 @@ def _solve_multi_crease_3d(
             # turning. Restore display spacing as the packet lands.
             separate = max(0.008 / max(layer_step * max(hq_eff.values()), 0.008),
                            _smooth_ramp(progress_t, 0.42, 0.50))
-            receiver = next(z for i, z in enumerate(z_stat_base_of) if i not in moving_set)
+            receiver = (
+                z_stat_base_of[swivel_stat_tid]
+                if swivel_stat_tid is not None
+                else next(z for i, z in enumerate(z_stat_base_of) if i not in moving_set)
+            )
             view = -1 if gx_fn(0) > gx_fn(2) else 1
         elif staged_strip:
             separate = _smooth_ramp(progress_t, 0.46, 0.50)
