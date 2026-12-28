@@ -253,7 +253,7 @@
   const DEFAULT_PROGRESS_3D = {
     weave_tuck: 0.28,
     pocket_tuck: 0.36,
-    inside_reverse: 0.42,
+    inside_reverse: 0.64,
     miter_squash: 0.35,
     squash: 0.38,
     swivel: 0.38,
@@ -9713,7 +9713,7 @@
         }
       });
     }
-    const localLiftRadius = 1.6;
+    const localLiftRadius = 1.0;
 
     let pinDist = null;
     if (liftedPocketSet.size > 0 && swingsUp) {
@@ -9958,8 +9958,10 @@
       peelAmp = maxReach * archZScale * sinT;
     } else if (swingsUp && liftedPocketSet.size > 0 && isAction) {
       if (irPocketTuck) {
-        const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - smoothRamp(t, 0.74, 0.94));
-        peelAmp = 0.45 * peelCurve;
+        const peelCurve = t <= 0.5
+          ? 0.0
+          : (t <= 0.58 ? smoothRamp(t, 0.50, 0.58) : (1.0 - smoothRamp(t, 0.74, 0.94)));
+        peelAmp = 0.30 * peelCurve;
       } else if (hingeStackClear) {
         const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - smoothRamp(t, 0.78, 0.96));
         peelAmp = (step.fold_type === "weave_tuck" ? 1.15 : 0.95) * peelCurve;
@@ -9973,7 +9975,6 @@
     const restZ = (zpVal, zqVal) => layerZ((1.0 - sLate) * zpVal + sLate * zqVal);
     const restZMov = (zpVal, zqVal) => layerZ((1.0 - sLateMov) * zpVal + sLateMov * zqVal);
 
-    const irMouthOpen = (irPocketTuck && t > 0.5) ? smoothRamp(t, 0.5, 0.58) : 0.0;
     const pocketHingeClear = Boolean(hingeStackClear && swingsUp && liftedPocketSet.size > 0);
 
     const evalLiftedPt = (px, py, zpVal, zqVal) => {
@@ -10025,10 +10026,12 @@
             if (dm < dMin) dMin = dm;
           }
           const u = Math.max(0.0, 1.0 - dMin / localLiftRadius);
-          const sdistH = projectPtToLine2D(px, py, ha, hb)[2];
-          let hingeW = Math.min(1.0, Math.abs(sdistH) / 1.0);
-          if (irMouthOpen > 0.0) {
-            hingeW = hingeW + irMouthOpen * (1.0 - hingeW);
+          let hingeW;
+          if (irPocketTuck) {
+            hingeW = 1.0;
+          } else {
+            const sdistH = projectPtToLine2D(px, py, ha, hb)[2];
+            hingeW = Math.min(1.0, Math.abs(sdistH) / 1.0);
           }
           z3 += peelAmp * u * u * (3.0 - 2.0 * u) * hingeW;
         } else {

@@ -45,7 +45,7 @@ COMPLEX_3D_FOLD_TYPES = frozenset({
 _DEFAULT_PROGRESS: Dict[str, float] = {
     "weave_tuck": 0.28,
     "pocket_tuck": 0.36,
-    "inside_reverse": 0.42,
+    "inside_reverse": 0.64,
     "miter_squash": 0.35,
     "squash": 0.38,
     "swivel": 0.38,
@@ -8747,7 +8747,7 @@ def build_step_3d_scene(
                     sum(_gx(vx) for vx, _ in st_.verts_2x) / 3.0,
                     sum(_gy(vy) for _, vy in st_.verts_2x) / 3.0,
                 ))
-    local_lift_radius = 1.6
+    local_lift_radius = 1.0
 
     # Paper cannot pass through paper: stationary layers stacked above a lifted pocket ride up
     # with it unless blocked (below_direct, or flat non-pocket sheets attached to moving_set),
@@ -8857,8 +8857,13 @@ def build_step_3d_scene(
     peel_amp = 0.0
     if lifted_pocket_set and not locking_packet:
         if ir_pocket_tuck:
-            peel_curve = sin_t ** 0.7 if t <= 0.5 else 1.0 - _smooth_ramp(t, 0.74, 0.94)
-            scale = 0.45
+            if t <= 0.5:
+                peel_curve = 0.0
+            elif t <= 0.58:
+                peel_curve = _smooth_ramp(t, 0.50, 0.58)
+            else:
+                peel_curve = 1.0 - _smooth_ramp(t, 0.74, 0.94)
+            scale = 0.30
         else:
             peel_curve = sin_t ** 0.7 if t <= 0.5 else 1.0 - s_late
             scale = 1.15 if step.fold_type == "weave_tuck" else 0.95
@@ -8982,7 +8987,6 @@ def build_step_3d_scene(
     def _rest_z_mov(zp_val: float, zq_val: float) -> float:
         return _layer_z((1.0 - s_late_mov) * zp_val + s_late_mov * zq_val)
 
-    ir_mouth_open = _smooth_ramp(t, 0.5, 0.58) if (ir_pocket_tuck and t > 0.5) else 0.0
     pocket_hinge_clear = hinge_stack_clear and bool(lifted_pocket_set)
 
     def _eval_lifted_pt(px: float, py: float, zp_val: int, zq_val: int) -> Vec3:
@@ -9025,10 +9029,11 @@ def build_step_3d_scene(
             elif local_lift_pts:
                 d_min = min(math.hypot(px - lx, py - ly) for lx, ly in local_lift_pts)
                 u = max(0.0, 1.0 - d_min / local_lift_radius)
-                _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
-                hinge_w = min(1.0, abs(sdist_h) / 1.0)
-                if ir_mouth_open > 0.0:
-                    hinge_w = hinge_w + ir_mouth_open * (1.0 - hinge_w)
+                if ir_pocket_tuck:
+                    hinge_w = 1.0
+                else:
+                    _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
+                    hinge_w = min(1.0, abs(sdist_h) / 1.0)
                 z3 += peel_amp * u * u * (3.0 - 2.0 * u) * hinge_w
             else:
                 _, _, sdist_h, _, _ = _project_point_to_line(px, py, ha, hb)
