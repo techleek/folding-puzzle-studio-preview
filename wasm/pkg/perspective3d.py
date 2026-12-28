@@ -1566,6 +1566,543 @@ def _cp_pose_eval_tri_xy_dpos(
     return xy, (0.0, 0.0, 0.0)
 
 
+def _cp_bridge_sh_zl(u: float) -> float:
+    """Symmetric C1 bell curve on [0, 1] with quartic soft start, constant-speed rise, and smooth peak at u=0.5."""
+    v = 2.0 * (u if u <= 0.5 else 1.0 - u)
+    c = 800.0 / 709.0
+    if v <= 0.145:
+        v2 = v * v
+        return c * (v2 * v2) / 0.0121945
+    if v <= 0.99:
+        return (c * 0.03625) + c * (v - 0.145)
+    w = 1.0 - v
+    return 1.0 - c * (w * w) / 0.02
+
+
+def _solve_connected_sheet_xpbd(
+    init_verts_2x: Sequence[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]],
+    topo_edges: Sequence[Tuple[int, int]],
+    v_a: Sequence[Tuple[Vec2, Vec2, Vec2]],
+    v_b: Sequence[Tuple[Vec2, Vec2, Vec2]],
+    z_a: Sequence[float],
+    z_b: Sequence[float],
+    n_steps: int = 44,
+) -> Optional[Dict[str, Any]]:
+    """Solve a 100%-connected (0.000 seam tear) 3D origami folding trajectory via
+    reverse-unfolding XPBD (`post -> pre`, played forward) on physical sheet vertices."""
+    num_tris = len(v_a)
+    if num_tris == 0 or len(v_b) != num_tris or len(init_verts_2x) != num_tris:
+        return None
+
+    sv_set = sorted({sv for t in range(num_tris) for sv in init_verts_2x[t]})
+    n_v = len(sv_set)
+    sv_to_i = {sv: idx for idx, sv in enumerate(sv_set)}
+    tri_svs: List[Tuple[int, int, int]] = [
+        (sv_to_i[init_verts_2x[t][0]], sv_to_i[init_verts_2x[t][1]], sv_to_i[init_verts_2x[t][2]])
+        for t in range(num_tris)
+    ]
+
+    mots: List[Tuple[int, int, int, int, int, int]] = []
+    dets: List[int] = []
+    sa_a: List[float] = []
+    sa_b: List[float] = []
+    is_stat: List[bool] = []
+    stat_tris: List[int] = []
+    mov_tris: List[int] = []
+    for t in range(num_tris):
+        v0 = v_a[t]
+        v1 = v_b[t]
+        dx0 = v0[1][0] - v0[0][0]
+        dy0 = v0[1][1] - v0[0][1]
+        ex0 = v0[2][0] - v0[0][0]
+        ey0 = v0[2][1] - v0[0][1]
+        det0 = dx0 * ey0 - dy0 * ex0
+        dx1 = v1[1][0] - v1[0][0]
+        dy1 = v1[1][1] - v1[0][1]
+        ex1 = v1[2][0] - v1[0][0]
+        ey1 = v1[2][1] - v1[0][1]
+        det1 = dx1 * ey1 - dy1 * ex1
+        if abs(det0) < 1e-12 or abs(det1) < 1e-12:
+            return None
+        sa_a.append(det0)
+        sa_b.append(det1)
+        ma = int(math.floor((dx1 * ey0 - ex1 * dy0) / det0 + 0.5))
+        mb = int(math.floor((-dx1 * ex0 + ex1 * dx0) / det0 + 0.5))
+        mc = int(math.floor((dy1 * ey0 - ey1 * dy0) / det0 + 0.5))
+        md = int(math.floor((-dy1 * ex0 + ey1 * dx0) / det0 + 0.5))
+        det_m = ma * md - mb * mc
+        if det_m not in (-1, 1):
+            return None
+        tx = v1[0][0] - (ma * v0[0][0] + mb * v0[0][1])
+        ty = v1[0][1] - (mc * v0[0][0] + md * v0[0][1])
+        tx4 = int(math.floor(tx * 4.0 + 0.5))
+        ty4 = int(math.floor(ty * 4.0 + 0.5))
+        mots.append((ma, mb, mc, md, tx4, ty4))
+        dets.append(det_m)
+        st_flag = ma == 1 and mb == 0 and mc == 0 and md == 1 and tx4 == 0 and ty4 == 0
+        is_stat.append(st_flag)
+        if st_flag:
+            stat_tris.append(t)
+        else:
+            mov_tris.append(t)
+
+    if not stat_tris or not mov_tris:
+        return None
+
+    pinned_arr = [False] * n_v
+    sx0 = 1e9
+    sx1 = -1e9
+    sy0 = 1e9
+    sy1 = -1e9
+    for t in stat_tris:
+        a_v, b_v, c_v = tri_svs[t]
+        pinned_arr[a_v] = True
+        pinned_arr[b_v] = True
+        pinned_arr[c_v] = True
+        for px, py in v_a[t]:
+            if px < sx0:
+                sx0 = px
+            if px > sx1:
+                sx1 = px
+            if py < sy0:
+                sy0 = py
+            if py > sy1:
+                sy1 = py
+
+    v_pre: List[Optional[Vec2]] = [None] * n_v
+    v_post: List[Optional[Vec2]] = [None] * n_v
+    v_z_sum = [0.0] * n_v
+    v_z_cnt = [0] * n_v
+    v_mov_zs: List[List[float]] = [[] for _ in range(n_v)]
+    for t in range(num_tris):
+        sv_t = tri_svs[t]
+        va_t = v_a[t]
+        vb_t = v_b[t]
+        zb_t = z_b[t]
+        for k in range(3):
+            vi = sv_t[k]
+            v_pre[vi] = va_t[k]
+            v_post[vi] = vb_t[k]
+            v_z_sum[vi] += zb_t
+            v_z_cnt[vi] += 1
+            if not is_stat[t]:
+                v_mov_zs[vi].append(zb_t)
+    if any(p is None for p in v_pre) or any(p is None for p in v_post):
+        return None
+    vp_list: List[Vec2] = [p for p in v_pre if p is not None]
+    vq_list: List[Vec2] = [p for p in v_post if p is not None]
+
+    edges_len: Dict[Tuple[int, int], float] = {}
+    for t in range(num_tris):
+        sv_t = tri_svs[t]
+        for k in range(3):
+            a_i = sv_t[k]
+            b_i = sv_t[(k + 1) % 3]
+            ek = (a_i, b_i) if a_i < b_i else (b_i, a_i)
+            if ek not in edges_len:
+                dx = vp_list[b_i][0] - vp_list[a_i][0]
+                dy = vp_list[b_i][1] - vp_list[a_i][1]
+                edges_len[ek] = math.sqrt(dx * dx + dy * dy)
+
+    z_ref = sum(z_b[t] for t in stat_tris) / float(len(stat_tris))
+    max_zdist = 0.0
+    for t in mov_tris:
+        dz = abs(z_b[t] - z_ref)
+        if dz > max_zdist:
+            max_zdist = dz
+    if max_zdist < 1e-9:
+        max_zdist = 1.0
+    z_base_min = min(z_b[t] for t in stat_tris)
+    z_base_max = max(z_b[t] for t in stat_tris)
+    all_below_top = all(z_b[t] < z_base_max - 1e-9 for t in mov_tris)
+    all_above_bot = all(z_b[t] > z_base_min + 1e-9 for t in mov_tris)
+    one_sided_cap = all_below_top != all_above_bot
+    clamp_pos: List[int] = []
+    clamp_neg: List[int] = []
+    for vi in range(n_v):
+        if pinned_arr[vi]:
+            continue
+        mzs = v_mov_zs[vi]
+        if one_sided_cap:
+            if all_below_top:
+                clamp_neg.append(vi)
+            else:
+                clamp_pos.append(vi)
+        elif mzs and all(z > z_base_max + 1e-9 for z in mzs):
+            clamp_pos.append(vi)
+        elif mzs and all(z < z_base_min - 1e-9 for z in mzs):
+            clamp_neg.append(vi)
+
+    hinge_specs: List[Tuple[int, int, int, int, int, float, float, float, float, float, float]] = []
+    for t1, t2 in topo_edges:
+        in_fe_a = sa_a[t1] * sa_a[t2] < 0.0
+        in_fe_b = sa_b[t1] * sa_b[t2] < 0.0
+        if in_fe_a and not in_fe_b:
+            return None
+        if is_stat[t1] and is_stat[t2]:
+            continue
+        vs1 = tri_svs[t1]
+        vs2 = tri_svs[t2]
+        sh: List[int] = []
+        w1_i = -1
+        for vi in vs1:
+            if vi in vs2:
+                sh.append(vi)
+            else:
+                w1_i = vi
+        w2_i = -1
+        for vi in vs2:
+            if vi not in vs1:
+                w2_i = vi
+        if len(sh) != 2 or w1_i < 0 or w2_i < 0:
+            continue
+        u_i, v_i = sh[0], sh[1]
+        if in_fe_a:
+            if mots[t1] == mots[t2] and (z_a[t2] - z_a[t1]) * (z_b[t2] - z_b[t1]) * dets[t1] > 0.0:
+                ek = (w1_i, w2_i) if w1_i < w2_i else (w2_i, w1_i)
+                dx = vp_list[w2_i][0] - vp_list[w1_i][0]
+                dy = vp_list[w2_i][1] - vp_list[w1_i][1]
+                edges_len[ek] = math.sqrt(dx * dx + dy * dy)
+            continue
+        eax = vp_list[v_i][0] - vp_list[u_i][0]
+        eay = vp_list[v_i][1] - vp_list[u_i][1]
+        if eax * (vp_list[w1_i][1] - vp_list[u_i][1]) - eay * (vp_list[w1_i][0] - vp_list[u_i][0]) < 0.0:
+            u_i, v_i = v_i, u_i
+        if in_fe_b:
+            pol = (1 if z_b[t2] > z_b[t1] else -1) if dets[t1] == 1 else (1 if z_b[t1] > z_b[t2] else -1)
+        else:
+            pol = 0
+        dist_n = abs(0.5 * (z_b[t1] + z_b[t2]) - z_ref) / max_zdist
+        wu = 0.0 if pinned_arr[u_i] else 1.0
+        wv = 0.0 if pinned_arr[v_i] else 1.0
+        ww1 = 0.0 if pinned_arr[w1_i] else 1.0
+        ww2 = 0.0 if pinned_arr[w2_i] else 1.0
+        if wu + wv + ww1 + ww2 == 0.0:
+            continue
+        hinge_specs.append((u_i, v_i, w1_i, w2_i, pol, 0.30 if pol != 0 else 0.72, dist_n, wu, wv, ww1, ww2))
+
+    active_edges: List[Tuple[int, int, float, float, float, float]] = []
+    for (a_i, b_i), l0 in sorted(edges_len.items()):
+        wa = 0.0 if pinned_arr[a_i] else 1.0
+        wb = 0.0 if pinned_arr[b_i] else 1.0
+        if wa + wb == 0.0:
+            continue
+        active_edges.append((a_i, b_i, l0, wa, wb, 0.94 / (wa + wb)))
+    free_vs = [i for i in range(n_v) if not pinned_arr[i]]
+    z_norm_scale = 0.30 / max(1e-6, max_zdist)
+    pi = math.pi
+    two_pi = 2.0 * pi
+    max_ang = 0.992 * pi
+
+    def _run_reverse(stagger: float, ns_run: int, c_mode: str) -> Tuple[Optional[List[List[List[float]]]], str]:
+        _sqrt = math.sqrt
+        _atan2 = math.atan2
+        pos: List[List[float]] = [
+            [
+                vq_list[i][0],
+                vq_list[i][1],
+                0.0 if pinned_arr[i] else ((v_z_sum[i] / float(v_z_cnt[i])) - z_ref) * z_norm_scale,
+            ]
+            for i in range(n_v)
+        ]
+        if c_mode == "global":
+            for i in clamp_pos:
+                if pos[i][2] < 0.0:
+                    pos[i][2] = 0.0
+            for i in clamp_neg:
+                if pos[i][2] > 0.0:
+                    pos[i][2] = 0.0
+        use_cpos = clamp_pos if (c_mode in ("global", "xy") or (c_mode == "xy_maj" and len(clamp_pos) >= len(clamp_neg))) else ()
+        use_cneg = clamp_neg if (c_mode in ("global", "xy") or (c_mode == "xy_maj" and len(clamp_neg) > len(clamp_pos))) else ()
+        cpos_b = [pos[i] for i in use_cpos]
+        cneg_b = [pos[i] for i in use_cneg]
+        free_b = [(pos[i], vp_list[i][0], vp_list[i][1], vq_list[i][0], vq_list[i][1]) for i in free_vs]
+        free_pos_b = [pos[i] for i in free_vs]
+
+        hinges_b = []
+        prev_ang: List[float] = []
+        for u_i, v_i, w1_i, w2_i, pol, stiff, dist_n, wu, wv, ww1, ww2 in hinge_specs:
+            if stagger > 0.0:
+                t0_h = stagger * dist_n
+                t1_h = (0.95 - stagger) + stagger * dist_n
+            else:
+                t0_h = 0.04
+                t1_h = 0.94
+            hinges_b.append((pos[u_i], pos[v_i], pos[w1_i], pos[w2_i], pol, stiff, t0_h, 1.0 / (t1_h - t0_h), wu, wv, ww1, ww2))
+            prev_ang.append(pol * max_ang if pol != 0 else 0.0)
+
+        edges_b = [(pos[a_i], pos[b_i], l0, wa, wb, scale_c) for a_i, b_i, l0, wa, wb, scale_c in active_edges]
+        edges_chk = [
+            (pos[a_i], pos[b_i], a_i, b_i, (0.86 * l0) * (0.86 * l0), (1.14 * l0) * (1.14 * l0))
+            for a_i, b_i, l0, _, _, _ in active_edges
+            if l0 > 1e-6
+        ]
+        kfs_rev: List[List[List[float]]] = [[p[:] for p in pos]]
+        sx0_e = sx0 - 1e-6
+        sx1_e = sx1 + 1e-6
+        sy0_e = sy0 - 1e-6
+        sy1_e = sy1 + 1e-6
+
+        for step_i in range(1, ns_run + 1):
+            tv = 1.0 - step_i / float(ns_run)
+            uu_g = 0.0 if tv <= 0.0 else (1.0 if tv >= 0.94 else tv / 0.94)
+            s_g = uu_g * uu_g * (3.0 - 2.0 * uu_g)
+            om_sg = 1.0 - s_g
+            wg = 0.025 * (om_sg * _sqrt(om_sg))
+            wz = 0.08 * ((0.15 - tv) / 0.15) if tv < 0.15 else 0.0
+            n_it = 24 if (step_i <= 5 or step_i >= ns_run - 5) else 15
+            tgt_arr: List[float] = []
+            for _, _, _, _, pol, _, t0_h, inv_span, _, _, _, _ in hinges_b:
+                if pol == 0:
+                    tgt_arr.append(0.0)
+                else:
+                    uh = (tv - t0_h) * inv_span
+                    if uh <= 0.0:
+                        tgt_arr.append(0.0)
+                    elif uh >= 1.0:
+                        tgt_arr.append(pol * max_ang)
+                    else:
+                        tgt_arr.append(pol * max_ang * uh * uh * (3.0 - 2.0 * uh))
+            for _ in range(n_it):
+                for hi, (pu, pv, pw1, pw2, pol, stiff, _, _, wu, wv, ww1, ww2) in enumerate(hinges_b):
+                    ex = pv[0] - pu[0]
+                    ey = pv[1] - pu[1]
+                    ez = pv[2] - pu[2]
+                    elen = _sqrt(ex * ex + ey * ey + ez * ez)
+                    if elen < 1e-8:
+                        continue
+                    inv_e = 1.0 / elen
+                    ehx = ex * inv_e
+                    ehy = ey * inv_e
+                    ehz = ez * inv_e
+                    p1x = pw1[0] - pu[0]
+                    p1y = pw1[1] - pu[1]
+                    p1z = pw1[2] - pu[2]
+                    p2x = pw2[0] - pu[0]
+                    p2y = pw2[1] - pu[1]
+                    p2z = pw2[2] - pu[2]
+                    n1x = ey * p1z - ez * p1y
+                    n1y = ez * p1x - ex * p1z
+                    n1z = ex * p1y - ey * p1x
+                    n2x = p2y * ez - p2z * ey
+                    n2y = p2z * ex - p2x * ez
+                    n2z = p2x * ey - p2y * ex
+                    l1 = _sqrt(n1x * n1x + n1y * n1y + n1z * n1z)
+                    l2 = _sqrt(n2x * n2x + n2y * n2y + n2z * n2z)
+                    if l1 < 1e-8 or l2 < 1e-8:
+                        continue
+                    il1 = 1.0 / l1
+                    il2 = 1.0 / l2
+                    u1x = n1x * il1
+                    u1y = n1y * il1
+                    u1z = n1z * il1
+                    u2x = n2x * il2
+                    u2y = n2y * il2
+                    u2z = n2z * il2
+                    sin_a = -(
+                        (u1y * u2z - u1z * u2y) * ehx
+                        + (u1z * u2x - u1x * u2z) * ehy
+                        + (u1x * u2y - u1y * u2x) * ehz
+                    )
+                    cos_a = u1x * u2x + u1y * u2y + u1z * u2z
+                    if cos_a > 1.0:
+                        cos_a = 1.0
+                    elif cos_a < -1.0:
+                        cos_a = -1.0
+                    raw = _atan2(sin_a, cos_a)
+                    pa_h = prev_ang[hi]
+                    while raw - pa_h > pi:
+                        raw -= two_pi
+                    while raw - pa_h < -pi:
+                        raw += two_pi
+                    if pol != 0 and raw * pol > pi:
+                        raw = pol * pi
+                    prev_ang[hi] = raw
+                    err = tgt_arr[hi] - raw
+                    if -1e-6 < err < 1e-6:
+                        continue
+                    c1 = elen * il1
+                    c2 = elen * il2
+                    gw1x = c1 * u1x
+                    gw1y = c1 * u1y
+                    gw1z = c1 * u1z
+                    gw2x = c2 * u2x
+                    gw2y = c2 * u2y
+                    gw2z = c2 * u2z
+                    proj1 = (p1x * ehx + p1y * ehy + p1z * ehz) * inv_e
+                    proj2 = (p2x * ehx + p2y * ehy + p2z * ehz) * inv_e
+                    gvx = -proj1 * gw1x - proj2 * gw2x
+                    gvy = -proj1 * gw1y - proj2 * gw2y
+                    gvz = -proj1 * gw1z - proj2 * gw2z
+                    om1 = 1.0 - proj1
+                    om2 = 1.0 - proj2
+                    gux = -om1 * gw1x - om2 * gw2x
+                    guy = -om1 * gw1y - om2 * gw2y
+                    guz = -om1 * gw1z - om2 * gw2z
+                    denom = (
+                        wu * (gux * gux + guy * guy + guz * guz)
+                        + wv * (gvx * gvx + gvy * gvy + gvz * gvz)
+                        + ww1 * (gw1x * gw1x + gw1y * gw1y + gw1z * gw1z)
+                        + ww2 * (gw2x * gw2x + gw2y * gw2y + gw2z * gw2z)
+                    )
+                    if denom < 1e-10:
+                        continue
+                    if err > 0.15:
+                        err = 0.15
+                    elif err < -0.15:
+                        err = -0.15
+                    lam = (err * stiff) / denom
+                    if wu:
+                        pu[0] += lam * gux
+                        pu[1] += lam * guy
+                        pu[2] += lam * guz
+                    if wv:
+                        pv[0] += lam * gvx
+                        pv[1] += lam * gvy
+                        pv[2] += lam * gvz
+                    if ww1:
+                        pw1[0] += lam * gw1x
+                        pw1[1] += lam * gw1y
+                        pw1[2] += lam * gw1z
+                    if ww2:
+                        pw2[0] += lam * gw2x
+                        pw2[1] += lam * gw2y
+                        pw2[2] += lam * gw2z
+                if wg > 0.0:
+                    for pi_v, vpx, vpy, vqx, vqy in free_b:
+                        pi_v[0] += wg * (om_sg * vpx + s_g * vqx - pi_v[0])
+                        pi_v[1] += wg * (om_sg * vpy + s_g * vqy - pi_v[1])
+                if wz > 0.0:
+                    om_wz = 1.0 - wz
+                    for pi_v in free_pos_b:
+                        pi_v[2] *= om_wz
+                if c_mode == "global":
+                    for p_v in cpos_b:
+                        if p_v[2] < 0.0:
+                            p_v[2] = 0.0
+                    for p_v in cneg_b:
+                        if p_v[2] > 0.0:
+                            p_v[2] = 0.0
+                elif c_mode in ("xy", "xy_maj"):
+                    for p_v in cpos_b:
+                        if p_v[2] < 0.0 and sx0_e <= p_v[0] <= sx1_e and sy0_e <= p_v[1] <= sy1_e:
+                            p_v[2] = 0.0
+                    for p_v in cneg_b:
+                        if p_v[2] > 0.0 and sx0_e <= p_v[0] <= sx1_e and sy0_e <= p_v[1] <= sy1_e:
+                            p_v[2] = 0.0
+                for _ in range(5):
+                    for pa, pb, l0, wa, wb, scale_c in edges_b:
+                        dx = pb[0] - pa[0]
+                        dy = pb[1] - pa[1]
+                        dz = pb[2] - pa[2]
+                        if l0 < 1e-9:
+                            if wa:
+                                pa[0] += dx * scale_c
+                                pa[1] += dy * scale_c
+                                pa[2] += dz * scale_c
+                            if wb:
+                                pb[0] -= dx * scale_c
+                                pb[1] -= dy * scale_c
+                                pb[2] -= dz * scale_c
+                        else:
+                            dl = _sqrt(dx * dx + dy * dy + dz * dz)
+                            if dl > 1e-9:
+                                corr = scale_c * ((dl - l0) / dl)
+                                if wa:
+                                    pa[0] += dx * corr
+                                    pa[1] += dy * corr
+                                    pa[2] += dz * corr
+                                if wb:
+                                    pb[0] -= dx * corr
+                                    pb[1] -= dy * corr
+                                    pb[2] -= dz * corr
+            prev_kf = kfs_rev[-1]
+            for pa1, pb1, a_i, b_i, min_l2, max_l2 in edges_chk:
+                d1x = pb1[0] - pa1[0]
+                d1y = pb1[1] - pa1[1]
+                d1z = pb1[2] - pa1[2]
+                dl2 = d1x * d1x + d1y * d1y + d1z * d1z
+                if dl2 < min_l2 or dl2 > max_l2:
+                    return None, "strain"
+                pa0 = prev_kf[a_i]
+                pb0 = prev_kf[b_i]
+                d0x = pb0[0] - pa0[0]
+                d0y = pb0[1] - pa0[1]
+                d0z = pb0[2] - pa0[2]
+                ddx = d1x - d0x
+                ddy = d1y - d0y
+                ddz = d1z - d0z
+                dd2 = ddx * ddx + ddy * ddy + ddz * ddz
+                if dd2 > 1e-12:
+                    num = -(d0x * ddx + d0y * ddy + d0z * ddz)
+                    if 0.0 < num < dd2:
+                        u_m = num / dd2
+                        mx = d0x + u_m * ddx
+                        my = d0y + u_m * ddy
+                        mz = d0z + u_m * ddz
+                        if mx * mx + my * my + mz * mz < min_l2:
+                            return None, "strain"
+            kfs_rev.append([p[:] for p in pos])
+
+        kfs = kfs_rev[::-1]
+        for i in range(n_v):
+            dx = kfs[0][i][0] - vp_list[i][0]
+            dy = kfs[0][i][1] - vp_list[i][1]
+            if _sqrt(dx * dx + dy * dy) > 0.05:
+                return None, "pose"
+        return kfs, "ok"
+
+    attempts: List[Tuple[float, int, str]]
+    if one_sided_cap:
+        attempts = [
+            (0.0, n_steps, "global"),
+            (0.0, n_steps, "xy"),
+            (0.0, 64, "xy"),
+            (0.20, n_steps, "xy"),
+            (0.0, n_steps, "none"),
+        ]
+    elif clamp_pos or clamp_neg:
+        attempts = [
+            (0.0, n_steps, "xy_maj"),
+            (0.0, n_steps, "none"),
+            (0.20, n_steps, "none"),
+            (0.0, n_steps, "xy"),
+        ]
+    else:
+        attempts = [
+            (0.0, n_steps, "none"),
+            (0.20, n_steps, "none"),
+        ]
+
+    kfs: Optional[List[List[List[float]]]] = None
+    used_ns = n_steps
+    tried: Set[Tuple[float, int, str]] = set()
+    for stg_v, ns_v, cm_v in attempts:
+        if (stg_v, ns_v, cm_v) in tried:
+            continue
+        tried.add((stg_v, ns_v, cm_v))
+        kfs, reason = _run_reverse(stg_v, ns_v, cm_v)
+        if kfs is not None:
+            used_ns = ns_v
+            break
+        if reason == "strain" and ns_v < 64 and (stg_v, 64, cm_v) not in tried:
+            tried.add((stg_v, 64, cm_v))
+            kfs, _ = _run_reverse(stg_v, 64, cm_v)
+            if kfs is not None:
+                used_ns = 64
+                break
+    if kfs is None:
+        return None
+    return {
+        "kfs": kfs,
+        "tri_svs": tri_svs,
+        "v_a": v_a,
+        "v_b": v_b,
+        "is_stat": is_stat,
+        "n_steps": used_ns,
+    }
+
+
 def _build_cp_pose_chain_solution(
     design: PuzzleDesign,
     pre_state: Sequence[TriangleState],
@@ -1601,6 +2138,7 @@ def _build_cp_pose_chain_solution(
     gh = design.grid_h
     sub = max(1, design.subgrid)
     moving_tup = tuple(moving_ids)
+    use_connected_xpbd = isinstance(cp_tmpl, str) and cp_tmpl.startswith("asym_coupled_")
     cache_key = (
         gw,
         gh,
@@ -1609,6 +2147,7 @@ def _build_cp_pose_chain_solution(
         tuple((ts.z, ts.nz, ts.verts_2x) for ts in pre_state),
         tuple((ts.z, ts.nz, ts.verts_2x) for ts in post_state),
         tuple(step.crease_segments) if step.crease_segments else (),
+        use_connected_xpbd,
     )
     if cache_key in _CP_POSE_CHAIN_CACHE:
         _CP_POSE_CHAIN_CACHE.move_to_end(cache_key)
@@ -1789,9 +2328,13 @@ def _build_cp_pose_chain_solution(
         max_z = max(z_post)
         min_z_post = min(z_post)
         ls_mono = min(0.012, 0.12 / max(1, max_z))
-        z_scale = 0.80
+        z_scale = 1.0 if use_connected_xpbd else 0.80
         stat_zs = sorted({z_post[i] for i in range(n_tris) if i not in moving_set})
         stat_ref = stat_zs[0] if stat_zs else min_z_post
+        from .engine import get_topology
+        topo_obj = get_topology(gw * sub, gh * sub)
+        topo_edges = topo_obj.edges
+        topo_edges_sorted = sorted((min(a, b), max(a, b)) for a, b in topo_edges)
 
         pose_tri_v: List[List[Tuple[Vec2, Vec2, Vec2]]] = []
         for pidx in chain:
@@ -1808,8 +2351,169 @@ def _build_cp_pose_chain_solution(
                     tv.append(((vp[0][0] * scale, vp[0][1] * scale), (vp[1][0] * scale, vp[1][1] * scale), (vp[2][0] * scale, vp[2][1] * scale)))
             pose_tri_v.append(tv)
 
-        n_stages = len(chain) - 1
-        weights = [1.0 if c else 1.5 for c in is_compat]
+        pre_cells_split: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for ts in pre_state:
+            pre_cells_split[ts.pos_4x].append(ts.tri_id)
+
+        # When a pose-chain requires a non-compatible BRIDGE transition, first try
+        # solving a 100%-connected (0.000 seam tear) reverse-unfolding 3D XPBD
+        # origami trajectory — whole-step first, then per-bridge stage — before
+        # falling back to exploded split-BRIDGE stages.
+        exp_poses: List[List[Tuple[Vec2, Vec2, Vec2]]] = [pose_tri_v[0]]
+        exp_compat: List[bool] = []
+        exp_weights: List[float] = []
+        exp_xpbd: List[Optional[Dict[str, Any]]] = []
+        orig_n_stages = len(is_compat)
+        xpbd_whole: Optional[Dict[str, Any]] = None
+        if use_connected_xpbd and not all(is_compat):
+            xpbd_whole = _solve_connected_sheet_xpbd(
+                topo_obj.init_verts_2x,
+                topo_edges_sorted,
+                pose_tri_v[0],
+                pose_tri_v[-1],
+                [float(z) for z in z_pre],
+                [float(z) for z in z_post],
+            )
+        if xpbd_whole is not None:
+            exp_poses.append(pose_tri_v[-1])
+            exp_compat.append(False)
+            exp_weights.append(1.0)
+            exp_xpbd.append(xpbd_whole)
+        else:
+            first_mov_orig = [orig_n_stages] * n_tris
+            if use_connected_xpbd and not all(is_compat):
+                for i in range(n_tris):
+                    for st_k in range(orig_n_stages):
+                        if any(
+                            abs(p[0] - q[0]) > 1e-9 or abs(p[1] - q[1]) > 1e-9
+                            for p, q in zip(pose_tri_v[st_k][i], pose_tri_v[st_k + 1][i])
+                        ):
+                            first_mov_orig[i] = st_k
+                            break
+            for st in range(orig_n_stages):
+                compat = is_compat[st]
+                v_a = pose_tri_v[st]
+                v_b = pose_tri_v[st + 1]
+                if use_connected_xpbd and not all(is_compat):
+                    z_a_st = [float(z_pre[i]) if first_mov_orig[i] >= st else float(z_post[i]) for i in range(n_tris)]
+                    z_b_st = [float(z_post[i]) for i in range(n_tris)]
+                    xpbd_st_sol = _solve_connected_sheet_xpbd(
+                        topo_obj.init_verts_2x,
+                        topo_edges_sorted,
+                        v_a,
+                        v_b,
+                        z_a_st,
+                        z_b_st,
+                    )
+                    if xpbd_st_sol is not None:
+                        exp_poses.append(v_b)
+                        exp_compat.append(False)
+                        exp_weights.append(1.0 if compat else 2.0)
+                        exp_xpbd.append(xpbd_st_sol)
+                        continue
+                if compat:
+                    exp_poses.append(v_b)
+                    exp_compat.append(True)
+                    exp_weights.append(1.0)
+                    exp_xpbd.append(None)
+                    continue
+                mov_z_set: Set[int] = set()
+                refl_z_set: Set[int] = set()
+                mov_tri_cnt = 0
+                for i in range(n_tris):
+                    if i not in moving_set:
+                        continue
+                    if all(abs(p[0] - q[0]) < 1e-9 and abs(p[1] - q[1]) < 1e-9 for p, q in zip(v_a[i], v_b[i])):
+                        continue
+                    mov_tri_cnt += 1
+                    zp = z_post[i]
+                    mov_z_set.add(zp)
+                    va_i, vb_i = v_a[i], v_b[i]
+                    sa_a = (va_i[1][0] - va_i[0][0]) * (va_i[2][1] - va_i[0][1]) - (va_i[1][1] - va_i[0][1]) * (va_i[2][0] - va_i[0][0])
+                    sa_b = (vb_i[1][0] - vb_i[0][0]) * (vb_i[2][1] - vb_i[0][1]) - (vb_i[1][1] - vb_i[0][1]) * (vb_i[2][0] - vb_i[0][0])
+                    if sa_a * sa_b < -1e-12:
+                        refl_z_set.add(zp)
+                should_split_bridge = (
+                    (orig_n_stages == 1 and len(refl_z_set) >= 7 and mov_tri_cnt >= 80)
+                    or (len(refl_z_set) >= 14 and mov_tri_cnt >= 120)
+                )
+                if not should_split_bridge:
+                    exp_poses.append(v_b)
+                    exp_compat.append(False)
+                    exp_weights.append(1.5)
+                    exp_xpbd.append(None)
+                    continue
+                # Keep any moving z_post layers that share an inverted pre-fold cell
+                # inside the same atomic group so pre-folded plies never split early.
+                uf_p: Dict[int, int] = {z: z for z in mov_z_set}
+
+                def _uf_find(x: int) -> int:
+                    while uf_p[x] != x:
+                        uf_p[x] = uf_p[uf_p[x]]
+                        x = uf_p[x]
+                    return x
+
+                if st == 0:
+                    for tids in pre_cells_split.values():
+                        m_tids = [i for i in tids if z_post[i] in mov_z_set]
+                        if len(m_tids) < 2:
+                            continue
+                        m_tids.sort(key=lambda i: (z_pre[i], i))
+                        for ka in range(len(m_tids)):
+                            for kb in range(ka + 1, len(m_tids)):
+                                if z_post[m_tids[ka]] > z_post[m_tids[kb]]:
+                                    ra = _uf_find(z_post[m_tids[ka]])
+                                    rb = _uf_find(z_post[m_tids[kb]])
+                                    if ra != rb:
+                                        if ra < rb:
+                                            uf_p[rb] = ra
+                                        else:
+                                            uf_p[ra] = rb
+                grp_map: Dict[int, Set[int]] = defaultdict(set)
+                for z in sorted(mov_z_set):
+                    grp_map[_uf_find(z)].add(z)
+                groups = [grp_map[r] for r in sorted(grp_map)]
+                max_sub = 4 if orig_n_stages == 1 else 3
+                n_sub = min(max_sub, len(groups), max(2, (len(refl_z_set) + 3) // 3))
+                if n_sub <= 1:
+                    exp_poses.append(v_b)
+                    exp_compat.append(False)
+                    exp_weights.append(1.5)
+                    exp_xpbd.append(None)
+                    continue
+                g_weights = [3 if any(z in refl_z_set for z in g) else 1 for g in groups]
+                tot_gw = sum(g_weights)
+                bands: List[Set[int]] = []
+                cur_band: Set[int] = set()
+                acc_gw = 0
+                for g_idx, (grp, gw_i) in enumerate(zip(groups, g_weights)):
+                    cur_band |= grp
+                    acc_gw += gw_i
+                    rem_b = n_sub - len(bands) - 1
+                    rem_g = len(groups) - g_idx - 1
+                    if rem_b > 0 and (acc_gw * n_sub >= tot_gw or rem_g == rem_b):
+                        bands.append(cur_band)
+                        cur_band = set()
+                        acc_gw = 0
+                if cur_band:
+                    bands.append(cur_band)
+                done_z: Set[int] = set()
+                sub_w = 1.5 / float(len(bands))
+                for b_idx, active_z in enumerate(bands):
+                    done_z |= active_z
+                    if b_idx == len(bands) - 1:
+                        exp_poses.append(v_b)
+                    else:
+                        v_mid = [v_b[i] if z_post[i] in done_z else v_a[i] for i in range(n_tris)]
+                        exp_poses.append(v_mid)
+                    exp_compat.append(False)
+                    exp_weights.append(sub_w)
+                    exp_xpbd.append(None)
+
+        pose_tri_v = exp_poses
+        is_compat = exp_compat
+        n_stages = len(is_compat)
+        weights = exp_weights
         tot_w = sum(weights)
         t_land = 0.82
         intervals: List[Tuple[float, float]] = []
@@ -1819,6 +2523,21 @@ def _build_cp_pose_chain_solution(
             acc += w
             t1_s = t_land * (acc / tot_w)
             intervals.append((t0_s, t1_s))
+        if use_connected_xpbd and intervals and not is_compat[-1]:
+            tail_start = len(is_compat) - 1
+            while tail_start > 0 and not is_compat[tail_start - 1]:
+                tail_start -= 1
+            t_base = intervals[tail_start][0]
+            old_span = 0.82 - t_base
+            t_land = 0.98
+            if old_span > 1e-9:
+                scale = (t_land - t_base) / old_span
+                for idx_t in range(tail_start, len(intervals)):
+                    a_i, b_i = intervals[idx_t]
+                    intervals[idx_t] = (
+                        t_base + (a_i - t_base) * scale,
+                        t_land if idx_t == len(intervals) - 1 else t_base + (b_i - t_base) * scale,
+                    )
 
         all_motions: List[List[Tuple[Any, ...]]] = []
         for st in range(n_stages):
@@ -1950,6 +2669,7 @@ def _build_cp_pose_chain_solution(
             else:
                 flipped_packs.append((st_f, u_flip, anc, ux, uy))
 
+        fp_eff_anc: List[int] = [anc for _, _, anc, _, _ in flipped_packs]
         for s in range(1, n_stages):
             for i in range(n_tris):
                 z_pose[s][i] = z_post[i] * ls_mono
@@ -1965,11 +2685,32 @@ def _build_cp_pose_chain_solution(
                     k_u = len(u_s)
                     for r_u, i in enumerate(u_s):
                         z_pose[s][i] = (min_zp + (r_u / float(k_u)) * 0.5) * ls_mono
-            for st_f, u_flip, anc, _, _ in flipped_packs:
+            for p_idx, (st_f, u_flip, anc, _, _) in enumerate(flipped_packs):
                 if s == st_f + 1:
+                    eff_anc = anc
+                    z_mid_prev = sum(z_pose[st_f][i] for i in u_flip) / len(u_flip)
+                    u_flip_set_s = set(u_flip)
+                    va_fp = pose_tri_v[st_f]
+                    va_fp0 = va_fp[u_flip[0]]
+                    c_fp_x = va_fp0[0][0] + va_fp0[1][0] + va_fp0[2][0]
+                    c_fp_y = va_fp0[0][1] + va_fp0[1][1] + va_fp0[2][1]
+                    max_zp_fp = max(z_post[i] for i in u_flip)
+                    for o in range(n_tris):
+                        if o in u_flip_set_s or z_pose[st_f][o] >= z_mid_prev - 1e-9:
+                            continue
+                        vo = va_fp[o]
+                        if (
+                            abs((vo[0][0] + vo[1][0] + vo[2][0]) - c_fp_x) < 1e-5
+                            and abs((vo[0][1] + vo[1][1] + vo[2][1]) - c_fp_y) < 1e-5
+                        ):
+                            if z_post[o] > eff_anc and z_post[o] <= max_zp_fp:
+                                eff_anc = z_post[o]
+                    fp_eff_anc[p_idx] = eff_anc
                     k_u = len(u_flip)
+                    base_off = 0.5 if eff_anc > anc else 0.0
+                    span_off = 0.4 if eff_anc > anc else 0.5
                     for r_u, i in enumerate(reversed(u_flip)):
-                        z_pose[s][i] = (anc + (r_u / float(k_u)) * 0.5) * ls_mono
+                        z_pose[s][i] = (eff_anc + base_off + (r_u / float(k_u)) * span_off) * ls_mono
             for st_f, u_trans, anc in co_trans_packs:
                 if s == st_f + 1:
                     k_u = len(u_trans)
@@ -1990,6 +2731,9 @@ def _build_cp_pose_chain_solution(
             compat = is_compat[st]
             motions = all_motions[st]
             stage_layer = [z * layer_stride for z in z_post]
+            if exp_xpbd[st] is not None:
+                stages.append((False, motions, 0, {}, stage_layer, [None] * n_tris))
+                continue
             zp_a = z_pose[st]
             zp_b = z_pose[st + 1]
             if st + 1 < n_stages:
@@ -2046,9 +2790,9 @@ def _build_cp_pose_chain_solution(
                     z_mid_in = sum(zp_a[i] for i in u_flip) / len(u_flip)
                     z_mid_out = sum(zp_b[i] for i in u_flip) / len(u_flip)
                     # Give each flipped_pack its own sub-layer strictly between
-                    # anc and anc + 1 so unrelated cells sharing anc are still
-                    # separated by the DAG rather than colliding unchecked.
-                    pack_layer = anc * layer_stride + 1 + p_idx
+                    # eff_anc and eff_anc + 1 so unrelated cells sharing eff_anc
+                    # are still separated by the DAG rather than colliding unchecked.
+                    pack_layer = fp_eff_anc[p_idx] * layer_stride + 1 + (p_idx if use_connected_xpbd else 0)
                     for i in u_flip:
                         stage_layer[i] = pack_layer
                         arc_ply[i] = (z_mid_in, z_mid_out, zp_a[i] - z_mid_in, zp_b[i] - z_mid_out, ux, uy)
@@ -2057,12 +2801,38 @@ def _build_cp_pose_chain_solution(
             for i in range(n_tris):
                 layer_tris[stage_layer[i]].append(i)
             layers_sorted = sorted(layer_tris.keys())
-            thresholds = [-1, layers_sorted[-1] + 1] + list(stat_zs_scaled)
+            if use_connected_xpbd and not compat:
+                # If a single stage_layer contains REFL triangles on both sides
+                # of the same reflection line, give that group a single canonical
+                # rotation sign (sd_sign = 1.0) so the two halves rotate as one
+                # rigid sheet instead of folding into identical 3D vertices at u=0.5.
+                for zk in layers_sorted:
+                    axis_groups: Dict[Tuple[int, int, int], List[int]] = defaultdict(list)
+                    for i in layer_tris[zk]:
+                        mi = motions[i]
+                        if mi[0] != "REFL":
+                            continue
+                        d0_k = mi[6][0][0] * mi[1] + mi[6][0][1] * mi[2]
+                        ak = (
+                            int(math.floor(mi[1] * 1e4 + 0.5)),
+                            int(math.floor(mi[2] * 1e4 + 0.5)),
+                            int(math.floor(d0_k * 1e3 + 0.5)),
+                        )
+                        axis_groups[ak].append(i)
+                    for g_ids in axis_groups.values():
+                        has_pos = any(motions[i][8] > 0.0 for i in g_ids)
+                        has_neg = any(motions[i][8] < 0.0 for i in g_ids)
+                        if has_pos and has_neg:
+                            for i in g_ids:
+                                mi = motions[i]
+                                if mi[8] != 1.0:
+                                    motions[i] = (mi[0], mi[1], mi[2], mi[3], mi[4], mi[5], mi[6], mi[7], 1.0)
+            thresholds = [-1, layers_sorted[-1] + 1] + list(stat_zs_scaled if (compat or not use_connected_xpbd) else layers_sorted)
 
             # In non-compatible bridge stages, smooth vertical layer separation
-            # (sh_zl) leads over u in [0, 0.12] before rigid-body tilt begins on
-            # [0.12, 1.0] so packed static stacks and flipped_packs clear without
-            # bridge-entry crossings or a sharp 1% Z jump at stage start.
+            # (sh_zl) leads on u in [0, 0.10] and settles on [0.90, 1.0] around
+            # rigid-body tilt on [0.10, 0.90] so packed stacks clear cleanly and
+            # dp_ratio = sh_dp / sh_zl stays <= 1.0 without end-of-stage inflation.
             sample_us = (
                 (
                     0.06, 0.12, 0.18, 0.24, 0.30, 0.36, 0.42, 0.46, 0.49,
@@ -2070,9 +2840,18 @@ def _build_cp_pose_chain_solution(
                 )
                 if compat
                 else (
-                    0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.36, 0.40, 0.44, 0.48,
-                    0.51, 0.54, 0.55, 0.56, 0.57, 0.59, 0.62, 0.66, 0.70, 0.74,
-                    0.78, 0.82, 0.86, 0.90, 0.94, 0.97,
+                    (
+                        0.06, 0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.36, 0.38, 0.40,
+                        0.42, 0.44, 0.47, 0.485, 0.493, 0.507, 0.515, 0.53, 0.56,
+                        0.58, 0.60, 0.62, 0.64, 0.68, 0.72, 0.76, 0.80, 0.84, 0.88,
+                        0.94,
+                    )
+                    if use_connected_xpbd
+                    else (
+                        0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.36, 0.40, 0.44, 0.48,
+                        0.51, 0.54, 0.55, 0.56, 0.57, 0.59, 0.62, 0.66, 0.70, 0.74,
+                        0.78, 0.82, 0.86, 0.90, 0.94, 0.97,
+                    )
                 )
             )
             margin = 0.035 if compat else 0.055
@@ -2084,9 +2863,13 @@ def _build_cp_pose_chain_solution(
                     sh_zl = math.sin(ang)
                     sh_dp = sh_zl
                 else:
-                    eu_z = u_s * u_s * (3.0 - 2.0 * u_s)
-                    sh_zl = math.sin(math.pi * eu_z)
-                    um = max(0.0, min(1.0, (u_s - 0.12) / 0.88))
+                    if use_connected_xpbd:
+                        sh_zl = _cp_bridge_sh_zl(u_s)
+                        um = max(0.0, min(1.0, (u_s - 0.10) / 0.80))
+                    else:
+                        eu_z = u_s * u_s * (3.0 - 2.0 * u_s)
+                        sh_zl = math.sin(math.pi * eu_z)
+                        um = max(0.0, min(1.0, (u_s - 0.12) / 0.88))
                     eum = um * um * (3.0 - 2.0 * um)
                     ang = math.pi * eum
                     sh_dp = math.sin(ang)
@@ -2131,7 +2914,10 @@ def _build_cp_pose_chain_solution(
                         pad_x = abs(dx_p)
                         pad_y = abs(dy_p)
                     else:
-                        tri_zb.append((1.0 - al) * zp_a[i] + al * zp_b[i])
+                        zb_i = (1.0 - al) * zp_a[i] + al * zp_b[i]
+                        if use_connected_xpbd and not compat:
+                            zb_i = (1.0 - sh_zl) * zb_i + sh_zl * zp_b[i]
+                        tri_zb.append(zb_i)
                         tri_xy_p.append(xy)
                         tri_xy_m.append(xy)
                     x0, y0 = xy[0]
@@ -2192,7 +2978,13 @@ def _build_cp_pose_chain_solution(
                         r = req4.get(key_l)
                         if r is None:
                             r = [0.0, 0.0, 0.0, 0.0]
-                        ub_l = lda + l_dabs[zb] + margin + max(0.0, zba_mx - l_zb_min[zb]) / sh_denom
+                        ub_l = (
+                            lda
+                            + l_dabs[zb]
+                            + margin
+                            + max(0.0, zba_mx - l_zb_min[zb]) / sh_denom
+                            + (float(max_z_pre) * 0.65 if (st == 0 and u_s <= 0.06) else 0.0)
+                        )
                         if ub_l <= r[0] and ub_l <= r[1] and ub_l <= r[2] and ub_l <= r[3]:
                             continue
                         for ia in layer_tris[za]:
@@ -2212,6 +3004,8 @@ def _build_cp_pose_chain_solution(
                                 if tax1 <= tbx0 + 1e-6 or tbx1 <= tax0 + 1e-6 or tay1 <= tby0 + 1e-6 or tby1 <= tay0 + 1e-6:
                                     continue
                                 dz_base_term = margin + max(0.0, tri_zb[ia] - tri_zb[ib]) / sh_denom
+                                if st == 0 and u_s <= 0.06 and z_pre[ia] > z_pre[ib]:
+                                    dz_base_term += (z_pre[ia] - z_pre[ib]) * 0.65
                                 ub = tri_dabs[ia] + tri_dabs[ib] + dz_base_term
                                 if ub <= r[0] and ub <= r[1] and ub <= r[2] and ub <= r[3]:
                                     continue
@@ -2228,6 +3022,14 @@ def _build_cp_pose_chain_solution(
                                         area2 += px0 * py1 - px1 * py0
                                     if abs(area2) < 2e-6:
                                         continue
+                                    if r[0] < margin:
+                                        r[0] = margin
+                                    if r[1] < margin:
+                                        r[1] = margin
+                                    if r[2] < margin:
+                                        r[2] = margin
+                                    if r[3] < margin:
+                                        r[3] = margin
                                     tb3 = (
                                         (tb[0][0], tb[0][1], db[0]),
                                         (tb[1][0], tb[1][1], db[1]),
@@ -2268,6 +3070,8 @@ def _build_cp_pose_chain_solution(
                                             area2 += px0 * py1 - px1 * py0
                                         if abs(area2) < 2e-6:
                                             continue
+                                        if r[slot] < margin:
+                                            r[slot] = margin
                                         ta3_s = (
                                             (ta_s[0][0], ta_s[0][1], da[0]),
                                             (ta_s[1][0], ta_s[1][1], da[1]),
@@ -2288,28 +3092,206 @@ def _build_cp_pose_chain_solution(
                         if r[0] > 0.0 or r[1] > 0.0 or r[2] > 0.0 or r[3] > 0.0:
                             req4[key_l] = r
 
-            best_choice: Optional[Tuple[Tuple[int, int, int], int, Dict[int, float]]] = None
+            if use_connected_xpbd and not compat:
+                # At bridge midpoint u=0.5 (ang=pi/2), REFL faces stand edge-on
+                # in vertical planes (x*nx + y*ny = d0) with zero XY area, so the
+                # 2D XY clip loop skips them. Separate any two REFL faces on
+                # different layers that share the same vertical plane and overlap
+                # along its tangent axis.
+                def _tri_dp_range_at_tau(
+                    taus: Tuple[float, float, float],
+                    dps: Tuple[float, float, float],
+                    t_val: float,
+                ) -> Tuple[float, float]:
+                    z_lo = math.inf
+                    z_hi = -math.inf
+                    for k0, k1 in ((0, 1), (1, 2), (2, 0)):
+                        t0k = taus[k0]
+                        t1k = taus[k1]
+                        dt = t1k - t0k
+                        if abs(dt) <= 1e-12:
+                            if abs(t_val - t0k) <= 1e-7:
+                                for zv in (dps[k0], dps[k1]):
+                                    if zv < z_lo:
+                                        z_lo = zv
+                                    if zv > z_hi:
+                                        z_hi = zv
+                        elif (t0k - 1e-7 <= t_val <= t1k + 1e-7) or (t1k - 1e-7 <= t_val <= t0k + 1e-7):
+                            frac = max(0.0, min(1.0, (t_val - t0k) / dt))
+                            zv = dps[k0] + frac * (dps[k1] - dps[k0])
+                            if zv < z_lo:
+                                z_lo = zv
+                            if zv > z_hi:
+                                z_hi = zv
+                    return z_lo, z_hi
+
+                refl_mid: Dict[
+                    int,
+                    List[Tuple[int, float, float, float, float, float, Tuple[float, float, float], Tuple[float, float, float], float]],
+                ] = {}
+                for zk in layers_sorted:
+                    items = []
+                    for i in layer_tris[zk]:
+                        mi = motions[i]
+                        if mi[0] != "REFL":
+                            continue
+                        _, nx_m, ny_m, tx_m, ty_m, b_par_m, pars_m, sds_m, sd_sign_m = mi
+                        d0_m = pars_m[0][0] * nx_m + pars_m[0][1] * ny_m
+                        c_m = z_scale * sd_sign_m
+                        dp_m = (c_m * sds_m[0], c_m * sds_m[1], c_m * sds_m[2])
+                        tau_m = (
+                            (pars_m[0][0] + 0.5 * b_par_m * tx_m) * tx_m + (pars_m[0][1] + 0.5 * b_par_m * ty_m) * ty_m,
+                            (pars_m[1][0] + 0.5 * b_par_m * tx_m) * tx_m + (pars_m[1][1] + 0.5 * b_par_m * ty_m) * ty_m,
+                            (pars_m[2][0] + 0.5 * b_par_m * tx_m) * tx_m + (pars_m[2][1] + 0.5 * b_par_m * ty_m) * ty_m,
+                        )
+                        ap_m = arc_ply[i]
+                        if ap_m is not None:
+                            zmi_m, zmo_m, w0_m, w1_m, ux_m, uy_m = ap_m
+                            zb_m = 0.5 * (zmi_m + zmo_m)
+                            dn_m = 0.5 * (w0_m - w1_m)
+                            d0_sh = dn_m * (ux_m * nx_m + uy_m * ny_m)
+                            tau_sh = dn_m * (ux_m * tx_m + uy_m * ty_m)
+                        else:
+                            zb_m = zp_b[i]
+                            d0_sh = 0.0
+                            tau_sh = 0.0
+                        items.append((i, nx_m, ny_m, d0_m, d0_sh, tau_sh, tau_m, dp_m, zb_m))
+                    if items:
+                        refl_mid[zk] = items
+
+                refl_layers = [zk for zk in layers_sorted if zk in refl_mid]
+                for idx_a in range(len(refl_layers)):
+                    za = refl_layers[idx_a]
+                    items_a = refl_mid[za]
+                    for idx_b in range(idx_a + 1, len(refl_layers)):
+                        zb = refl_layers[idx_b]
+                        items_b = refl_mid[zb]
+                        key_l = (za, zb)
+                        r = req4.get(key_l)
+                        if r is None:
+                            r = [0.0, 0.0, 0.0, 0.0]
+                        changed = False
+                        for _, nxa, nya, d0a, d0sa, tsa, taua, dpa, zba in items_a:
+                            for _, nxb, nyb, d0b, d0sb, tsb, taub, dpb, zbb in items_b:
+                                if abs(nxa - nxb) > 1e-5 or abs(nya - nyb) > 1e-5:
+                                    continue
+                                dz_base_mid = margin + max(0.0, zba - zbb)
+                                for slot, sa, sb in ((0, 1.0, 1.0), (1, 1.0, -1.0), (2, -1.0, 1.0), (3, -1.0, -1.0)):
+                                    if abs((d0a + sa * d0sa) - (d0b + sb * d0sb)) > 1e-4:
+                                        continue
+                                    ta_s = (taua[0] + sa * tsa, taua[1] + sa * tsa, taua[2] + sa * tsa)
+                                    tb_s = (taub[0] + sb * tsb, taub[1] + sb * tsb, taub[2] + sb * tsb)
+                                    t_lo = max(min(ta_s), min(tb_s))
+                                    t_hi = min(max(ta_s), max(tb_s))
+                                    if t_hi - t_lo <= 1e-5:
+                                        continue
+                                    if r[slot] < margin:
+                                        r[slot] = margin
+                                        changed = True
+                                    da_s = (sa * dpa[0], sa * dpa[1], sa * dpa[2])
+                                    db_s = (sb * dpb[0], sb * dpb[1], sb * dpb[2])
+                                    for tv in (t_lo, t_hi, ta_s[0], ta_s[1], ta_s[2], tb_s[0], tb_s[1], tb_s[2]):
+                                        if tv < t_lo - 1e-7 or tv > t_hi + 1e-7:
+                                            continue
+                                        _, hi_a = _tri_dp_range_at_tau(ta_s, da_s, tv)
+                                        lo_b, _ = _tri_dp_range_at_tau(tb_s, db_s, tv)
+                                        if hi_a > -math.inf and lo_b < math.inf:
+                                            req_v = hi_a - lo_b + dz_base_mid
+                                            if req_v > r[slot]:
+                                                r[slot] = req_v
+                                                changed = True
+                        if changed and (r[0] > 0.0 or r[1] > 0.0 or r[2] > 0.0 or r[3] > 0.0):
+                            req4[key_l] = r
+
+            adj_layer_counts: Dict[int, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+            for ea, eb in topo_edges:
+                la = stage_layer[ea]
+                lb = stage_layer[eb]
+                if la != lb:
+                    adj_layer_counts[la][lb] += 1
+                    adj_layer_counts[lb][la] += 1
+            adj_layers: Dict[int, List[Tuple[int, int]]] = {
+                lk: sorted(nbrs.items()) for lk, nbrs in adj_layer_counts.items()
+            }
+            stat_set_scaled = set(stat_zs_scaled)
+
+            best_choice: Optional[Tuple[Tuple[int, int, int, int], int, Dict[int, float]]] = None
             for thr in thresholds:
-                zl: Dict[int, float] = {layers_sorted[0]: 0.0}
-                for idx_b in range(1, len(layers_sorted)):
-                    zb = layers_sorted[idx_b]
+                zl: Dict[int, float] = {}
+                in_edges: Dict[int, List[Tuple[int, float]]] = {z: [] for z in layers_sorted}
+                out_edges: Dict[int, List[Tuple[int, float]]] = {z: [] for z in layers_sorted}
+                for idx_b, zb in enumerate(layers_sorted):
                     sb_i = 1 if zb < thr else 0
-                    best_z = zl[layers_sorted[idx_b - 1]]
+                    best_z = 0.0 if (use_connected_xpbd or idx_b == 0) else zl[layers_sorted[idx_b - 1]]
                     for idx_a in range(idx_b):
                         za = layers_sorted[idx_a]
                         r = req4.get((za, zb))
                         if r is not None:
                             sa_i = 2 if za < thr else 0
                             g = r[sa_i + sb_i]
-                            if g > 0.0 and zl[za] + g > best_z:
-                                best_z = zl[za] + g
+                            if g > 0.0:
+                                in_edges[zb].append((za, g))
+                                out_edges[za].append((zb, g))
+                                if zl[za] + g > best_z:
+                                    best_z = zl[za] + g
                     zl[zb] = best_z
+                for _ in range(6 if use_connected_xpbd else 0):
+                    for pass_order in (reversed(layers_sorted), layers_sorted):
+                        for z_cur in pass_order:
+                            lo = -1e9
+                            for za, g in in_edges[z_cur]:
+                                cand_lo = zl[za] + g
+                                if cand_lo > lo:
+                                    lo = cand_lo
+                            hi = 1e9
+                            for zb, g in out_edges[z_cur]:
+                                cand_hi = zl[zb] - g
+                                if cand_hi < hi:
+                                    hi = cand_hi
+                            if lo > hi:
+                                continue
+                            wsum = 0.0
+                            vsum = 0.0
+                            for nb_l, wt in adj_layers.get(z_cur, ()):
+                                wsum += wt
+                                vsum += wt * zl[nb_l]
+                            if z_cur in stat_set_scaled and stat_ref_scaled in zl:
+                                wsum += 20.0
+                                vsum += 20.0 * zl[stat_ref_scaled]
+                            if wsum > 0.0:
+                                tgt = vsum / wsum
+                            elif lo > -1e8 and hi < 1e8:
+                                tgt = 0.5 * (lo + hi)
+                            elif lo > -1e8:
+                                tgt = lo
+                            elif hi < 1e8:
+                                tgt = hi
+                            else:
+                                tgt = zl.get(stat_ref_scaled, 0.0)
+                            if tgt < lo:
+                                tgt = lo
+                            if tgt > hi:
+                                tgt = hi
+                            zl[z_cur] = tgt
                 shift = zl.get(stat_ref_scaled, 0.0)
                 zl = {k: v - shift for k, v in zl.items()}
                 stat_vals = [zl[z] for z in stat_zs_scaled if z in zl]
                 stat_gap = (max(stat_vals) - min(stat_vals)) if len(stat_vals) > 1 else 0.0
                 span = max(zl.values()) - min(zl.values())
-                score = (int(math.floor(stat_gap * 1e4 + 0.5)), int(math.floor(span * 1e4 + 0.5)), thr)
+                seam = 0.0
+                for la, nbrs in adj_layers.items():
+                    zla = zl[la]
+                    for lb, _ in nbrs:
+                        if lb > la:
+                            d_se = abs(zla - zl[lb])
+                            if d_se > seam:
+                                seam = d_se
+                score = (
+                    int(math.floor(stat_gap * 1e4 + 0.5)),
+                    int(math.floor(span * 1e4 + 0.5)),
+                    int(math.floor(seam * 1e4 + 0.5)),
+                    thr,
+                )
                 if best_choice is None or score < best_choice[0]:
                     best_choice = (score, thr, zl)
             assert best_choice is not None
@@ -2386,6 +3368,7 @@ def _build_cp_pose_chain_solution(
 
         return {
             "stages": stages,
+            "xpbd_stages": exp_xpbd,
             "intervals": intervals,
             "t_land": t_land,
             "z_pre": z_pre,
@@ -2495,7 +3478,7 @@ def _eval_cp_pose_chain_3d(
     out_tris = []
     mov_pts = []
     if t >= t_land:
-        w = _smooth_ramp(t, t_land, 0.87)
+        w = _smooth_ramp(t, t_land, min(1.0, t_land + 0.05))
         post_xy: List[Tuple[Vec2, Vec2, Vec2]] = sol["post_xy"]
         for tid in range(num_tris):
             zv_mono = (max_z - z_post[tid]) * ls_mono if underside_view else (z_post[tid] - min_z_post) * ls_mono
@@ -2534,22 +3517,8 @@ def _eval_cp_pose_chain_3d(
     t0_s, t1_s = intervals[st]
     u = max(0.0, min(1.0, (t - t0_s) / (t1_s - t0_s)))
     compat, motions, thr, zl, stage_layer, arc_ply = sol["stages"][st]
-    if compat:
-        eu = u * u * (3.0 - 2.0 * u)
-        ang = math.pi * eu
-        sh_zl = math.sin(ang)
-        sh_dp = sh_zl
-    else:
-        eu_z = u * u * (3.0 - 2.0 * u)
-        sh_zl = math.sin(math.pi * eu_z)
-        um = max(0.0, min(1.0, (u - 0.12) / 0.88))
-        eu = um * um * (3.0 - 2.0 * um)
-        ang = math.pi * eu
-        sh_dp = math.sin(ang)
-    cos_a = math.cos(ang)
-    al = 0.5 * (1.0 - cos_a)
-    sh2 = sh_dp * sh_dp
-    sh_dn = sh2 * sh2
+    xpbd_stages: Optional[List[Optional[Dict[str, Any]]]] = sol.get("xpbd_stages")
+    xpbd_st = xpbd_stages[st] if xpbd_stages is not None else None
     zp_a: List[float] = sol["z_pose"][st]
     zp_b: List[float] = sol["z_pose"][st + 1]
 
@@ -2557,50 +3526,134 @@ def _eval_cp_pose_chain_3d(
     z_base_views: List[float] = []
     min_z = math.inf
     max_z_mono = max_z * ls_mono
-    for tid in range(num_tris):
-        zp = stage_layer[tid]
-        s_t = -1.0 if zp < thr else 1.0
-        xy, dp = _cp_pose_eval_tri_xy_dpos(motions[tid], ang, al, z_scale)
-        ap = arc_ply[tid]
-        if ap is not None:
-            zmi, zmo, w0, w1, ux, uy = ap
-            dz_ply = (w0 * cos_a) if cos_a >= 0.0 else (-w1 * cos_a)
-            z_base_c = (1.0 - al) * zmi + al * zmo + dz_ply + sh_zl * zl[zp]
-            dn = s_t * (0.5 * (w0 - w1)) * sh_dn
-            xy = (
-                (xy[0][0] + dn * ux, xy[0][1] + dn * uy),
-                (xy[1][0] + dn * ux, xy[1][1] + dn * uy),
-                (xy[2][0] + dn * ux, xy[2][1] + dn * uy),
+    sh_dp = 1.0
+    xpbd_is_stat: Optional[List[bool]] = None
+    xpbd_flat_ends = False
+    if xpbd_st is not None:
+        kfs_x: List[List[List[float]]] = xpbd_st["kfs"]
+        tri_svs_x: List[Tuple[int, int, int]] = xpbd_st["tri_svs"]
+        va_x: Sequence[Tuple[Vec2, Vec2, Vec2]] = xpbd_st["v_a"]
+        vb_x: Sequence[Tuple[Vec2, Vec2, Vec2]] = xpbd_st["v_b"]
+        xpbd_is_stat = xpbd_st["is_stat"]
+        ns_x: int = xpbd_st["n_steps"]
+        ft = u * ns_x
+        k0 = min(ns_x, max(0, int(math.floor(ft))))
+        k1 = min(ns_x, k0 + 1)
+        frac = ft - k0
+        kf0 = kfs_x[k0]
+        kf1 = kfs_x[k1]
+        om_f = 1.0 - frac
+        p_v = [
+            (
+                kf0[i][0] * om_f + kf1[i][0] * frac,
+                kf0[i][1] * om_f + kf1[i][1] * frac,
+                kf0[i][2] * om_f + kf1[i][2] * frac,
             )
+            for i in range(len(kf0))
+        ]
+        w_a = 1.0 - _smooth_ramp(u, 0.0, 0.06)
+        w_b = _smooth_ramp(u, 0.92, 1.0)
+        xpbd_flat_ends = w_a >= 0.999999 or w_b >= 0.999999
+        u_z = u * u * (3.0 - 2.0 * u)
+        sh_z = math.sin(math.pi * u)
+        for tid in range(num_tris):
+            zb_lin = (1.0 - u_z) * zp_a[tid] + u_z * zp_b[tid]
+            if not xpbd_is_stat[tid] and sh_z > 1e-6:
+                zb_lin += (0.35 if (z_post[tid] & 1) else -0.35) * ls_mono * sh_z
+            sv_t = tri_svs_x[tid]
+            va_t = va_x[tid]
+            vb_t = vb_x[tid]
+            c_pts: List[Vec3] = []
+            for k in range(3):
+                pv = p_v[sv_t[k]]
+                x = pv[0]
+                y = pv[1]
+                z = pv[2] + zb_lin
+                if w_a > 0.0:
+                    x = x * (1.0 - w_a) + va_t[k][0] * w_a
+                    y = y * (1.0 - w_a) + va_t[k][1] * w_a
+                    z = z * (1.0 - w_a) + zp_a[tid] * w_a
+                if w_b > 0.0:
+                    x = x * (1.0 - w_b) + vb_t[k][0] * w_b
+                    y = y * (1.0 - w_b) + vb_t[k][1] * w_b
+                    z = z * (1.0 - w_b) + zp_b[tid] * w_b
+                if underside_view:
+                    x = gw - x
+                    z = max_z_mono - z
+                if z < min_z:
+                    min_z = z
+                c_pts.append((x, y, z))
+            z_base_views.append((max_z_mono - zb_lin) if underside_view else zb_lin)
+            raw_verts.append((c_pts[0], c_pts[1], c_pts[2]))
+    else:
+        if compat:
+            eu = u * u * (3.0 - 2.0 * u)
+            ang = math.pi * eu
+            sh_zl = math.sin(ang)
+            sh_dp = sh_zl
         else:
-            z_base_c = (1.0 - al) * zp_a[tid] + al * zp_b[tid] + sh_zl * zl[zp]
-        c0 = z_base_c + sh_dp * s_t * dp[0]
-        c1 = z_base_c + sh_dp * s_t * dp[1]
-        c2 = z_base_c + sh_dp * s_t * dp[2]
-        if underside_view:
-            z_base_v = max_z_mono - z_base_c
-            z0, z1, z2 = max_z_mono - c0, max_z_mono - c1, max_z_mono - c2
-            pts3 = (
-                (gw - xy[0][0], xy[0][1], z0),
-                (gw - xy[1][0], xy[1][1], z1),
-                (gw - xy[2][0], xy[2][1], z2),
-            )
-        else:
-            z_base_v = z_base_c
-            z0, z1, z2 = c0, c1, c2
-            pts3 = (
-                (xy[0][0], xy[0][1], z0),
-                (xy[1][0], xy[1][1], z1),
-                (xy[2][0], xy[2][1], z2),
-            )
-        if z0 < min_z:
-            min_z = z0
-        if z1 < min_z:
-            min_z = z1
-        if z2 < min_z:
-            min_z = z2
-        z_base_views.append(z_base_v)
-        raw_verts.append(pts3)
+            if z_scale > 0.9:
+                sh_zl = _cp_bridge_sh_zl(u)
+                um = max(0.0, min(1.0, (u - 0.10) / 0.80))
+            else:
+                eu_z = u * u * (3.0 - 2.0 * u)
+                sh_zl = math.sin(math.pi * eu_z)
+                um = max(0.0, min(1.0, (u - 0.12) / 0.88))
+            eu = um * um * (3.0 - 2.0 * um)
+            ang = math.pi * eu
+            sh_dp = math.sin(ang)
+        cos_a = math.cos(ang)
+        al = 0.5 * (1.0 - cos_a)
+        sh2 = sh_dp * sh_dp
+        sh_dn = sh2 * sh2
+
+        for tid in range(num_tris):
+            zp = stage_layer[tid]
+            s_t = -1.0 if zp < thr else 1.0
+            xy, dp = _cp_pose_eval_tri_xy_dpos(motions[tid], ang, al, z_scale)
+            ap = arc_ply[tid]
+            if ap is not None:
+                zmi, zmo, w0, w1, ux, uy = ap
+                dz_ply = (w0 * cos_a) if cos_a >= 0.0 else (-w1 * cos_a)
+                z_base_c = (1.0 - al) * zmi + al * zmo + dz_ply + sh_zl * zl[zp]
+                dn = s_t * (0.5 * (w0 - w1)) * sh_dn
+                xy = (
+                    (xy[0][0] + dn * ux, xy[0][1] + dn * uy),
+                    (xy[1][0] + dn * ux, xy[1][1] + dn * uy),
+                    (xy[2][0] + dn * ux, xy[2][1] + dn * uy),
+                )
+            else:
+                zb_lin = (1.0 - al) * zp_a[tid] + al * zp_b[tid]
+                if z_scale > 0.9 and not compat:
+                    zb_lin = (1.0 - sh_zl) * zb_lin + sh_zl * zp_b[tid]
+                z_base_c = zb_lin + sh_zl * zl[zp]
+            c0 = z_base_c + sh_dp * s_t * dp[0]
+            c1 = z_base_c + sh_dp * s_t * dp[1]
+            c2 = z_base_c + sh_dp * s_t * dp[2]
+            if underside_view:
+                z_base_v = max_z_mono - z_base_c
+                z0, z1, z2 = max_z_mono - c0, max_z_mono - c1, max_z_mono - c2
+                pts3 = (
+                    (gw - xy[0][0], xy[0][1], z0),
+                    (gw - xy[1][0], xy[1][1], z1),
+                    (gw - xy[2][0], xy[2][1], z2),
+                )
+            else:
+                z_base_v = z_base_c
+                z0, z1, z2 = c0, c1, c2
+                pts3 = (
+                    (xy[0][0], xy[0][1], z0),
+                    (xy[1][0], xy[1][1], z1),
+                    (xy[2][0], xy[2][1], z2),
+                )
+            if z0 < min_z:
+                min_z = z0
+            if z1 < min_z:
+                min_z = z1
+            if z2 < min_z:
+                min_z = z2
+            z_base_views.append(z_base_v)
+            raw_verts.append(pts3)
 
     if not math.isfinite(min_z):
         min_z = 0.0
@@ -2626,7 +3679,10 @@ def _eval_cp_pose_chain_3d(
             (rv[1][0], rv[1][1], z_lift + (rv[1][2] - min_z) + delta),
             (rv[2][0], rv[2][1], z_lift + (rv[2][2] - min_z) + delta),
         )
-        is_flat_tri = sh_dp < 1e-6 or motions[tid][0] in ("STAT", "TRANS", "ROT")
+        if xpbd_is_stat is not None:
+            is_flat_tri = xpbd_flat_ends or xpbd_is_stat[tid]
+        else:
+            is_flat_tri = sh_dp < 1e-6 or motions[tid][0] in ("STAT", "TRANS", "ROT")
         z_rank = (z_base_views[tid] - min_z) + delta - min_adj
         out_tris.append(
             MultiCreaseTriResult(
