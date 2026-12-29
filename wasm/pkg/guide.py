@@ -3150,6 +3150,543 @@ def _peel_cp_collapse_suffixes(
     return peeled_any
 
 
+def _peel_cp_collapse_zero_rev_prefixes(
+    topo: SheetTopology,
+    design: PuzzleDesign,
+    steps: List[FoldStep],
+    states: List[List[TriangleState]],
+    anchor_tri: int,
+    cp_idx: int,
+    followed_by_lock: bool,
+) -> Tuple[bool, int]:
+    """Peel clean elementary prefix folds with zero new crease reversals off a residual cp_collapse."""
+    ft_pri = {"simple": 0, "flap": 1, "pocket_tuck": 2, "inside_reverse": 3}
+    peeled_any = False
+    for _ in range(4):
+        if steps[cp_idx].fold_type != "cp_collapse":
+            break
+        cp_st = steps[cp_idx]
+        pre_cp = states[cp_idx]
+        post_cp = states[cp_idx + 1]
+        fe_pre = extract_folded_edges(topo, pre_cp)
+        fe_post = extract_folded_edges(topo, post_cp)
+        mv_pre = extract_mv_assignment(topo, pre_cp, fe_pre)
+        mv_post = extract_mv_assignment(topo, post_cp, fe_post)
+        revs_pre = sum(1 for e in fe_pre if mv_pre.get(e) != mv_post.get(e))
+        mov_set = set(cp_st.moved_tri_ids)
+        stat_anchor = next((t for t in range(topo.num_tris) if t not in mov_set), anchor_tri)
+        uz = sorted({ts.z for ts in pre_cp})
+        lines = _pending_lines(topo, pre_cp, fe_post - fe_pre)
+
+        best: Optional[Tuple[Tuple[Any, ...], FoldStep, Optional[FoldStep], List[TriangleState]]] = None
+        for k, p in lines:
+            for sgn in (-1, 1):
+                cands = _compute_subset_flap_candidates_for_valleys(
+                    topo, pre_cp, k, p, sgn, (True, False), include_subset=True
+                )
+                options: Dict[Tuple[int, ...], List[Tuple[bool, bool]]] = {}
+                for val, flaps in cands.items():
+                    for is_sub, mov in flaps:
+                        if len(mov) < 4 or len(mov) >= topo.num_tris or stat_anchor in mov:
+                            continue
+                        options.setdefault(mov, []).append((val, is_sub))
+                for mov in sorted(options):
+                    mset = set(mov)
+                    if any(
+                        (a in mset) != (b in mset) and e not in fe_post
+                        for e, (a, b) in enumerate(topo.edges)
+                    ):
+                        continue
+                    nxt0 = apply_fold_to_subset(pre_cp, mov, k, p, True)
+                    fe_n = extract_folded_edges(topo, nxt0)
+                    if not (fe_pre < fe_n <= fe_post) or not _in_bounds(nxt0, topo.grid_w, topo.grid_h):
+                        continue
+                    act_sub = _is_actual_subset_fold(pre_cp, k, p, sgn, mov)
+                    trials: List[Tuple[str, bool, bool, Optional[int], List[TriangleState]]] = []
+                    for fv, is_sub in options[mov]:
+                        nxt = nxt0 if fv else apply_fold_to_subset(pre_cp, mov, k, p, False)
+                        trials.append(("flap" if is_sub else "simple", fv, is_sub, None, nxt))
+                    if len(uz) > 1:
+                        vl, ml, rl = find_valid_tuck_and_reverse_levels(topo, pre_cp, mset, k, p, uz)
+                        for ft, fv, lvls in (
+                            ("pocket_tuck", True, vl),
+                            ("pocket_tuck", False, ml),
+                            ("inside_reverse", True, rl),
+                        ):
+                            for zd in lvls:
+                                nxt = apply_fold_to_subset(pre_cp, mov, k, p, fv, ft, zd)
+                                if ft == "pocket_tuck":
+                                    if not verify_pocket_tuck(topo, pre_cp, nxt, mset, zd, fv):
+                                        continue
+                                elif not verify_inside_reverse(topo, pre_cp, nxt, mset, zd):
+                                    continue
+                                trials.append((ft, fv, act_sub, zd, nxt))
+                    for ft, fv, sub_f, zd, nxt in trials:
+                        if not (check_mesh_isometry(topo, nxt) and check_non_crossing(topo, nxt)):
+                            continue
+                        mv_n = extract_mv_assignment(topo, nxt, fe_n)
+                        if any(mv_n.get(e) != mv_post.get(e) for e in (fe_n - fe_pre)):
+                            continue
+                        revs_n = sum(1 for e in fe_n if mv_n.get(e) != mv_post.get(e))
+                        if revs_n > revs_pre:
+                            continue
+                        rem_n = _remaining_cp_tris(nxt, post_cp)
+                        if not _non_moving_order_matches(topo, nxt, post_cp, rem_n):
+                            continue
+                        eliminates = _states_match_by_stack(nxt, post_cp)
+                        if followed_by_lock and eliminates:
+                            continue
+                        shrunk_cp: Optional[FoldStep] = None
+                        if not eliminates:
+                            active_mv = {
+                                e: mv_post[e]
+                                for e in fe_post
+                                if (e not in fe_n) or (mv_n.get(e) != mv_post[e])
+                            }
+                            marks = _extract_folded_crease_segments(
+                                topo, nxt, active_mv, design.subgrid, split_overlaps=False
+                            )
+                            if not marks:
+                                continue
+                            rem_mov = tuple(sorted(rem_n)) if rem_n else cp_st.moved_tri_ids
+                            shrunk_cp = replace(cp_st, moved_tri_ids=rem_mov, crease_segments=marks)
+                        cand_key = (
+                            0 if eliminates else 1,
+                            -(len(fe_n) - len(fe_pre)),
+                            -len(mov),
+                            ft_pri[ft],
+                            k,
+                            p,
+                            sgn,
+                            0 if fv else 1,
+                            -1 if zd is None else zd,
+                            mov,
+                        )
+                        if best is not None and cand_key >= best[0]:
+                            continue
+                        pref_step = _make_elementary_fold_step(
+                            k, p, sgn, fv, sub_f, mov, ft, zd, design.subgrid
+                        )
+                        best = (cand_key, pref_step, shrunk_cp, list(nxt))
+        if best is None:
+            break
+        peeled_any = True
+        _, pref_step, shrunk_cp, nxt_st = best
+        if shrunk_cp is None:
+            steps[cp_idx:cp_idx + 1] = [pref_step]
+            break
+        steps[cp_idx:cp_idx + 1] = [pref_step, shrunk_cp]
+        states[cp_idx + 1:cp_idx + 2] = [nxt_st, list(post_cp)]
+        cp_idx += 1
+    return peeled_any, cp_idx
+
+
+def _dir8_2x(dx: int, dy: int) -> int:
+    """Exact 8-way direction index (0..7 in 45-degree CCW steps) on the Coxeter grid."""
+    if dx > 0 and dy == 0:
+        return 0
+    if dx > 0 and dy > 0:
+        return 1
+    if dx == 0 and dy > 0:
+        return 2
+    if dx < 0 and dy > 0:
+        return 3
+    if dx < 0 and dy == 0:
+        return 4
+    if dx < 0 and dy < 0:
+        return 5
+    if dx == 0 and dy < 0:
+        return 6
+    return 7
+
+
+def _peel_monotone_sub_cp_steps(
+    topo: SheetTopology,
+    design: PuzzleDesign,
+    steps: List[FoldStep],
+    states: List[List[TriangleState]],
+    anchor_tri: int,
+    cp_idx: int,
+) -> Tuple[bool, int]:
+    """Use bounded monotone Kawasaki+Maekawa sub-CP search to peel elementary or weave_tuck sequences."""
+    if design.subgrid != 1 or steps[cp_idx].fold_type != "cp_collapse":
+        return False, cp_idx
+    cp_st = steps[cp_idx]
+    pre_cp = states[cp_idx]
+    post_cp = states[cp_idx + 1]
+    fe_pre = extract_folded_edges(topo, pre_cp)
+    fe_post = extract_folded_edges(topo, post_cp)
+    if len(fe_post) > 84 or len(fe_post) <= len(fe_pre) + 4:
+        return False, cp_idx
+    mv_post = extract_mv_assignment(topo, post_cp, fe_post)
+    true_anc = next(
+        (
+            t
+            for t in range(topo.num_tris)
+            if post_cp[t].verts_2x == topo.init_verts_2x[t] and post_cp[t].nz == 1
+        ),
+        anchor_tri,
+    )
+
+    v_inc: Dict[Tuple[int, int], Set[int]] = defaultdict(set)
+    for e in fe_post:
+        t1, _ = topo.edges[e]
+        ia, ib = topo.edge_v_idx_t1[e]
+        va, vb = topo.init_verts_2x[t1][ia], topo.init_verts_2x[t1][ib]
+        v_inc[va].add(e)
+        v_inc[vb].add(e)
+
+    def _other_v(e: int, v: Tuple[int, int]) -> Tuple[int, int]:
+        t1, _ = topo.edges[e]
+        ia, ib = topo.edge_v_idx_t1[e]
+        va, vb = topo.init_verts_2x[t1][ia], topo.init_verts_2x[t1][ib]
+        return vb if va == v else va
+
+    junctions: Set[Tuple[int, int]] = set()
+    for v, inc in v_inc.items():
+        if len(inc) == 2:
+            e1, e2 = tuple(inc)
+            o1, o2 = _other_v(e1, v), _other_v(e2, v)
+            if (o1[0] - v[0]) + (o2[0] - v[0]) == 0 and (o1[1] - v[1]) + (o2[1] - v[1]) == 0:
+                continue
+        junctions.add(v)
+
+    visited_e: Set[int] = set()
+    segments: List[FrozenSet[int]] = []
+    for e in sorted(fe_post):
+        if e in visited_e:
+            continue
+        seg = {e}
+        visited_e.add(e)
+        stack = [e]
+        while stack:
+            ce = stack.pop()
+            t1, _ = topo.edges[ce]
+            ia, ib = topo.edge_v_idx_t1[ce]
+            for v in (topo.init_verts_2x[t1][ia], topo.init_verts_2x[t1][ib]):
+                if v not in junctions:
+                    for nb in sorted(v_inc[v]):
+                        if nb not in visited_e:
+                            visited_e.add(nb)
+                            seg.add(nb)
+                            stack.append(nb)
+        segments.append(frozenset(seg))
+
+    n_seg = len(segments)
+    if n_seg > 48:
+        return False, cp_idx
+    seg_of = {e: si for si, seg in enumerate(segments) for e in seg}
+    int_juncs = sorted(
+        v for v in junctions if 0 < v[0] < 2 * topo.grid_w and 0 < v[1] < 2 * topo.grid_h
+    )
+    if len(int_juncs) > 16:
+        return False, cp_idx
+
+    j_segs: Dict[Tuple[int, int], List[int]] = {}
+    j_valid_masks: Dict[Tuple[int, int], List[int]] = {}
+    for v in int_juncs:
+        inc_s = sorted({seg_of[e] for e in v_inc[v]})
+        if len(inc_s) > 8:
+            return False, cp_idx
+        j_segs[v] = inc_s
+        valid: List[int] = []
+        for mask in range(1 << len(inc_s)):
+            chosen_e = [
+                e
+                for bi, si in enumerate(inc_s)
+                if (mask >> bi) & 1
+                for e in (v_inc[v] & segments[si])
+            ]
+            if not chosen_e:
+                valid.append(mask)
+                continue
+            if len(chosen_e) % 2 == 1:
+                continue
+            ms = sum(1 for e in chosen_e if mv_post[e] == "M")
+            if abs(ms - (len(chosen_e) - ms)) != 2:
+                continue
+            dirs = sorted(
+                _dir8_2x(_other_v(e, v)[0] - v[0], _other_v(e, v)[1] - v[1]) for e in chosen_e
+            )
+            diffs = [(dirs[(i + 1) % len(dirs)] - dirs[i]) % 8 for i in range(len(dirs))]
+            if sum(diffs[0::2]) == 4 and sum(diffs[1::2]) == 4:
+                valid.append(mask)
+        j_valid_masks[v] = valid
+
+    seg_juncs: List[List[Tuple[int, int]]] = [[] for _ in range(n_seg)]
+    for v, inc_s in j_segs.items():
+        for si in inc_s:
+            seg_juncs[si].append(v)
+
+    assign: List[Optional[int]] = [1 if seg <= fe_pre else None for seg in segments]
+    sols: List[FrozenSet[int]] = []
+    nodes = [0]
+
+    def _bt(idx: int) -> None:
+        if len(sols) >= 96 or nodes[0] >= 4000:
+            return
+        while idx < n_seg and assign[idx] is not None:
+            idx += 1
+        if idx == n_seg:
+            fz = frozenset(e for si, val in enumerate(assign) if val for e in segments[si])
+            if fe_pre < fz < fe_post:
+                sols.append(fz)
+            return
+        nodes[0] += 1
+        for val in (0, 1):
+            assign[idx] = val
+            ok = True
+            for v in seg_juncs[idx]:
+                inc_s = j_segs[v]
+                if not any(
+                    all(assign[si] is None or ((m >> bi) & 1) == assign[si] for bi, si in enumerate(inc_s))
+                    for m in j_valid_masks[v]
+                ):
+                    ok = False
+                    break
+            if ok:
+                _bt(idx + 1)
+        assign[idx] = None
+
+    _bt(0)
+    if not sols:
+        return False, cp_idx
+
+    valid_mids: List[Tuple[int, Tuple[int, ...], FrozenSet[int], List[TriangleState]]] = []
+    seen_fz: Set[FrozenSet[int]] = set()
+    for fz in sorted(sols, key=lambda s: (len(s), sorted(s))):
+        if fz in seen_fz:
+            continue
+        seen_fz.add(fz)
+        mid = _inherit_intermediate_state(topo, fz, true_anc, post_cp)
+        if mid is None or extract_folded_edges(topo, mid) != fz:
+            continue
+        mv_pm = _remaining_cp_tris(pre_cp, mid)
+        if not mv_pm or not _non_moving_order_matches(topo, pre_cp, mid, mv_pm):
+            continue
+        valid_mids.append((len(fz), tuple(sorted(fz)), fz, mid))
+    if not valid_mids:
+        return False, cp_idx
+
+    def _build_shrunk_cp(
+        st_a: Sequence[TriangleState],
+        st_b: Sequence[TriangleState],
+        fe_b: FrozenSet[int],
+    ) -> Optional[FoldStep]:
+        fe_a = extract_folded_edges(topo, st_a)
+        mv_a = extract_mv_assignment(topo, st_a, fe_a)
+        mv_b = extract_mv_assignment(topo, st_b, fe_b)
+        active = {e: mv_b[e] for e in fe_b if (e not in fe_a) or (mv_a.get(e) != mv_b[e])}
+        marks = _extract_folded_crease_segments(topo, st_a, active, design.subgrid, split_overlaps=False)
+        if not marks:
+            return None
+        rem = _remaining_cp_tris(st_a, st_b)
+        if not rem:
+            return None
+        return replace(cp_st, moved_tri_ids=tuple(sorted(rem)), crease_segments=marks)
+
+    best_split: Optional[Tuple[Tuple[Any, ...], bool, List[FoldStep], List[List[TriangleState]], int]] = None
+
+    # A. Try peeling elementary or weave_tuck tail (mid -> post_cp), preferring smallest residual fe_mid.
+    for fe_len, fz_key, fz, mid in valid_mids:
+        rem_tail = len(fe_post) - fe_len
+        if best_split is not None and fe_len > best_split[0][0]:
+            break
+        shrunk_cp = _build_shrunk_cp(pre_cp, mid, fz)
+        if shrunk_cp is None:
+            continue
+        tail_steps: Optional[List[FoldStep]] = None
+        tail_states: Optional[List[List[TriangleState]]] = None
+
+        if rem_tail <= 24:
+            elem = _decompose_elementary_cp_search(topo, design, fe_post, False, true_anc, post_cp, mid)
+            if elem is not None:
+                e_steps, e_states = elem
+                if (
+                    len(e_states) == len(e_steps) + 1
+                    and _states_equal(e_states[0], mid)
+                    and _states_equal(e_states[-1], post_cp)
+                    and all(
+                        check_mesh_isometry(topo, s)
+                        and check_non_crossing(topo, s)
+                        and _in_bounds(s, topo.grid_w, topo.grid_h)
+                        for s in e_states[1:-1]
+                    )
+                ):
+                    tail_steps, tail_states = e_steps, e_states[1:]
+
+        if tail_steps is None:
+            tail_lines = _project_crease_lines(topo, mid, fe_post - fz)
+            if len(tail_lines) == 1:
+                ((kind, param), _), = tail_lines.items()
+                mov_ids = tuple(sorted(_remaining_cp_tris(mid, post_cp)))
+                if 4 <= len(mov_ids) < topo.num_tris and true_anc not in mov_ids:
+                    signs = {
+                        1 if eval_side_4x(kind, param, *mid[t].pos_4x) > 0 else -1
+                        for t in mov_ids
+                        if eval_side_4x(kind, param, *mid[t].pos_4x) != 0
+                    }
+                    if len(signs) == 1 and _non_moving_order_matches(topo, mid, post_cp, set(mov_ids)):
+                        sign = next(iter(signs))
+                        is_sub = _is_actual_subset_fold(mid, kind, param, sign, mov_ids)
+                        active_w = {e: mv_post[e] for e in (fe_post - fz)}
+                        segs_w = _extract_folded_crease_segments(
+                            topo, mid, active_w, design.subgrid, split_overlaps=False
+                        )
+                        if segs_w:
+                            pols = {mv_post[e] for e in (fe_post - fz)}
+                            val_w = "V" in pols and "M" not in pols
+                            side_name = _side_word(kind, sign)
+                            dir_word = "forward" if val_w else "behind"
+                            line_s = _line_label(kind, param, design.subgrid)
+                            w_step = FoldStep(
+                                step_index=0,
+                                kind=kind,
+                                param=param,
+                                move_sign=sign,
+                                valley=val_w,
+                                is_subset=is_sub,
+                                moved_tri_ids=mov_ids,
+                                description=(
+                                    f"Fold {side_name} {'flap' if is_sub else 'strip'} {dir_word} "
+                                    f"across {line_s} and tuck between front and back layers."
+                                ),
+                                fold_type="weave_tuck",
+                                crease_segments=segs_w,
+                            )
+                            tail_steps = [w_step]
+                            tail_states = [list(post_cp)]
+
+        if tail_steps is not None and tail_states is not None:
+            cand_key = (fe_len, 0, len(tail_steps), fz_key)
+            if best_split is None or cand_key < best_split[0]:
+                best_split = (
+                    cand_key,
+                    False,
+                    [shrunk_cp, *tail_steps],
+                    [mid, *tail_states],
+                    cp_idx,
+                )
+
+    # B. Try peeling elementary head (pre_cp -> mid), preferring largest fe_mid (smallest residual fe_post - fe_mid).
+    for fe_len, fz_key, fz, mid in reversed(valid_mids):
+        head_added = fe_len - len(fe_pre)
+        rem_fe = len(fe_post) - fe_len
+        if head_added > 24:
+            continue
+        if best_split is not None and (len(fe_post) - head_added) > best_split[0][0]:
+            continue
+        shrunk_cp = _build_shrunk_cp(mid, post_cp, fe_post)
+        if shrunk_cp is None:
+            continue
+        elem = _decompose_elementary_cp_search(topo, design, fz, False, true_anc, mid, pre_cp)
+        if elem is None:
+            continue
+        e_steps, e_states = elem
+        if not (
+            len(e_states) == len(e_steps) + 1
+            and _states_equal(e_states[0], pre_cp)
+            and _states_equal(e_states[-1], mid)
+            and all(
+                check_mesh_isometry(topo, s)
+                and check_non_crossing(topo, s)
+                and _in_bounds(s, topo.grid_w, topo.grid_h)
+                for s in e_states[1:-1]
+            )
+        ):
+            continue
+        # Residual CP edge count is len(fe_pre) + rem_fe = len(fe_post) - head_added
+        cand_key = (len(fe_post) - head_added, 1, len(e_steps), fz_key)
+        if best_split is None or cand_key < best_split[0]:
+            best_split = (
+                cand_key,
+                True,
+                [*e_steps, shrunk_cp],
+                [*e_states[1:], list(post_cp)],
+                cp_idx + len(e_steps),
+            )
+
+    if best_split is None:
+        return False, cp_idx
+    _, _, new_steps, new_states, new_cp_idx = best_split
+    steps[cp_idx:cp_idx + 1] = new_steps
+    states[cp_idx + 1:cp_idx + 2] = new_states
+    return True, new_cp_idx
+
+
+def _prepend_flat_precreases_if_needed(
+    topo: SheetTopology,
+    orig_step: FoldStep,
+    steps: List[FoldStep],
+    states: List[List[TriangleState]],
+) -> None:
+    """Ensure any guide retaining a cp_collapse starts with flat-sheet pre-crease steps."""
+    if (
+        not steps
+        or not states
+        or not any(s.fold_type == "cp_collapse" for s in steps)
+        or any(s.fold_type == "precrease" for s in steps)
+        or not _is_flat_guide_state(topo, states[0])
+        or not orig_step.crease_segments
+    ):
+        return
+    segs = orig_step.crease_segments
+    orth_segs = tuple(s for s in segs if abs(s[0][0] - s[1][0]) < 1e-6 or abs(s[0][1] - s[1][1]) < 1e-6)
+    diag_segs = tuple(s for s in segs if abs(s[0][0] - s[1][0]) >= 1e-6 and abs(s[0][1] - s[1][1]) >= 1e-6)
+    pre_steps: List[FoldStep] = []
+    pre_states: List[List[TriangleState]] = []
+    flat0 = list(states[0])
+    if orth_segs and diag_segs:
+        pre_steps.append(
+            FoldStep(
+                step_index=0,
+                kind="MULTI",
+                param=0,
+                move_sign=1,
+                valley=True,
+                is_subset=False,
+                moved_tri_ids=(),
+                description="Pre-crease and unfold the horizontal & vertical lines (red = mountain, blue = valley).",
+                fold_type="precrease",
+                crease_segments=orth_segs,
+            )
+        )
+        pre_states.append(list(flat0))
+        pre_steps.append(
+            FoldStep(
+                step_index=0,
+                kind="MULTI",
+                param=0,
+                move_sign=1,
+                valley=True,
+                is_subset=False,
+                moved_tri_ids=(),
+                description="Pre-crease and unfold the 45° diagonal miter lines connecting the vertices.",
+                fold_type="precrease",
+                crease_segments=diag_segs,
+            )
+        )
+        pre_states.append(list(flat0))
+    else:
+        pre_steps.append(
+            FoldStep(
+                step_index=0,
+                kind="MULTI",
+                param=0,
+                move_sign=1,
+                valley=True,
+                is_subset=False,
+                moved_tri_ids=(),
+                description="Pre-crease and unfold all marked crease lines (red = mountain, blue = valley).",
+                fold_type="precrease",
+                crease_segments=segs,
+            )
+        )
+        pre_states.append(list(flat0))
+    steps[0:0] = pre_steps
+    states[0:0] = pre_states
+
+
 def _reduce_residual_cp_collapses(
     topo: SheetTopology,
     design: PuzzleDesign,
@@ -3248,6 +3785,33 @@ def _reduce_residual_cp_collapses(
                             break
                         cp_idx += res_cps[0]
                         changed = True
+
+            # 2b. Peel elementary / weave_tuck heads or tails discovered via exact
+            #     monotone Kawasaki+Maekawa sub-CP search (before small corner peels
+            #     that can hide larger multi-step tail decompositions).
+            if (
+                steps[cp_idx].fold_type == "cp_collapse"
+                and not followed_by_lock
+                and not all(ts.z == 0 for ts in states[cp_idx])
+            ):
+                peeled_sub, cp_idx = _peel_monotone_sub_cp_steps(
+                    topo, design, steps, states, anchor_tri, cp_idx
+                )
+                if peeled_sub:
+                    changed = True
+                    if steps[cp_idx].fold_type != "cp_collapse":
+                        break
+
+            # 2c. Peel zero-new-reversal elementary prefixes (e.g., corner folds or
+            #     multi-layer strip prefixes whose triangles move again later).
+            if steps[cp_idx].fold_type == "cp_collapse":
+                peeled_zr, cp_idx = _peel_cp_collapse_zero_rev_prefixes(
+                    topo, design, steps, states, anchor_tri, cp_idx, followed_by_lock
+                )
+                if peeled_zr:
+                    changed = True
+                    if steps[cp_idx].fold_type != "cp_collapse":
+                        break
 
             # 3. Retry residual swivel pleat split if suffix/prefix peeling exposed one.
             if (
@@ -3475,6 +4039,7 @@ def _decompose_cp_step(
     _reduce_residual_cp_collapses(
         topo, design, steps, states, anchor_tri, is_cyclic, step_tw, step_th
     )
+    _prepend_flat_precreases_if_needed(topo, orig_step, steps, states)
 
     # Option B1: When a trailing 180-degree turn_over immediately follows a
     # multi-layer cp_collapse whose moving triangles fold predominantly underneath
