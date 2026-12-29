@@ -56,6 +56,11 @@ WASM_FONT_FILES: Tuple[str, ...] = (
     "fonts/LICENSE.txt",
 )
 
+WASM_RUST_FILES: Tuple[str, ...] = (
+    "fp_wasm.js",
+    "fp_wasm_bg.wasm",
+)
+
 BUILTIN_SAMPLES = [
     {
         "id": "red_panda",
@@ -250,8 +255,9 @@ def serialize_design_with_guide(
 def build_wasm_manifest(
     pyodide_index_url: Optional[str] = None,
     asset_base: str = "wasm/pkg",
+    rust_wasm_base: str = "wasm/rust",
 ) -> Dict[str, Any]:
-    """Return the manifest consumed by ``wasm_worker.js`` to mount the Python package."""
+    """Return the manifest consumed by ``wasm_worker.js`` and ``app.js``."""
     resolved_url = (
         pyodide_index_url
         or os.environ.get("FOLDING_PUZZLE_PYODIDE_URL")
@@ -259,8 +265,15 @@ def build_wasm_manifest(
     )
     if not resolved_url.endswith("/"):
         resolved_url = f"{resolved_url}/"
+    rust_base = rust_wasm_base.rstrip("/")
     files = [*WASM_PYTHON_FILES, *WASM_FONT_FILES]
     return {
+        "runtime": "rust",
+        "rust_wasm": {
+            "base": rust_base,
+            "js": f"{rust_base}/fp_wasm.js",
+            "wasm": f"{rust_base}/fp_wasm_bg.wasm",
+        },
         "pyodide_index_url": resolved_url,
         "packages": ["pillow"],
         "package_name": "folding_puzzle",

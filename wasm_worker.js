@@ -1,13 +1,9 @@
-/* Classic Web Worker running FoldingPuzzle via Pyodide WebAssembly. */
+/* Classic Web Worker running FoldingPuzzle via native Rust WebAssembly (fp-wasm). */
 
-let pyodide = null;
-let wasmBridge = null;
-let bridgeGenerateJson = null;
-let bridgeExportPdf = null;
-let bridgeExportPng = null;
-let loadedPyodideUrl = null;
+let wasmReady = false;
 let initPromise = null;
 let workerBaseUrl = "";
+let loadedManifest = null;
 
 function isResolvableBaseUrl(url) {
   const s = String(url || "").trim();
@@ -44,132 +40,34 @@ function resolveWorkerUrl(relOrAbs, overrideBase) {
   return raw;
 }
 
-const PINNED_PYODIDE_ORIGIN_PATH = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/";
-
-function normalizePyodideUrl(url) {
-  const s = String(url || "").trim();
-  if (!s) return "";
-  return s.endsWith("/") ? s : s + "/";
-}
-
-function originAndDirPath(urlObj) {
-  const path = urlObj.pathname.endsWith("/") ? urlObj.pathname : urlObj.pathname + "/";
-  return urlObj.origin + path;
-}
-
-function validateWorkerPyodideUrl(rawOverrideUrl, manifestPyodideUrl, baseUrl) {
-  const hasOverride = Boolean(String(rawOverrideUrl || "").trim());
-  const rawCandidate = hasOverride ? rawOverrideUrl : manifestPyodideUrl;
-  const normalized = normalizePyodideUrl(rawCandidate);
-  if (!normalized) {
-    const err = new Error("Missing Pyodide runtime URL in manifest.");
-    err.fallbackEligible = false;
-    throw err;
-  }
-  if (/^\/\//.test(normalized) || /^(?:about|blob|data|javascript|file|ftp|ws|wss):/i.test(normalized)) {
-    const err = new Error(`Blocked unsafe Pyodide URL: ${rawCandidate}`);
-    err.fallbackEligible = false;
-    throw err;
-  }
-
-  const resolved = normalizePyodideUrl(resolveWorkerUrl(normalized, baseUrl));
-  let parsed;
-  try {
-    parsed = new URL(resolved);
-  } catch (_) {
-    const err = new Error(`Invalid Pyodide URL: ${rawCandidate}`);
-    err.fallbackEligible = false;
-    throw err;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    const err = new Error(`Unsupported Pyodide URL scheme '${parsed.protocol}'`);
-    err.fallbackEligible = false;
-    throw err;
-  }
-  if (!hasOverride) {
-    return resolved;
-  }
-
-  const candidateKey = originAndDirPath(parsed);
-  let baseOrigin = "null";
-  try {
-    const baseRef = isResolvableBaseUrl(baseUrl)
-      ? baseUrl
-      : (typeof self !== "undefined" && self.location ? self.location.href : "");
-    if (isResolvableBaseUrl(baseRef)) {
-      baseOrigin = new URL(baseRef).origin;
-    }
-  } catch (_) {
-    baseOrigin = "null";
-  }
-
-  let manifestKey = "";
-  const resolvedManifestIdx = normalizePyodideUrl(resolveWorkerUrl(manifestPyodideUrl, baseUrl));
-  if (resolvedManifestIdx) {
-    try {
-      manifestKey = originAndDirPath(new URL(resolvedManifestIdx));
-    } catch (_) {
-      manifestKey = "";
-    }
-  }
-
-  const sameOrigin = baseOrigin !== "null" && parsed.origin === baseOrigin;
-  const matchesPinned = candidateKey === PINNED_PYODIDE_ORIGIN_PATH;
-  const matchesManifest = Boolean(manifestKey) && candidateKey === manifestKey;
-  if (!sameOrigin && !matchesPinned && !matchesManifest) {
-    const err = new Error(`Blocked untrusted ?pyodide= override URL: ${rawOverrideUrl}`);
-    err.fallbackEligible = false;
-    throw err;
-  }
-  return resolved;
-}
-
 function formatWorkerError(err) {
+  if (typeof err === "string") return err;
   const raw = err && err.message ? String(err.message) : String(err || "Unknown WASM error");
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length > 1) {
-    // Pyodide PythonError tracebacks end with "<ErrorClass>: <detail>"
-    const last = lines[lines.length - 1];
-    const match = last.match(/^(?:[A-Za-z_][A-Za-z0-9_]*Error|RuntimeError):\s*(.+)$/);
-    if (match && match[1]) {
-      return match[1];
-    }
-    return last;
-  }
-  return raw;
+  return raw.trim() || "Unknown WASM error";
 }
 
 function emitProgress(phase, message) {
   self.postMessage({ type: "progress", phase, message });
 }
 
-function mkdirParents(fs, filePath) {
-  const parts = filePath.split("/").filter(Boolean);
-  let cur = "";
-  for (let i = 0; i < parts.length - 1; i++) {
-    cur += "/" + parts[i];
-    if (!fs.analyzePath(cur).exists) {
-      fs.mkdir(cur);
-    }
+function getWasmBindgen() {
+  if (typeof wasm_bindgen === "function") return wasm_bindgen;
+  if (typeof self !== "undefined" && typeof self.wasm_bindgen === "function") {
+    return self.wasm_bindgen;
   }
+  return null;
 }
 
 async function ensureInitialized({
   manifestUrl,
   baseUrl,
-  pyodideUrl,
   manifest: providedManifest,
-  preloadedFiles,
 } = {}) {
   if (isResolvableBaseUrl(baseUrl)) {
     workerBaseUrl = baseUrl;
   }
-  const requestedPyodideUrl = normalizePyodideUrl(pyodideUrl);
-  if (wasmBridge && (!requestedPyodideUrl || requestedPyodideUrl === loadedPyodideUrl)) {
-    return { manifestUrl, pyodideUrl: loadedPyodideUrl };
+  if (wasmReady && getWasmBindgen()) {
+    return loadedManifest;
   }
   if (initPromise) {
     return initPromise;
@@ -178,7 +76,7 @@ async function ensureInitialized({
   initPromise = (async () => {
     let manifest = providedManifest;
     if (!manifest) {
-      emitProgress("manifest", "Fetching WebAssembly bundle manifest...");
+      emitProgress("manifest", "Fetching Rust WebAssembly manifest...");
       const resolvedManifestUrl = resolveWorkerUrl(manifestUrl || "wasm/manifest.json", baseUrl);
       const manifestResp = await fetch(resolvedManifestUrl, { cache: "no-cache" });
       if (!manifestResp.ok) {
@@ -187,81 +85,33 @@ async function ensureInitialized({
       manifest = await manifestResp.json();
     }
 
-    const indexURL = validateWorkerPyodideUrl(requestedPyodideUrl, manifest.pyodide_index_url, baseUrl);
+    const rustCfg = (manifest && manifest.rust_wasm) || {};
+    const jsRel = rustCfg.js || "wasm/rust/fp_wasm.js";
+    const wasmRel = rustCfg.wasm || "wasm/rust/fp_wasm_bg.wasm";
+    const jsUrl = resolveWorkerUrl(jsRel, baseUrl);
+    const wasmUrl = resolveWorkerUrl(wasmRel, baseUrl);
 
-    if (!pyodide || loadedPyodideUrl !== indexURL) {
-      emitProgress("runtime", "Loading Pyodide Python WebAssembly runtime...");
+    emitProgress("runtime", "Loading native Rust WebAssembly engine...");
+    if (!getWasmBindgen()) {
       try {
-        importScripts(indexURL + "pyodide.js");
+        importScripts(jsUrl);
       } catch (impErr) {
         const wErr = new Error(impErr && impErr.message ? impErr.message : String(impErr));
         wErr.fallbackEligible = true;
         throw wErr;
       }
-      if (typeof self.loadPyodide !== "function") {
-        throw new Error("Pyodide loader failed to register loadPyodide.");
-      }
-      pyodide = await self.loadPyodide({ indexURL });
-      loadedPyodideUrl = indexURL;
-
-      emitProgress("packages", "Installing Pillow imaging runtime in browser...");
-      const pkgs = Array.isArray(manifest.packages) && manifest.packages.length > 0
-        ? manifest.packages
-        : ["pillow"];
-      await pyodide.loadPackage(pkgs);
+    }
+    const api = getWasmBindgen();
+    if (!api) {
+      const wErr = new Error("Rust WASM loader failed to register wasm_bindgen.");
+      wErr.fallbackEligible = true;
+      throw wErr;
     }
 
-    emitProgress("bundle", "Mounting folding_puzzle modules & DejaVu fonts...");
-    const assetBase = String(manifest.asset_base || "wasm/pkg").replace(/\/+$/, "");
-    const pkgName = String(manifest.package_name || "folding_puzzle");
-    const pkgRoot = `/home/pyodide/pkg/${pkgName}`;
-    const files = Array.isArray(manifest.files) ? manifest.files : [];
-
-    let mountedFiles;
-    if (Array.isArray(preloadedFiles) && preloadedFiles.length > 0) {
-      mountedFiles = preloadedFiles.map(({ relPath, buffer }) => ({
-        relPath,
-        bytes: buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer),
-      }));
-    } else {
-      mountedFiles = await Promise.all(
-        files.map(async (relPath) => {
-          const assetUrl = resolveWorkerUrl(`${assetBase}/${relPath}`, baseUrl);
-          const resp = await fetch(assetUrl, { cache: "default" });
-          if (!resp.ok) {
-            throw new Error(`Failed to fetch ${relPath} (${resp.status})`);
-          }
-          const buf = await resp.arrayBuffer();
-          return { relPath, bytes: new Uint8Array(buf) };
-        })
-      );
-    }
-
-    const fs = pyodide.FS;
-    for (const { relPath, bytes } of mountedFiles) {
-      const targetPath = `${pkgRoot}/${relPath}`;
-      mkdirParents(fs, targetPath);
-      fs.writeFile(targetPath, bytes);
-    }
-
-    await pyodide.runPythonAsync(`
-import os, sys
-if "/home/pyodide/pkg" not in sys.path:
-    sys.path.insert(0, "/home/pyodide/pkg")
-os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
-`);
-
-    if (bridgeGenerateJson && typeof bridgeGenerateJson.destroy === "function") bridgeGenerateJson.destroy();
-    if (bridgeExportPdf && typeof bridgeExportPdf.destroy === "function") bridgeExportPdf.destroy();
-    if (bridgeExportPng && typeof bridgeExportPng.destroy === "function") bridgeExportPng.destroy();
-    if (wasmBridge && typeof wasmBridge.destroy === "function") wasmBridge.destroy();
-
-    wasmBridge = pyodide.pyimport(`${pkgName}.wasm_bridge`);
-    bridgeGenerateJson = wasmBridge.generate_studio_json;
-    bridgeExportPdf = wasmBridge.export_studio_pdf;
-    bridgeExportPng = wasmBridge.export_studio_png;
-
-    emitProgress("ready", "Browser WASM engine ready.");
+    await api({ module_or_path: wasmUrl });
+    wasmReady = true;
+    loadedManifest = manifest;
+    emitProgress("ready", "Rust WASM engine ready.");
     return manifest;
   })();
 
@@ -269,7 +119,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     return await initPromise;
   } catch (err) {
     initPromise = null;
-    wasmBridge = null;
+    wasmReady = false;
     throw err;
   }
 }
@@ -283,9 +133,7 @@ self.onmessage = async (event) => {
       const manifest = await ensureInitialized({
         manifestUrl: msg.manifestUrl,
         baseUrl: msg.baseUrl,
-        pyodideUrl: msg.pyodideUrl,
         manifest: msg.manifest,
-        preloadedFiles: msg.preloadedFiles,
       });
       self.postMessage({ id, type: "ready", manifest });
       return;
@@ -295,22 +143,17 @@ self.onmessage = async (event) => {
       await ensureInitialized({
         manifestUrl: msg.manifestUrl,
         baseUrl: msg.baseUrl,
-        pyodideUrl: msg.pyodideUrl,
+        manifest: msg.manifest,
       });
-      emitProgress("generating", "Solving crease constraints & rendering sheets in browser...");
+      emitProgress("generating", "Solving crease constraints & rendering sheets in Rust WASM...");
       const u8 = msg.imageBytes instanceof Uint8Array
         ? msg.imageBytes
         : new Uint8Array(msg.imageBytes);
-      let pyBytes = null;
-      let jsonStr = null;
-      try {
-        pyBytes = pyodide.toPy(u8);
-        jsonStr = bridgeGenerateJson(pyBytes, JSON.stringify(msg.params || {}));
-      } finally {
-        if (pyBytes && typeof pyBytes.destroy === "function") {
-          pyBytes.destroy();
-        }
-      }
+      const api = getWasmBindgen();
+      const jsonStr = api.generate_studio_json(
+        u8,
+        JSON.stringify(msg.params || {})
+      );
       const payload = JSON.parse(jsonStr);
       self.postMessage({ id, type: "result", payload });
       return;
@@ -318,47 +161,29 @@ self.onmessage = async (event) => {
 
     if (type === "export_pdf") {
       await ensureInitialized();
-      emitProgress("exporting", "Rendering 300 DPI print PDF bundle in browser...");
-      let resProxy = null;
-      try {
-        resProxy = bridgeExportPdf(msg.jobId);
-        const raw = resProxy && typeof resProxy.toJs === "function"
-          ? resProxy.toJs({ create_pyproxies: false })
-          : resProxy;
-        const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-        const buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
-        self.postMessage(
-          { id, type: "export_result", buffer: buf, mimeType: "application/pdf" },
-          [buf]
-        );
-      } finally {
-        if (resProxy && typeof resProxy.destroy === "function") {
-          resProxy.destroy();
-        }
-      }
+      emitProgress("exporting", "Rendering 300 DPI print PDF bundle in Rust WASM...");
+      const api = getWasmBindgen();
+      const raw = api.export_studio_pdf(msg.jobId);
+      const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      const buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      self.postMessage(
+        { id, type: "export_result", buffer: buf, mimeType: "application/pdf" },
+        [buf]
+      );
       return;
     }
 
     if (type === "export_png") {
       await ensureInitialized();
-      emitProgress("exporting", `Rendering 300 DPI ${msg.assetName} PNG in browser...`);
-      let resProxy = null;
-      try {
-        resProxy = bridgeExportPng(msg.jobId, msg.assetName);
-        const raw = resProxy && typeof resProxy.toJs === "function"
-          ? resProxy.toJs({ create_pyproxies: false })
-          : resProxy;
-        const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-        const buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
-        self.postMessage(
-          { id, type: "export_result", buffer: buf, mimeType: "image/png" },
-          [buf]
-        );
-      } finally {
-        if (resProxy && typeof resProxy.destroy === "function") {
-          resProxy.destroy();
-        }
-      }
+      emitProgress("exporting", `Rendering 300 DPI ${msg.assetName} PNG in Rust WASM...`);
+      const api = getWasmBindgen();
+      const raw = api.export_studio_png(msg.jobId, msg.assetName);
+      const u8 = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+      const buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      self.postMessage(
+        { id, type: "export_result", buffer: buf, mimeType: "image/png" },
+        [buf]
+      );
       return;
     }
 

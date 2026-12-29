@@ -1,4 +1,10 @@
 {
+  "runtime": "rust",
+  "rust_wasm": {
+    "base": "wasm/rust",
+    "js": "wasm/rust/fp_wasm.js",
+    "wasm": "wasm/rust/fp_wasm_bg.wasm"
+  },
   "pyodide_index_url": "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/",
   "packages": [
     "pillow"
