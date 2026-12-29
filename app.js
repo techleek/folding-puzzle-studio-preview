@@ -9846,6 +9846,64 @@
       && !splitTip
     );
 
+    const irPocketTris = new Set();
+    const irPinnedPts = [];
+    let irMaxDPin = 0.0;
+    if (irPocketTuck && aboveDirect.size > 0) {
+      const adPos = new Set();
+      aboveDirect.forEach((tid) => {
+        if (liftedPocketSet.has(tid)) {
+          const p4 = preState[tid].pos_4x;
+          adPos.add(`${p4[0]},${p4[1]}`);
+        }
+      });
+      if (adPos.size > 0) {
+        liftedPocketSet.forEach((tid) => {
+          const p4 = preState[tid].pos_4x;
+          if (adPos.has(`${p4[0]},${p4[1]}`)) irPocketTris.add(tid);
+        });
+        const pocketVertsByZ = new Map();
+        irPocketTris.forEach((tid) => {
+          const z = zPreFn(preState[tid]);
+          let vset = pocketVertsByZ.get(z);
+          if (!vset) {
+            vset = new Set();
+            pocketVertsByZ.set(z, vset);
+          }
+          const vs = preState[tid].verts_2x;
+          for (let k = 0; k < 3; k++) vset.add(`${vs[k][0]},${vs[k][1]}`);
+        });
+        const pinnedV2x = new Map();
+        for (let i = 0; i < preState.length; i++) {
+          const ts = preState[i];
+          const tid = ts.tri_id;
+          if (movingSet.has(tid) || irPocketTris.has(tid)) continue;
+          const pv = pocketVertsByZ.get(zPreFn(ts));
+          if (!pv) continue;
+          const vs = ts.verts_2x;
+          for (let k = 0; k < 3; k++) {
+            const vk = `${vs[k][0]},${vs[k][1]}`;
+            if (pv.has(vk) && !pinnedV2x.has(vk)) pinnedV2x.set(vk, vs[k]);
+          }
+        }
+        if (pinnedV2x.size > 0) {
+          pinnedV2x.forEach((v) => irPinnedPts.push([gxFn(v[0]), gyFn(v[1])]));
+          irPocketTris.forEach((tid) => {
+            const vs = preState[tid].verts_2x;
+            for (let k = 0; k < 3; k++) {
+              const px = gxFn(vs[k][0]), py = gyFn(vs[k][1]);
+              let dp = Infinity;
+              for (let j = 0; j < irPinnedPts.length; j++) {
+                const d = Math.hypot(px - irPinnedPts[j][0], py - irPinnedPts[j][1]);
+                if (d < dp) dp = d;
+              }
+              if (dp > irMaxDPin) irMaxDPin = dp;
+            }
+          });
+        }
+      }
+    }
+
     const innerPocketMov = new Set();
     if (!lockingPacket && !splitTip && swingsUp && liftedPocketSet.size > 0 && liftedAnchorEdge !== null && hinge !== null) {
       const liftedPreZs = new Set();
@@ -9961,7 +10019,7 @@
         const peelCurve = t <= 0.5
           ? 0.0
           : (t <= 0.58 ? smoothRamp(t, 0.50, 0.58) : (1.0 - smoothRamp(t, 0.74, 0.94)));
-        peelAmp = 0.30 * peelCurve;
+        peelAmp = 0.24 * peelCurve;
       } else if (hingeStackClear) {
         const peelCurve = t <= 0.5 ? Math.pow(sinT, 0.7) : (1.0 - smoothRamp(t, 0.78, 0.96));
         peelAmp = (step.fold_type === "weave_tuck" ? 1.15 : 0.95) * peelCurve;
@@ -9977,7 +10035,7 @@
 
     const pocketHingeClear = Boolean(hingeStackClear && swingsUp && liftedPocketSet.size > 0);
 
-    const evalLiftedPt = (px, py, zpVal, zqVal) => {
+    const evalLiftedPt = (px, py, zpVal, zqVal, tid = -1) => {
       const [ha, hb] = hinge;
       let z3 = restZ(zpVal, zqVal);
       if (splitTip) {
@@ -10019,6 +10077,16 @@
             mouthBias = Math.max(0.35, 1.0 - 0.55 * (Math.abs(sdistH) / peelMaxDist));
           }
           z3 += peelAmp * Math.min(1.2, dAnchor / 1.4) * mouthBias;
+        } else if (irPocketTuck && irPocketTris.size > 0 && irPinnedPts.length > 0 && irMaxDPin > 1e-6) {
+          if (irPocketTris.has(tid)) {
+            let dPin = Infinity;
+            for (let j = 0; j < irPinnedPts.length; j++) {
+              const dp = Math.hypot(px - irPinnedPts[j][0], py - irPinnedPts[j][1]);
+              if (dp < dPin) dPin = dp;
+            }
+            const uPin = Math.min(1.0, dPin / irMaxDPin);
+            z3 += peelAmp * uPin;
+          }
         } else if (localLiftPts.length > 0) {
           let dMin = Infinity;
           for (let j = 0; j < localLiftPts.length; j++) {
@@ -10062,9 +10130,9 @@
         const vs = tsS.verts_2x;
         let p0, p1, p2;
         if (liftedPocketSet.has(sTid) && peelAmp > 0.0) {
-          p0 = evalLiftedPt(gxFn(vs[0][0]), gyFn(vs[0][1]), szp, szq);
-          p1 = evalLiftedPt(gxFn(vs[1][0]), gyFn(vs[1][1]), szp, szq);
-          p2 = evalLiftedPt(gxFn(vs[2][0]), gyFn(vs[2][1]), szp, szq);
+          p0 = evalLiftedPt(gxFn(vs[0][0]), gyFn(vs[0][1]), szp, szq, sTid);
+          p1 = evalLiftedPt(gxFn(vs[1][0]), gyFn(vs[1][1]), szp, szq, sTid);
+          p2 = evalLiftedPt(gxFn(vs[2][0]), gyFn(vs[2][1]), szp, szq, sTid);
         } else {
           const zbS = restZ(szp, szq);
           p0 = [gxFn(vs[0][0]), gyFn(vs[0][1]), zbS];
@@ -10087,8 +10155,20 @@
         const mZpost = zPostFn(postState[mTid]);
         const baseMovZ = restZMov(hPre[mTid], hPost[mTid]);
         const vs = preState[mTid].verts_2x;
-        for (let k = 0; k < 3; k++) {
-          const px = gxFn(vs[k][0]), py = gyFn(vs[k][1]);
+        const vPts = [
+          [gxFn(vs[0][0]), gyFn(vs[0][1])],
+          [gxFn(vs[1][0]), gyFn(vs[1][1])],
+          [gxFn(vs[2][0]), gyFn(vs[2][1])],
+        ];
+        if (irPocketTuck) {
+          vPts.push(
+            [0.5 * (vPts[0][0] + vPts[1][0]), 0.5 * (vPts[0][1] + vPts[1][1])],
+            [0.5 * (vPts[1][0] + vPts[2][0]), 0.5 * (vPts[1][1] + vPts[2][1])],
+            [0.5 * (vPts[2][0] + vPts[0][0]), 0.5 * (vPts[2][1] + vPts[0][1])],
+          );
+        }
+        for (let k = 0; k < vPts.length; k++) {
+          const px = vPts[k][0], py = vPts[k][1];
           const [fx, fy, sd, nx, ny] = projectPtToLine2D(px, py, haL, hbL);
           const vArch = Math.abs(sd) * sinThH * archZScale;
           if (vArch <= 1e-6) continue;
@@ -10172,9 +10252,9 @@
         if (liftedPocketSet.has(sTid) && peelAmp > 0.0) {
           const vs = preState[i].verts_2x;
           statCZ[sTid] = (
-            evalLiftedPt(gxFn(vs[0][0]), gyFn(vs[0][1]), szp, szq)[2] +
-            evalLiftedPt(gxFn(vs[1][0]), gyFn(vs[1][1]), szp, szq)[2] +
-            evalLiftedPt(gxFn(vs[2][0]), gyFn(vs[2][1]), szp, szq)[2]
+            evalLiftedPt(gxFn(vs[0][0]), gyFn(vs[0][1]), szp, szq, sTid)[2] +
+            evalLiftedPt(gxFn(vs[1][0]), gyFn(vs[1][1]), szp, szq, sTid)[2] +
+            evalLiftedPt(gxFn(vs[2][0]), gyFn(vs[2][1]), szp, szq, sTid)[2]
           ) / 3.0;
         } else {
           statCZ[sTid] = restZ(szp, szq);
@@ -10512,7 +10592,7 @@
           const zBase = restZ(zp, zq);
           for (let k = 0; k < 3; k++) {
             const [px, py] = vPreG[k];
-            verts3d.push((isLifted && peelAmp > 0.0) ? evalLiftedPt(px, py, zp, zq) : [px, py, zBase]);
+            verts3d.push((isLifted && peelAmp > 0.0) ? evalLiftedPt(px, py, zp, zq, tid) : [px, py, zBase]);
           }
           if (isFlat) {
             drawPass = 1;

@@ -8850,6 +8850,41 @@ def build_step_3d_scene(
         and not split_tip
     )
 
+    # Restrict inside_reverse roof opening strictly to the tucked corner footprint
+    # (`above_direct` and any lifted layers stacked directly on those cells), pinned
+    # to dz=0 along every interior boundary vertex shared with the rest of the sheet.
+    ir_pocket_tris: Set[int] = set()
+    ir_pinned_pts: List[Vec2] = []
+    ir_max_d_pin = 0.0
+    if ir_pocket_tuck and above_direct:
+        ad_pos = {pre_state[tid].pos_4x for tid in above_direct if tid in lifted_pocket_set}
+        if ad_pos:
+            ir_pocket_tris = {
+                tid for tid in lifted_pocket_set
+                if pre_state[tid].pos_4x in ad_pos
+            }
+            pocket_verts_by_z: Dict[int, Set[Tuple[int, int]]] = defaultdict(set)
+            for tid in ir_pocket_tris:
+                pocket_verts_by_z[_z_pre(pre_state[tid])].update(pre_state[tid].verts_2x)
+            pinned_v2x: Set[Tuple[int, int]] = set()
+            for ts in pre_state:
+                tid = ts.tri_id
+                if tid in moving_set or tid in ir_pocket_tris:
+                    continue
+                pv = pocket_verts_by_z.get(_z_pre(ts))
+                if pv:
+                    for v2x in ts.verts_2x:
+                        if v2x in pv:
+                            pinned_v2x.add(v2x)
+            if pinned_v2x:
+                ir_pinned_pts = [(_gx(vx), _gy(vy)) for vx, vy in sorted(pinned_v2x)]
+                for tid in ir_pocket_tris:
+                    for vx, vy in pre_state[tid].verts_2x:
+                        px_, py_ = _gx(vx), _gy(vy)
+                        dp = min(math.hypot(px_ - bx, py_ - by) for bx, by in ir_pinned_pts)
+                        if dp > ir_max_d_pin:
+                            ir_max_d_pin = dp
+
     # A boundary packet starts outside the stack. Bring it to insertion
     # height before it crosses the hinge, not after it overlaps the base.
     s_late = (_smooth_ramp(t, 0, _LOCKING_SWING_END / 2) if locking_packet
@@ -8863,7 +8898,7 @@ def build_step_3d_scene(
                 peel_curve = _smooth_ramp(t, 0.50, 0.58)
             else:
                 peel_curve = 1.0 - _smooth_ramp(t, 0.74, 0.94)
-            scale = 0.30
+            scale = 0.24
         else:
             peel_curve = sin_t ** 0.7 if t <= 0.5 else 1.0 - s_late
             scale = 1.15 if step.fold_type == "weave_tuck" else 0.95
@@ -8989,7 +9024,7 @@ def build_step_3d_scene(
 
     pocket_hinge_clear = hinge_stack_clear and bool(lifted_pocket_set)
 
-    def _eval_lifted_pt(px: float, py: float, zp_val: int, zq_val: int) -> Vec3:
+    def _eval_lifted_pt(px: float, py: float, zp_val: int, zq_val: int, tid: int = -1) -> Vec3:
         assert hinge is not None
         ha, hb = hinge
         z3 = _rest_z(zp_val, zq_val)
@@ -9026,6 +9061,11 @@ def build_step_3d_scene(
                 else:
                     mouth_bias = max(0.35, 1.0 - 0.55 * (abs(sdist_h) / peel_max_dist))
                 z3 += peel_amp * min(1.2, d_anchor / 1.4) * mouth_bias
+            elif ir_pocket_tuck and ir_pocket_tris and ir_pinned_pts and ir_max_d_pin > 1e-6:
+                if tid in ir_pocket_tris:
+                    d_pin = min(math.hypot(px - bx, py - by) for bx, by in ir_pinned_pts)
+                    u_pin = min(1.0, d_pin / ir_max_d_pin)
+                    z3 += peel_amp * u_pin
             elif local_lift_pts:
                 d_min = min(math.hypot(px - lx, py - ly) for lx, ly in local_lift_pts)
                 u = max(0.0, 1.0 - d_min / local_lift_radius)
@@ -9060,7 +9100,7 @@ def build_step_3d_scene(
                 continue
             szp, szq = h_pre[s_tid], h_post[s_tid]
             if s_tid in lifted_pocket_set and peel_amp > 0.0:
-                pts_r = tuple(_eval_lifted_pt(_gx(vx), _gy(vy), szp, szq) for vx, vy in ts_s.verts_2x)
+                pts_r = tuple(_eval_lifted_pt(_gx(vx), _gy(vy), szp, szq, s_tid) for vx, vy in ts_s.verts_2x)
             else:
                 zb_s = _rest_z(szp, szq)
                 pts_r = tuple((_gx(vx), _gy(vy), zb_s) for vx, vy in ts_s.verts_2x)
@@ -9082,8 +9122,14 @@ def build_step_3d_scene(
             m_post = post_state[m_tid]
             m_zpost = _z_post(m_post)
             base_mov_z = _rest_z_mov(h_pre[m_tid], h_post[m_tid])
-            for vx, vy in pre_state[m_tid].verts_2x:
-                px, py = _gx(vx), _gy(vy)
+            v_pts = [(_gx(vx), _gy(vy)) for vx, vy in pre_state[m_tid].verts_2x]
+            if ir_pocket_tuck:
+                v_pts.extend([
+                    (0.5 * (v_pts[0][0] + v_pts[1][0]), 0.5 * (v_pts[0][1] + v_pts[1][1])),
+                    (0.5 * (v_pts[1][0] + v_pts[2][0]), 0.5 * (v_pts[1][1] + v_pts[2][1])),
+                    (0.5 * (v_pts[2][0] + v_pts[0][0]), 0.5 * (v_pts[2][1] + v_pts[0][1])),
+                ])
+            for px, py in v_pts:
                 fx, fy, sd, nx, ny = _project_point_to_line(px, py, ha_l, hb_l)
                 v_arch = abs(sd) * sin_th * arch_z_scale
                 if v_arch <= 1e-6:
@@ -9170,7 +9216,7 @@ def build_step_3d_scene(
                 continue
             szp, szq = h_pre[s_tid], h_post[s_tid]
             if s_tid in lifted_pocket_set and peel_amp > 0.0:
-                stat_c_z[s_tid] = sum(_eval_lifted_pt(_gx(vx), _gy(vy), szp, szq)[2] for vx, vy in ts_s.verts_2x) / 3.0
+                stat_c_z[s_tid] = sum(_eval_lifted_pt(_gx(vx), _gy(vy), szp, szq, s_tid)[2] for vx, vy in ts_s.verts_2x) / 3.0
             else:
                 stat_c_z[s_tid] = _rest_z(szp, szq)
         raw_alpha = 1.0
@@ -9542,7 +9588,7 @@ def build_step_3d_scene(
                 z_base = _rest_z(zp, zq)
                 for px, py in v_pre_g:
                     if is_lifted and peel_amp > 0.0:
-                        verts_3d_list.append(_eval_lifted_pt(px, py, zp, zq))
+                        verts_3d_list.append(_eval_lifted_pt(px, py, zp, zq, tid))
                     else:
                         verts_3d_list.append((px, py, z_base))
                 if is_flat:
