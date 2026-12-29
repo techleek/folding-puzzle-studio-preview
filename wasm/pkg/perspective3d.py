@@ -2138,7 +2138,7 @@ def _build_cp_pose_chain_solution(
     gh = design.grid_h
     sub = max(1, design.subgrid)
     moving_tup = tuple(moving_ids)
-    use_connected_xpbd = isinstance(cp_tmpl, str) and cp_tmpl.startswith("asym_coupled_")
+    use_connected_xpbd = True
     cache_key = (
         gw,
         gh,
@@ -2365,7 +2365,7 @@ def _build_cp_pose_chain_solution(
         exp_xpbd: List[Optional[Dict[str, Any]]] = []
         orig_n_stages = len(is_compat)
         xpbd_whole: Optional[Dict[str, Any]] = None
-        if use_connected_xpbd and not all(is_compat):
+        if use_connected_xpbd:
             xpbd_whole = _solve_connected_sheet_xpbd(
                 topo_obj.init_verts_2x,
                 topo_edges_sorted,
@@ -2381,7 +2381,7 @@ def _build_cp_pose_chain_solution(
             exp_xpbd.append(xpbd_whole)
         else:
             first_mov_orig = [orig_n_stages] * n_tris
-            if use_connected_xpbd and not all(is_compat):
+            if use_connected_xpbd:
                 for i in range(n_tris):
                     for st_k in range(orig_n_stages):
                         if any(
@@ -2394,7 +2394,7 @@ def _build_cp_pose_chain_solution(
                 compat = is_compat[st]
                 v_a = pose_tri_v[st]
                 v_b = pose_tri_v[st + 1]
-                if use_connected_xpbd and not all(is_compat):
+                if use_connected_xpbd:
                     z_a_st = [float(z_pre[i]) if first_mov_orig[i] >= st else float(z_post[i]) for i in range(n_tris)]
                     z_b_st = [float(z_post[i]) for i in range(n_tris)]
                     xpbd_st_sol = _solve_connected_sheet_xpbd(
@@ -3551,7 +3551,7 @@ def _eval_cp_pose_chain_3d(
             )
             for i in range(len(kf0))
         ]
-        w_a = 1.0 - _smooth_ramp(u, 0.0, 0.06)
+        w_a = 1.0 - _smooth_ramp(u, 0.04, 0.12)
         w_b = _smooth_ramp(u, 0.92, 1.0)
         xpbd_flat_ends = w_a >= 0.999999 or w_b >= 0.999999
         u_z = u * u * (3.0 - 2.0 * u)
@@ -3559,7 +3559,7 @@ def _eval_cp_pose_chain_3d(
         for tid in range(num_tris):
             zb_lin = (1.0 - u_z) * zp_a[tid] + u_z * zp_b[tid]
             if not xpbd_is_stat[tid] and sh_z > 1e-6:
-                zb_lin += (0.35 if (z_post[tid] & 1) else -0.35) * ls_mono * sh_z
+                zb_lin += ((z_post[tid] - 0.5 * max_z) * 0.12) * ls_mono * sh_z
             sv_t = tri_svs_x[tid]
             va_t = va_x[tid]
             vb_t = vb_x[tid]

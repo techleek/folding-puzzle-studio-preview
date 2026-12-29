@@ -276,9 +276,23 @@
       },
       sortSceneTrisJS(scene, cam) {
         const api = _ensureNodeRustWasm();
-        const W = Math.max(16, Math.round((cam && cam.cx ? cam.cx * 2 : 520)));
-        const H = Math.max(16, Math.round((cam && cam.cy ? cam.cy * 2 : 420)));
-        const res = JSON.parse(api.fit_and_sort_active_3d_scene_js_json(W, H, NaN, NaN));
+        let res;
+        if (cam && cam.pos && typeof api.sort_active_3d_scene_with_cam_js_json === "function") {
+          res = JSON.parse(api.sort_active_3d_scene_with_cam_js_json(JSON.stringify({
+            pos: cam.pos,
+            target: cam.target,
+            right: cam.right,
+            up: cam.up,
+            fwd: cam.fwd,
+            focal: cam.focal,
+            cx: cam.cx,
+            cy: cam.cy,
+          })));
+        } else {
+          const W = Math.max(16, Math.round((cam && cam.cx ? cam.cx * 2 : 520)));
+          const H = Math.max(16, Math.round((cam && cam.cy ? cam.cy * 2 : 420)));
+          res = JSON.parse(api.fit_and_sort_active_3d_scene_js_json(W, H, NaN, NaN));
+        }
         const byId = new Map((scene.tris || []).map((t) => [t.tri_id, t]));
         return res.sortedTriIds
           .map((tid) => byId.get(tid))
