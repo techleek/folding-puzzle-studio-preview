@@ -1587,6 +1587,7 @@ def _solve_connected_sheet_xpbd(
     z_a: Sequence[float],
     z_b: Sequence[float],
     n_steps: int = 44,
+    allow_relaxed: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Solve a 100%-connected (0.000 seam tear) 3D origami folding trajectory via
     reverse-unfolding XPBD (`post -> pre`, played forward) on physical sheet vertices."""
@@ -1794,7 +1795,14 @@ def _solve_connected_sheet_xpbd(
     two_pi = 2.0 * pi
     max_ang = 0.992 * pi
 
-    def _run_reverse(stagger: float, ns_run: int, c_mode: str) -> Tuple[Optional[List[List[List[float]]]], str]:
+    def _run_reverse(
+        stagger: float,
+        ns_run: int,
+        c_mode: str,
+        strain_lim: float = 0.14,
+        pose_lim: float = 0.05,
+        edge_iters: int = 5,
+    ) -> Tuple[Optional[List[List[List[float]]]], str]:
         _sqrt = math.sqrt
         _atan2 = math.atan2
         pos: List[List[float]] = [
@@ -1832,8 +1840,10 @@ def _solve_connected_sheet_xpbd(
             prev_ang.append(pol * max_ang if pol != 0 else 0.0)
 
         edges_b = [(pos[a_i], pos[b_i], l0, wa, wb, scale_c) for a_i, b_i, l0, wa, wb, scale_c in active_edges]
+        lo_s = 1.0 - strain_lim
+        hi_s = 1.0 + strain_lim
         edges_chk = [
-            (pos[a_i], pos[b_i], a_i, b_i, (0.86 * l0) * (0.86 * l0), (1.14 * l0) * (1.14 * l0))
+            (pos[a_i], pos[b_i], a_i, b_i, (lo_s * l0) * (lo_s * l0), (hi_s * l0) * (hi_s * l0))
             for a_i, b_i, l0, _, _, _ in active_edges
             if l0 > 1e-6
         ]
@@ -1990,7 +2000,7 @@ def _solve_connected_sheet_xpbd(
                     for p_v in cneg_b:
                         if p_v[2] > 0.0 and sx0_e <= p_v[0] <= sx1_e and sy0_e <= p_v[1] <= sy1_e:
                             p_v[2] = 0.0
-                for _ in range(5):
+                for _ in range(edge_iters):
                     for pa, pb, l0, wa, wb, scale_c in edges_b:
                         dx = pb[0] - pa[0]
                         dy = pb[1] - pa[1]
@@ -2048,7 +2058,7 @@ def _solve_connected_sheet_xpbd(
         for i in range(n_v):
             dx = kfs[0][i][0] - vp_list[i][0]
             dy = kfs[0][i][1] - vp_list[i][1]
-            if _sqrt(dx * dx + dy * dy) > 0.05:
+            if _sqrt(dx * dx + dy * dy) > pose_lim:
                 return None, "pose"
         return kfs, "ok"
 
@@ -2090,6 +2100,19 @@ def _solve_connected_sheet_xpbd(
             kfs, _ = _run_reverse(stg_v, 64, cm_v)
             if kfs is not None:
                 used_ns = 64
+                break
+    if kfs is None and allow_relaxed:
+        # Tier-2 fallback: slightly wider transient strain budget + tighter edge projection
+        # so complex multi-stage collapses stay 100% connected instead of shattering into
+        # detached BRIDGE slabs.
+        tier2: List[Tuple[float, int, str]] = []
+        if clamp_pos or clamp_neg:
+            tier2.append((0.0, 64, "xy_maj"))
+        tier2.extend([(0.0, 64, "none"), (0.20, 64, "none"), (0.0, 88, "none")])
+        for stg_v, ns_v, cm_v in tier2:
+            kfs, _ = _run_reverse(stg_v, ns_v, cm_v, strain_lim=0.22, pose_lim=0.06, edge_iters=8)
+            if kfs is not None:
+                used_ns = ns_v
                 break
     if kfs is None:
         return None
@@ -2404,6 +2427,7 @@ def _build_cp_pose_chain_solution(
                         v_b,
                         z_a_st,
                         z_b_st,
+                        allow_relaxed=not compat,
                     )
                     if xpbd_st_sol is not None:
                         exp_poses.append(v_b)
@@ -8500,6 +8524,8 @@ def build_step_3d_scene(
     # Keep stacked paper sheets tight & realistic; only the lifted pocket flap opens dramatically!
     hinged_layer_step = min(_LAYER_STEP_HINGED, max(0.020, 0.36 / float(max_z_all)))
     layer_step = hinged_layer_step if is_hinged_fold else (0.032 + (0.14 * sin_t) / max(1.0, min(max_z_all, 4.0)))
+    if step.fold_type == "sink" and max_z_all > 4:
+        layer_step = min(layer_step, max(0.014, 0.36 / float(max_z_all)))
     base_hover = _BASE_HOVER
 
     if step.fold_type in ("precrease", "turn_over", "rotate"):
@@ -8976,15 +9002,24 @@ def build_step_3d_scene(
     swing = t
     s_late_mov = s_late
     h_post_eff: Mapping[int, float] = h_post
+    lock_max_d_hinge = 0.0
     if split_tip:
         # Only the triangular cover over the tucked half opens.
         lifted_pocket_set = above_direct
         peel_amp = arch_z_scale * sin_t
     elif locking_packet:
-        # Lift the receiving layers together above the packet's entire arc.
-        # A local corner peel would leave the far end of this wide strip pinned.
+        # Lift the receiving layers above the packet's entire arc while hinging
+        # smoothly from the far spine opposite the crease so the roof stays
+        # visually attached to the folded packet instead of floating detached.
         roof = max(_z_post(post_state[i]) for i in moving_set)
         lifted_pocket_set = {ts.tri_id for ts in post_state if _z_post(ts) > roof}
+        if lifted_pocket_set and hinge is not None:
+            ha_l, hb_l = hinge
+            lock_max_d_hinge = max(
+                abs(_project_point_to_line(_gx(vx), _gy(vy), ha_l, hb_l)[2])
+                for tid in lifted_pocket_set
+                for vx, vy in pre_state[tid].verts_2x
+            )
         # Local stack heights vary along the hinge. Use one common depth
         # scale during rotation, then settle vertically into local ranks.
         settle = _smooth_ramp(t, _LOCKING_SWING_END, 1)
@@ -9034,6 +9069,10 @@ def build_step_3d_scene(
             free = max(0.0, max_reach - along - inward)
             return (px, py, z3 + free * peel_amp)
         if locking_packet:
+            if lock_max_d_hinge > max_reach + 1e-6:
+                d_h = abs(_project_point_to_line(px, py, ha, hb)[2])
+                ramp_u = max(0.0, min(1.0, (lock_max_d_hinge - d_h) / (lock_max_d_hinge - max_reach)))
+                return (px, py, z3 + peel_amp * ramp_u)
             return (px, py, z3 + peel_amp)
         if peel_amp > 0.0:
             if lifted_anchor_edge is not None:

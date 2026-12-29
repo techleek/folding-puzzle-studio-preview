@@ -1949,13 +1949,13 @@ class _PrefixCandidate:
             and check_non_crossing(topo, self.state)
         )
 
-    def step(self, *, warn_reversal: bool = False) -> FoldStep:
+    def step(self, *, warn_reversal: bool = False, subgrid: int = 1) -> FoldStep:
         action = "Valley-fold" if self.valley else "Mountain-fold"
         direction = "forward" if self.valley else "behind"
         shape = "flap" if self.subset else "strip" if self.kind in ("V", "H") else "corner"
         description = (
             f"{action} {_side_word(self.kind, self.sign)} {shape} {direction} "
-            f"across {_line_label(self.kind, self.param, 1)}."
+            f"across {_line_label(self.kind, self.param, subgrid)}."
         )
         if warn_reversal and self.reversals:
             description += " Fold the whole strip now, even where the marks reverse."
@@ -2414,15 +2414,17 @@ def _decompose_sequential_cp_prefix(
     orig_compound_params: Optional[Dict[str, object]] = None,
     step_target_w: Optional[int] = None,
     step_target_h: Optional[int] = None,
+    min_moved: int = _MIN_CP_PREFIX_MOVED_TRIS,
 ) -> Optional[Tuple[List[FoldStep], List[List[TriangleState]]]]:
     """Peel settling folds, falling back to a single reversible wrap for short paths."""
-    if is_cyclic or design.subgrid != 1:
+    if is_cyclic:
         return None
     target_mv = extract_mv_assignment(topo, aligned_state, fe)
     initial = remaining = _remaining_cp_tris(init_state, aligned_state)
     steps: List[FoldStep] = []
     states = [list(init_state)]
-    folded: FrozenSet[int] = frozenset()
+    init_fe: FrozenSet[int] = extract_folded_edges(topo, init_state)
+    folded: FrozenSet[int] = init_fe
     fallback = None
     while True:
         best = None
@@ -2430,17 +2432,18 @@ def _decompose_sequential_cp_prefix(
             if len(c.remaining) >= len(remaining):
                 continue
             if c.reversals:
-                if (len(initial) - len(c.remaining) >= _MIN_CP_PREFIX_MOVED_TRIS
+                if (not init_fe
+                        and len(initial) - len(c.remaining) >= min_moved
                         and _can_reverse_wrap(topo, c.kind, folded, c.reversals, c.remaining)
                         and _wrap_can_release(topo, c.state, aligned_state, c.remaining, c.kind)):
                     active = {e: target_mv[e] for e in (fe - c.folded) | c.reversals}
-                    c.marks = len(_extract_folded_crease_segments(topo, c.state, active, 1))
+                    c.marks = len(_extract_folded_crease_segments(topo, c.state, active, design.subgrid))
                     if c.improves(fallback, topo, aligned_state):
                         fallback = c
             elif c.improves(best, topo, aligned_state):
                 best = c
         if best is None:
-            if len(initial) - len(remaining) >= _MIN_CP_PREFIX_MOVED_TRIS:
+            if len(initial) - len(remaining) >= min_moved:
                 break
             if fallback is None:
                 return None
@@ -2448,7 +2451,7 @@ def _decompose_sequential_cp_prefix(
             steps.clear()
             del states[1:]
             best = fallback
-        steps.append(best.step())
+        steps.append(best.step(subgrid=design.subgrid))
         states.append(list(best.state))
         last = best
         folded, remaining = best.folded, best.remaining
@@ -2569,7 +2572,9 @@ def _finish_cp_prefix(
         for e in fe
         if (e not in cur_fe) or (mv_cur.get(e) != mv_aligned[e])
     }
-    segs = _extract_folded_crease_segments(topo, cur_state, active_mv, 1, split_overlaps=stage_strip)
+    segs = _extract_folded_crease_segments(
+        topo, cur_state, active_mv, design.subgrid, split_overlaps=stage_strip
+    )
     if not segs:
         return None
     rem_mov = tuple(sorted(rem_after)) if rem_after else tuple(range(topo.num_tris))
@@ -2852,7 +2857,7 @@ def _decompose_elementary_cp_search(
     init_state: Sequence[TriangleState],
 ) -> Optional[Tuple[List[FoldStep], List[List[TriangleState]]]]:
     """Decompose an acyclic CP collapse completely into verified elementary folds via bounded beam search."""
-    if is_cyclic or design.subgrid != 1:
+    if is_cyclic:
         return None
     mv_goal = extract_mv_assignment(topo, aligned_state, fe)
     target_v = [ts.verts_2x for ts in aligned_state]
@@ -2953,7 +2958,9 @@ def _decompose_elementary_cp_search(
                             if not (check_mesh_isometry(topo, nxt) and check_non_crossing(topo, nxt)):
                                 continue
                             visited.add(key)
-                            step = _make_elementary_fold_step(k, p, sgn, val, is_sub, mov, ft, z_d, 1)
+                            step = _make_elementary_fold_step(
+                                k, p, sgn, val, is_sub, mov, ft, z_d, design.subgrid
+                            )
                             if _states_match_by_stack(nxt, aligned_state):
                                 return steps_path + [step], states_path + [list(aligned_state)]
                             nsc = _score(nxt, fe_nxt)
@@ -2980,10 +2987,15 @@ def _peel_cp_collapse_suffixes(
     steps: List[FoldStep],
     states: List[List[TriangleState]],
     anchor_tri: int,
-) -> None:
+    *,
+    cp_idx: Optional[int] = None,
+    subgrid: int = 1,
+) -> bool:
     """Iteratively peel clean trailing elementary folds off a multi-layer residual cp_collapse."""
-    cp_idx = len(steps) - 1
+    if cp_idx is None:
+        cp_idx = len(steps) - 1
     ft_pri = {"simple": 0, "flap": 1, "pocket_tuck": 2, "inside_reverse": 3}
+    peeled_any = False
     for _ in range(6):
         cp_st = steps[cp_idx]
         pre_cp = states[cp_idx]
@@ -3096,7 +3108,7 @@ def _peel_cp_collapse_suffixes(
                             mv_mid = extract_mv_assignment(topo, mid_st)
                             changed_mid = {e: pol for e, pol in mv_mid.items() if mv_pre.get(e) != pol}
                             marks_mid = _extract_folded_crease_segments(
-                                topo, pre_cp, changed_mid, 1, split_overlaps=False
+                                topo, pre_cp, changed_mid, subgrid, split_overlaps=False
                             )
                             if not marks_mid:
                                 continue
@@ -3121,19 +3133,179 @@ def _peel_cp_collapse_suffixes(
                         if best_suf is not None and cand_key >= best_suf[0]:
                             break
                         suf_step = _make_elementary_fold_step(
-                            kind, param, sign, fv_m, is_sub, cand_ids, ft_m, depth_m, 1
+                            kind, param, sign, fv_m, is_sub, cand_ids, ft_m, depth_m, subgrid
                         )
                         best_suf = (cand_key, shrunk_cp, suf_step, list(mid_st))
                         break
 
         if best_suf is None:
             break
+        peeled_any = True
         _, shrunk_cp, suf_step, mid_st = best_suf
         if shrunk_cp is None:
             steps[cp_idx:cp_idx + 1] = [suf_step]
             break
         steps[cp_idx:cp_idx + 1] = [shrunk_cp, suf_step]
         states[cp_idx + 1:cp_idx + 2] = [mid_st, list(post_cp)]
+    return peeled_any
+
+
+def _reduce_residual_cp_collapses(
+    topo: SheetTopology,
+    design: PuzzleDesign,
+    steps: List[FoldStep],
+    states: List[List[TriangleState]],
+    anchor_tri: int,
+    is_cyclic: bool,
+    step_tw: int,
+    step_th: int,
+) -> None:
+    """Iteratively peel suffixes and prefixes and run bounded elementary search on residual cp_collapse steps."""
+    if is_cyclic:
+        return
+    cp_idx = 0
+    while cp_idx < len(steps):
+        st = steps[cp_idx]
+        cp_m = st.compound_params or {}
+        if (
+            st.fold_type != "cp_collapse"
+            or cp_m.get("swivel_sides")
+            or cp_m.get("staged_strip")
+            or cp_m.get("use_cp_pockets")
+            or cp_m.get("strip_waypoints")
+        ):
+            cp_idx += 1
+            continue
+
+        for _round in range(4):
+            if steps[cp_idx].fold_type != "cp_collapse":
+                break
+            changed = False
+            pre_cp = states[cp_idx]
+            is_flat_pre = all(ts.z == 0 for ts in pre_cp)
+            followed_by_lock = (
+                cp_idx + 1 < len(steps)
+                and bool((steps[cp_idx + 1].compound_params or {}).get("locking_packet"))
+            )
+
+            # 1. Peel clean trailing elementary suffixes when pre_cp is multi-layer
+            #    (never insert a step between cp_collapse and a locking_packet tuck).
+            if not is_flat_pre and not followed_by_lock:
+                if _peel_cp_collapse_suffixes(
+                    topo, steps, states, anchor_tri, cp_idx=cp_idx, subgrid=design.subgrid
+                ):
+                    changed = True
+                    if steps[cp_idx].fold_type != "cp_collapse":
+                        break
+
+            # 2. Peel additional clean elementary prefixes off the residual cp_collapse.
+            cp_st = steps[cp_idx]
+            pre_cp = states[cp_idx]
+            post_cp = states[cp_idx + 1]
+            fe_post = extract_folded_edges(topo, post_cp)
+            mov_set = set(cp_st.moved_tri_ids)
+            stat_anchor = next((t for t in range(topo.num_tris) if t not in mov_set), anchor_tri)
+            pref = _decompose_sequential_cp_prefix(
+                topo,
+                design,
+                fe_post,
+                False,
+                stat_anchor,
+                post_cp,
+                pre_cp,
+                cp_st.compound_params,
+                step_tw,
+                step_th,
+                min_moved=4,
+            )
+            if pref is not None:
+                p_steps, p_states = pref
+                if (
+                    len(p_states) == len(p_steps) + 1
+                    and _states_equal(p_states[0], pre_cp)
+                    and _states_equal(p_states[-1], post_cp)
+                    and all(
+                        check_mesh_isometry(topo, s)
+                        and check_non_crossing(topo, s)
+                        and _in_bounds(s, topo.grid_w, topo.grid_h)
+                        for s in p_states[1:-1]
+                    )
+                ):
+                    res_cps = [idx for idx, ps in enumerate(p_steps) if ps.fold_type == "cp_collapse"]
+                    shrinks = (
+                        not res_cps
+                        or (
+                            len(res_cps) == 1
+                            and len(p_steps[res_cps[0]].moved_tri_ids) < len(cp_st.moved_tri_ids)
+                        )
+                    )
+                    if shrinks and not (followed_by_lock and not res_cps):
+                        steps[cp_idx:cp_idx + 1] = p_steps
+                        states[cp_idx + 1:cp_idx + 2] = p_states[1:]
+                        if not res_cps:
+                            cp_idx += len(p_steps) - 1
+                            changed = True
+                            break
+                        cp_idx += res_cps[0]
+                        changed = True
+
+            # 3. Retry residual swivel pleat split if suffix/prefix peeling exposed one.
+            if (
+                steps[cp_idx].fold_type == "cp_collapse"
+                and design.subgrid == 1
+                and not all(ts.z == 0 for ts in states[cp_idx])
+            ):
+                split = _split_residual_swivel_pleat(
+                    topo, steps[cp_idx], states[cp_idx], states[cp_idx + 1]
+                )
+                if split is not None:
+                    steps[cp_idx:cp_idx + 1] = split[0]
+                    states[cp_idx + 1:cp_idx + 2] = split[1][1:]
+                    cp_idx += len(split[0]) - 1
+                    changed = True
+                    break
+
+            if not changed:
+                break
+
+        # 4. Bounded elementary search on a shrunk multi-layer residual cp_collapse.
+        if steps[cp_idx].fold_type == "cp_collapse":
+            cp_st = steps[cp_idx]
+            pre_cp = states[cp_idx]
+            post_cp = states[cp_idx + 1]
+            followed_by_lock = (
+                cp_idx + 1 < len(steps)
+                and bool((steps[cp_idx + 1].compound_params or {}).get("locking_packet"))
+            )
+            if (
+                not followed_by_lock
+                and not all(ts.z == 0 for ts in pre_cp)
+                and len(cp_st.moved_tri_ids) <= (3 * topo.num_tris) // 4
+            ):
+                fe_post = extract_folded_edges(topo, post_cp)
+                mov_set = set(cp_st.moved_tri_ids)
+                stat_anchor = next((t for t in range(topo.num_tris) if t not in mov_set), anchor_tri)
+                elem = _decompose_elementary_cp_search(
+                    topo, design, fe_post, False, stat_anchor, post_cp, pre_cp
+                )
+                if elem is not None:
+                    e_steps, e_states = elem
+                    if (
+                        len(e_states) == len(e_steps) + 1
+                        and _states_equal(e_states[0], pre_cp)
+                        and _states_equal(e_states[-1], post_cp)
+                        and all(
+                            check_mesh_isometry(topo, s)
+                            and check_non_crossing(topo, s)
+                            and _in_bounds(s, topo.grid_w, topo.grid_h)
+                            for s in e_states[1:-1]
+                        )
+                    ):
+                        steps[cp_idx:cp_idx + 1] = e_steps
+                        states[cp_idx + 1:cp_idx + 2] = e_states[1:]
+                        cp_idx += len(e_steps) - 1
+
+        cp_idx += 1
 
 
 def _decompose_cp_step(
@@ -3297,21 +3469,12 @@ def _decompose_cp_step(
         steps.append(step)
         states.append(target)
 
-    # Option B2: Iteratively peel clean trailing elementary folds (simple, flap,
-    # pocket_tuck, inside_reverse) off a multi-layer residual cp_collapse when doing
-    # so strictly shrinks or eliminates the collapse without breaking validity.
-    if (
-        steps
-        and steps[-1].fold_type == "cp_collapse"
-        and not is_cyclic
-        and design.subgrid == 1
-        and not (steps[-1].compound_params or {}).get("swivel_sides")
-        and not (steps[-1].compound_params or {}).get("staged_strip")
-        and not (steps[-1].compound_params or {}).get("use_cp_pockets")
-        and not (steps[-1].compound_params or {}).get("strip_waypoints")
-        and not all(ts.z == 0 for ts in states[-2])
-    ):
-        _peel_cp_collapse_suffixes(topo, steps, states, anchor_tri)
+    # Option B2 + D1/D2/D3: Iteratively peel trailing suffixes and leading prefixes
+    # (plus bounded elementary search on shrunk residuals) across all eligible
+    # residual cp_collapse steps, including half-grid (subgrid > 1) and locking_packet CPs.
+    _reduce_residual_cp_collapses(
+        topo, design, steps, states, anchor_tri, is_cyclic, step_tw, step_th
+    )
 
     # Option B1: When a trailing 180-degree turn_over immediately follows a
     # multi-layer cp_collapse whose moving triangles fold predominantly underneath
@@ -3598,7 +3761,7 @@ def _decompose_packet_sequential_prefix(
     step_target_w: int,
     step_target_h: int,
 ) -> Optional[Tuple[List[FoldStep], List[List[TriangleState]]]]:
-    if bool((orig_step.compound_params or {}).get("is_cyclic")) or design.subgrid != 1:
+    if bool((orig_step.compound_params or {}).get("is_cyclic")):
         return None
 
     def _rem_moving(st: Sequence[TriangleState]) -> Set[int]:
@@ -3674,7 +3837,7 @@ def _decompose_packet_sequential_prefix(
                 valley=val_b,
                 is_subset=False,
                 moved_tri_ids=mov_b,
-                description=f"{action} {_side_word(k_b, sgn_b)} {shape_word} {dir_word} across {_line_label(k_b, p_b, 1)}.",
+                description=f"{action} {_side_word(k_b, sgn_b)} {shape_word} {dir_word} across {_line_label(k_b, p_b, design.subgrid)}.",
                 fold_type="simple",
             )
         )
@@ -3707,7 +3870,7 @@ def _decompose_packet_sequential_prefix(
         for e, (pa, pb) in cur_segs.items()
         if e not in folded_eids
     ]
-    merged_rem = _merge_collinear_2x_core(rem_items, subgrid=1, round_digits=None) if rem_items else []
+    merged_rem = _merge_collinear_2x_core(rem_items, subgrid=design.subgrid, round_digits=None) if rem_items else []
     segs = tuple((a, b, pol or "V") for a, b, pol in merged_rem)
     if not segs:
         return None
@@ -3746,7 +3909,7 @@ def _decompose_packet_sequential_prefix(
                             moved_tri_ids=rem_mov,
                             description=(
                                 f"{fold_word_rem} {_side_word(k_rem, sgn_rem)} flap across "
-                                f"{_line_label(k_rem, p_rem, 1)} and tuck into pocket to lock."
+                                f"{_line_label(k_rem, p_rem, design.subgrid)} and tuck into pocket to lock."
                             ),
                             fold_type="weave_tuck",
                             tuck_after_z=None,
