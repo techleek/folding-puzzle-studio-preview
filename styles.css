@@ -1,4 +1,6 @@
 :root {
+  color-scheme: light;
+
   --bg-atelier: hsl(38, 30%, 95%);
   --bg-panel: hsl(38, 28%, 98%);
   --bg-sheet: hsl(0, 0%, 100%);
@@ -11,9 +13,28 @@
   --accent-vermilion: hsl(9, 65%, 47%);
   --accent-vermilion-hover: hsl(9, 68%, 40%);
   --accent-vermilion-soft: hsl(9, 65%, 95%);
+  --accent-vermilion-border: hsla(9, 65%, 47%, 0.25);
 
   --accent-indigo: hsl(221, 72%, 45%);
   --accent-indigo-soft: hsl(221, 75%, 95%);
+  --accent-indigo-banner-bg: hsla(217, 72%, 44%, 0.08);
+  --accent-indigo-border: hsla(217, 72%, 44%, 0.24);
+
+  --btn-ink-bg: hsl(222, 28%, 13%);
+  --btn-ink-hover: hsl(222, 28%, 22%);
+  --btn-ink-fg: #fff;
+
+  --btn-active-bg: #0f172a;
+  --btn-active-fg: #ffffff;
+  --btn-active-border: #0f172a;
+
+  --sim-canvas-bg: hsl(210, 25%, 97%);
+  --sim-3d-bar-bg: #f1f5f9;
+  --legend-swatch-border: hsla(0, 0%, 0%, 0.18);
+
+  --ready-bg: hsla(152, 68%, 36%, 0.1);
+  --ready-fg: hsl(152, 68%, 28%);
+  --ready-border: hsla(152, 68%, 36%, 0.28);
 
   --border-hairline: hsl(35, 16%, 84%);
   --border-strong: hsl(35, 14%, 72%);
@@ -30,6 +51,53 @@
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-serif: "Instrument Serif", Georgia, serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-atelier: hsl(222, 24%, 9%);
+  --bg-panel: hsl(222, 21%, 13%);
+  --bg-sheet: hsl(222, 19%, 17%);
+  --bg-subtle: hsl(222, 18%, 22%);
+
+  --ink-primary: hsl(38, 24%, 93%);
+  --ink-secondary: hsl(220, 14%, 74%);
+  --ink-muted: hsl(220, 10%, 58%);
+
+  --accent-vermilion: hsl(9, 76%, 58%);
+  --accent-vermilion-hover: hsl(9, 78%, 51%);
+  --accent-vermilion-soft: hsla(9, 76%, 56%, 0.18);
+  --accent-vermilion-border: hsla(9, 76%, 58%, 0.36);
+
+  --accent-indigo: hsl(217, 90%, 70%);
+  --accent-indigo-soft: hsla(217, 90%, 66%, 0.18);
+  --accent-indigo-banner-bg: hsla(217, 90%, 66%, 0.14);
+  --accent-indigo-border: hsla(217, 90%, 68%, 0.34);
+
+  --btn-ink-bg: hsl(38, 24%, 90%);
+  --btn-ink-hover: hsl(38, 28%, 96%);
+  --btn-ink-fg: hsl(222, 28%, 11%);
+
+  --btn-active-bg: hsl(217, 84%, 56%);
+  --btn-active-fg: #ffffff;
+  --btn-active-border: hsl(217, 84%, 62%);
+
+  --sim-canvas-bg: hsl(222, 28%, 10%);
+  --sim-3d-bar-bg: hsl(222, 19%, 15%);
+  --legend-swatch-border: hsla(0, 0%, 100%, 0.24);
+
+  --ready-bg: hsla(152, 68%, 45%, 0.16);
+  --ready-fg: hsl(152, 72%, 66%);
+  --ready-border: hsla(152, 68%, 48%, 0.36);
+
+  --border-hairline: hsl(222, 16%, 24%);
+  --border-strong: hsl(222, 14%, 35%);
+
+  --shadow-sheet:
+    0 1px 2px hsla(222, 40%, 3%, 0.40),
+    0 14px 34px -8px hsla(222, 40%, 3%, 0.55);
+  --shadow-subtle: 0 1px 3px hsla(222, 40%, 3%, 0.35);
 }
 
 *,
@@ -161,13 +229,31 @@ body {
 }
 
 .btn-ink {
-  background: var(--ink-primary);
-  border-color: var(--ink-primary);
-  color: #fff;
+  background: var(--btn-ink-bg);
+  border-color: var(--btn-ink-bg);
+  color: var(--btn-ink-fg);
 }
 
 .btn-ink:hover:not(:disabled) {
-  background: hsl(222, 28%, 22%);
+  background: var(--btn-ink-hover);
+  border-color: var(--btn-ink-hover);
+}
+
+.theme-toggle-btn {
+  padding: 8px 12px;
+  gap: 6px;
+}
+
+.theme-icon-sun {
+  display: none;
+}
+
+:root[data-theme="dark"] .theme-icon-moon {
+  display: none;
+}
+
+:root[data-theme="dark"] .theme-icon-sun {
+  display: block;
 }
 
 .btn-sm {
@@ -598,7 +684,7 @@ input[type="range"] {
   border-radius: 3px;
   margin-right: 7px;
   vertical-align: -2px;
-  border: 1px solid hsla(0, 0%, 0%, 0.18);
+  border: 1px solid var(--legend-swatch-border);
 }
 
 /* Interactive Folding Simulator */
@@ -614,7 +700,7 @@ input[type="range"] {
   max-width: 580px;
   aspect-ratio: 1 / 1;
   border-radius: 6px;
-  background: hsl(210, 25%, 97%);
+  background: var(--sim-canvas-bg);
   border: 1px solid var(--border-hairline);
 }
 
@@ -636,9 +722,9 @@ input[type="range"] {
 }
 
 .btn-active-3d {
-  background: #0f172a;
-  color: #ffffff;
-  border-color: #0f172a;
+  background: var(--btn-active-bg);
+  color: var(--btn-active-fg);
+  border-color: var(--btn-active-border);
 }
 
 .sim-3d-bar {
@@ -651,7 +737,7 @@ input[type="range"] {
   margin-top: 8px;
   padding: 7px 11px;
   border-radius: 6px;
-  background: #f1f5f9;
+  background: var(--sim-3d-bar-bg);
   border: 1px solid var(--border-hairline);
   font-size: 12px;
   color: var(--ink-secondary);
@@ -674,13 +760,14 @@ input[type="range"] {
 }
 
 #collapse-poses [aria-pressed="true"] {
-  background: #0f172a;
-  color: white;
+  background: var(--btn-active-bg);
+  color: var(--btn-active-fg);
+  border-color: var(--btn-active-border);
 }
 
 .sim-3d-hint {
   font-size: 11px;
-  color: #64748b;
+  color: var(--ink-muted);
   font-style: italic;
 }
 
@@ -793,6 +880,56 @@ input[type="range"] {
   color: hsl(142, 64%, 26%);
 }
 
+:root[data-theme="dark"] .step-badge.tuck,
+:root[data-theme="dark"] .step-badge.weave_tuck {
+  background: hsla(158, 64%, 44%, 0.2);
+  color: hsl(158, 72%, 68%);
+}
+
+:root[data-theme="dark"] .step-badge.reverse {
+  background: hsla(274, 75%, 60%, 0.22);
+  color: hsl(274, 86%, 78%);
+}
+
+:root[data-theme="dark"] .step-badge.squash,
+:root[data-theme="dark"] .step-badge.swivel,
+:root[data-theme="dark"] .step-badge.miter_squash {
+  background: hsla(38, 90%, 54%, 0.2);
+  color: hsl(38, 92%, 70%);
+}
+
+:root[data-theme="dark"] .step-badge.waterbomb,
+:root[data-theme="dark"] .step-badge.precrease {
+  background: hsla(172, 70%, 46%, 0.2);
+  color: hsl(172, 76%, 68%);
+}
+
+:root[data-theme="dark"] .step-badge.sink {
+  background: hsla(234, 82%, 66%, 0.22);
+  color: hsl(234, 90%, 78%);
+}
+
+:root[data-theme="dark"] .step-badge.twist {
+  background: hsla(330, 80%, 58%, 0.22);
+  color: hsl(330, 88%, 76%);
+}
+
+:root[data-theme="dark"] .step-badge.cp_collapse {
+  background: hsla(199, 89%, 52%, 0.22);
+  color: hsl(199, 92%, 72%);
+}
+
+:root[data-theme="dark"] .step-badge.turn_over,
+:root[data-theme="dark"] .step-badge.rotate {
+  background: hsla(215, 25%, 65%, 0.2);
+  color: hsl(215, 32%, 80%);
+}
+
+:root[data-theme="dark"] .step-badge.done {
+  background: hsla(142, 62%, 44%, 0.2);
+  color: hsl(142, 70%, 68%);
+}
+
 .step-desc {
   display: block;
   font-size: 12px;
@@ -845,7 +982,7 @@ input[type="range"] {
   font-size: 12.5px;
   background: var(--accent-vermilion-soft);
   color: var(--accent-vermilion);
-  border: 1px solid hsla(9, 65%, 47%, 0.25);
+  border: 1px solid var(--accent-vermilion-border);
   display: none;
 }
 
@@ -857,9 +994,9 @@ input[type="range"] {
   padding: 9px 12px;
   border-radius: var(--radius-sm);
   font-size: 12.5px;
-  background: hsla(217, 72%, 44%, 0.08);
+  background: var(--accent-indigo-banner-bg);
   color: var(--accent-indigo);
-  border: 1px solid hsla(217, 72%, 44%, 0.24);
+  border: 1px solid var(--accent-indigo-border);
   display: none;
 }
 
@@ -875,7 +1012,7 @@ input[type="range"] {
   height: 12px;
   flex: 0 0 12px;
   border-radius: 50%;
-  border: 2px solid hsla(217, 72%, 44%, 0.25);
+  border: 2px solid var(--accent-indigo-border);
   border-top-color: var(--accent-indigo);
   animation: fp-spin 0.8s linear infinite;
 }
@@ -919,7 +1056,7 @@ input[type="range"] {
 .runtime-btn.active {
   background: var(--bg-panel);
   color: var(--ink-primary);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-subtle);
 }
 
 .runtime-btn:disabled {
@@ -942,21 +1079,21 @@ input[type="range"] {
 }
 
 .wasm-status-pill[data-state="ready"] {
-  background: hsla(152, 68%, 36%, 0.1);
-  color: hsl(152, 68%, 28%);
-  border-color: hsla(152, 68%, 36%, 0.28);
+  background: var(--ready-bg);
+  color: var(--ready-fg);
+  border-color: var(--ready-border);
 }
 
 .wasm-status-pill[data-state="loading"] {
-  background: hsla(217, 72%, 44%, 0.1);
+  background: var(--accent-indigo-banner-bg);
   color: var(--accent-indigo);
-  border-color: hsla(217, 72%, 44%, 0.28);
+  border-color: var(--accent-indigo-border);
 }
 
 .wasm-status-pill[data-state="error"] {
   background: var(--accent-vermilion-soft);
   color: var(--accent-vermilion);
-  border-color: hsla(9, 65%, 47%, 0.25);
+  border-color: var(--accent-vermilion-border);
 }
 
 .gen-action-row {
@@ -971,8 +1108,18 @@ input[type="range"] {
 
 /* Print Stylesheet for direct browser printing of Page 1 */
 @media print {
+  :root,
+  :root[data-theme="dark"] {
+    color-scheme: light;
+    --bg-atelier: #fff;
+    --bg-panel: #fff;
+    --bg-sheet: #fff;
+    --ink-primary: #000;
+  }
+  html,
   body {
     background: #fff;
+    color: #000;
   }
   .topbar,
   .controls-pane,
@@ -999,6 +1146,7 @@ input[type="range"] {
     display: block;
   }
   .paper-frame {
+    background: #fff;
     box-shadow: none;
     border: none;
     padding: 0.4in;

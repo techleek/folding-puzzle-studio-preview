@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>FoldingPuzzle Studio — Printable Origami Picture Puzzle Generator</title>
     <meta
       name="description"
@@ -14,6 +15,23 @@
       href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        var stored = null;
+        try {
+          stored = window.localStorage.getItem("folding_puzzle_theme");
+        } catch (_) {}
+        var prefersDark = false;
+        try {
+          prefersDark = Boolean(
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+          );
+        } catch (_) {}
+        var theme =
+          stored === "dark" || stored === "light" ? stored : prefersDark ? "dark" : "light";
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -45,6 +63,45 @@
         <span id="wasm-status-pill" class="wasm-status-pill" data-state="checking" aria-live="polite">
           Checking engine…
         </span>
+        <button
+          id="btn-theme-toggle"
+          type="button"
+          class="btn theme-toggle-btn"
+          aria-pressed="false"
+          aria-label="Switch to dark mode"
+          title="Toggle dark mode"
+        >
+          <svg
+            class="theme-icon theme-icon-moon"
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <svg
+            class="theme-icon theme-icon-sun"
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <span class="theme-toggle-label">Dark</span>
+        </button>
         <button id="btn-print-browser" type="button" class="btn">Print Sheet</button>
         <a id="btn-download-pdf" href="#" class="btn btn-primary" download>
           Download Print-Ready PDF (300 DPI)

@@ -11733,6 +11733,36 @@
     return supported;
   }
 
+  function resolveTheme(stored, prefersDark) {
+    if (stored === "dark" || stored === "light") return stored;
+    return prefersDark ? "dark" : "light";
+  }
+
+  function getSimCanvasPalette(isDark) {
+    if (isDark) {
+      return {
+        canvasBg: "#111622",
+        tableFill: "#1A2233",
+        tableBorder: "#475569",
+        tableGrid: "#2A3548",
+        shadowFill: "rgba(0, 0, 0, 0.34)",
+        grid2dStroke: "#2A3548",
+        headerBadge: "#E2E8F0",
+        badge2d: "#CBD5E1",
+      };
+    }
+    return {
+      canvasBg: "#F8FAFC",
+      tableFill: "#F1F5F9",
+      tableBorder: "#BAC6D6",
+      tableGrid: "#DCE4EE",
+      shadowFill: "rgba(15, 23, 42, 0.08)",
+      grid2dStroke: "#E2E8F0",
+      headerBadge: "#0F172A",
+      badge2d: "#334155",
+    };
+  }
+
   if (typeof globalThis !== "undefined" && globalThis.__FP_EXPORT_3D__) {
     globalThis.__FP_EXPORT_3D__ = {
       buildStep3DSceneJS,
@@ -11759,6 +11789,8 @@
       getGuideStates,
       parseGridSelectionValue,
       syncHalfGridControl,
+      resolveTheme,
+      getSimCanvasPalette,
     };
     if (typeof document === "undefined") return;
   }
@@ -11766,6 +11798,7 @@
   const APP_SCRIPT_URL =
     (typeof document !== "undefined" && document.currentScript && document.currentScript.src) || "";
   const ENGINE_STORAGE_KEY = "folding_puzzle_engine_mode";
+  const THEME_STORAGE_KEY = "folding_puzzle_theme";
   const FALLBACK_SAMPLES = [
     {
       id: "red_panda",
@@ -11858,6 +11891,39 @@
     } catch (_) {
       // Ignore storage failures in restricted contexts
     }
+  }
+
+  function readStoredTheme() {
+    try {
+      const val = window.localStorage.getItem(THEME_STORAGE_KEY);
+      return val === "dark" || val === "light" ? val : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function writeStoredTheme(theme) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch (_) {
+      // Ignore storage failures in restricted contexts
+    }
+  }
+
+  function systemPrefersDark() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isDarkTheme() {
+    return (
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      document.documentElement.dataset.theme === "dark"
+    );
   }
 
   const PINNED_PYODIDE_ORIGIN_PATH = "https://cdn.jsdelivr.net/pyodide/v0.27.7/full/";
@@ -12038,6 +12104,7 @@
   const chkTileMarks = document.getElementById("chk-tile-marks");
   const btnGenerate = document.getElementById("btn-generate");
   const btnCancelGen = document.getElementById("btn-cancel-gen");
+  const btnThemeToggle = document.getElementById("btn-theme-toggle");
   const btnPrint = document.getElementById("btn-print-browser");
   const btnDownloadPdf = document.getElementById("btn-download-pdf");
   const btnModeServer = document.getElementById("btn-mode-server");
@@ -13563,25 +13630,26 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     const proj = (p) => cam.project(p);
 
     // Background + perspective tabletop grid
-    ctx.fillStyle = "#F8FAFC";
+    const simPalette = getSimCanvasPalette(isDarkTheme());
+    ctx.fillStyle = simPalette.canvasBg;
     ctx.fillRect(0, 0, W, H);
     const tQuad = [proj([0, 0, 0]), proj([gw, 0, 0]), proj([gw, gh, 0]), proj([0, gh, 0])];
     ctx.beginPath();
     ctx.moveTo(tQuad[0][0], tQuad[0][1]);
     for (let k = 1; k < 4; k++) ctx.lineTo(tQuad[k][0], tQuad[k][1]);
     ctx.closePath();
-    ctx.fillStyle = "#F1F5F9";
+    ctx.fillStyle = simPalette.tableFill;
     ctx.fill();
     for (let k = 0; k <= gw; k++) {
       const isB = k === 0 || k === gw;
-      ctx.strokeStyle = isB ? "#BAC6D6" : "#DCE4EE";
+      ctx.strokeStyle = isB ? simPalette.tableBorder : simPalette.tableGrid;
       ctx.lineWidth = isB ? 1.8 : 1;
       const a = proj([k, 0, 0]), b = proj([k, gh, 0]);
       ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
     }
     for (let k = 0; k <= gh; k++) {
       const isB = k === 0 || k === gh;
-      ctx.strokeStyle = isB ? "#BAC6D6" : "#DCE4EE";
+      ctx.strokeStyle = isB ? simPalette.tableBorder : simPalette.tableGrid;
       ctx.lineWidth = isB ? 1.8 : 1;
       const c = proj([0, k, 0]), dd = proj([gw, k, 0]);
       ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.lineTo(dd[0], dd[1]); ctx.stroke();
@@ -13590,7 +13658,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     // Cast drop shadows on tabletop Z=0 (batched single fill; skipped while scrubbing heavy meshes)
     const skipHeavyShadow = (state.dragging3d || state.scrubbing3d) && scene.tris.length > HEAVY_MESH_TRI_LIMIT;
     if (!skipHeavyShadow) {
-      ctx.fillStyle = "rgba(15, 23, 42, 0.08)";
+      ctx.fillStyle = simPalette.shadowFill;
       ctx.beginPath();
       for (let i = 0; i < scene.tris.length; i++) {
         const vs = scene.tris[i].verts3d;
@@ -13847,7 +13915,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     // Header badge
     ctx.save();
     ctx.font = "600 13px 'JetBrains Mono', monospace";
-    ctx.fillStyle = "#0F172A";
+    ctx.fillStyle = simPalette.headerBadge;
     const viewMode = scene.foldsUnder ? "3D UNDERSIDE" : "3D VIEW";
     const stepTag = scene.step
       ? `STEP ${scene.step.step_index} (${scene.stepVis.tag})`
@@ -13891,9 +13959,10 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     const imgUnit2xY = (img.naturalHeight || img.height) / (2 * simH);
 
     // Background reference grid
-    ctx.fillStyle = "#F8FAFC";
+    const simPalette2d = getSimCanvasPalette(isDarkTheme());
+    ctx.fillStyle = simPalette2d.canvasBg;
     ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "#E2E8F0";
+    ctx.strokeStyle = simPalette2d.grid2dStroke;
     ctx.lineWidth = 1;
     for (let k = 0; k <= gw; k++) {
       const x = offX + k * cellPx;
@@ -14204,7 +14273,7 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     // Badge in top-left of canvas
     ctx.save();
     ctx.font = "600 13px 'JetBrains Mono', monospace";
-    ctx.fillStyle = "#334155";
+    ctx.fillStyle = simPalette2d.badge2d;
     const viewLabel = state.flipBack ? "REVERSE VIEW (FLIPPED)" : "FRONT VIEW";
     const stepLabel =
       state.simStep === gSteps.length
@@ -14589,7 +14658,54 @@ os.environ["FOLDING_PUZZLE_FONT_DIR"] = "/home/pyodide/pkg/${pkgName}/fonts"
     revokeActiveBlobUrls();
   });
 
+  function applyTheme(theme, { persist = false } = {}) {
+    const resolved = theme === "dark" ? "dark" : "light";
+    if (document.documentElement) {
+      document.documentElement.dataset.theme = resolved;
+    }
+    if (persist) {
+      writeStoredTheme(resolved);
+    }
+    if (btnThemeToggle) {
+      const dark = resolved === "dark";
+      btnThemeToggle.setAttribute("aria-pressed", dark ? "true" : "false");
+      btnThemeToggle.setAttribute(
+        "aria-label",
+        dark ? "Switch to light mode" : "Switch to dark mode"
+      );
+      btnThemeToggle.title = dark ? "Switch to light mode" : "Switch to dark mode";
+      const lbl = btnThemeToggle.querySelector(".theme-toggle-label");
+      if (lbl) lbl.textContent = dark ? "Light" : "Dark";
+    }
+    if (state.design && state.unfoldedCleanImg) {
+      renderSimulatorCanvas();
+    }
+  }
+
+  function initTheme() {
+    applyTheme(resolveTheme(readStoredTheme(), systemPrefersDark()), { persist: false });
+    if (btnThemeToggle) {
+      btnThemeToggle.addEventListener("click", () => {
+        applyTheme(isDarkTheme() ? "light" : "dark", { persist: true });
+      });
+    }
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onSystemThemeChange = (e) => {
+        if (readStoredTheme() === null) {
+          applyTheme(e.matches ? "dark" : "light", { persist: false });
+        }
+      };
+      if (typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", onSystemThemeChange);
+      } else if (typeof mq.addListener === "function") {
+        mq.addListener(onSystemThemeChange);
+      }
+    }
+  }
+
   // Boot
+  initTheme();
   syncHalfGridAvailability();
   initSamplesAndEngine().then(() => generatePuzzle());
 })();
