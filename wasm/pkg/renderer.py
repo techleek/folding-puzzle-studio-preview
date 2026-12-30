@@ -821,6 +821,147 @@ def _step_style(step: FoldStep) -> Tuple[str, Tuple[int, int, int], Tuple[int, i
     return "MOUNTAIN", (190, 18, 60), (225, 29, 72, 52)
 
 
+MULTI_CREASE_COLLAPSE_TYPES = frozenset({
+    "cp_collapse",
+    "twist",
+    "miter_squash",
+    "waterbomb",
+    "squash",
+    "swivel",
+})
+
+
+def _extract_collapse_push_arrows(
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    step: FoldStep,
+    subgrid: int = 1,
+) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """Derive 1-3 well-spaced Yoshizawa-Randlett push-in arrows (in visual grid coords)
+    from the dominant rigid-motion clusters between `pre_state` and `post_state`."""
+    if not step.moved_tri_ids or len(pre_state) != len(post_state):
+        return []
+    scale4 = 4.0 * max(1, subgrid)
+
+    # Identify top-of-stack visible triangles in pre_state so we prioritize visible flaps
+    top_by_pos: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for ts in pre_state:
+        cur = top_by_pos.get(ts.pos_4x)
+        if cur is None or ts.z > cur[0]:
+            top_by_pos[ts.pos_4x] = (ts.z, ts.tri_id)
+    visible_pre = {tid for _, tid in top_by_pos.values()}
+
+    # Paper footprint in visual grid coordinates (for clamping arrow endpoints cleanly)
+    min_gx = min(vx for ts in pre_state for vx, _ in ts.verts_2x) / (2.0 * max(1, subgrid))
+    max_gx = max(vx for ts in pre_state for vx, _ in ts.verts_2x) / (2.0 * max(1, subgrid))
+    min_gy = min(vy for ts in pre_state for _, vy in ts.verts_2x) / (2.0 * max(1, subgrid))
+    max_gy = max(vy for ts in pre_state for _, vy in ts.verts_2x) / (2.0 * max(1, subgrid))
+
+    clusters: Dict[Tuple[int, int, int, int, int, int], List[int]] = defaultdict(list)
+    for tid in step.moved_tri_ids:
+        if tid < 0 or tid >= len(pre_state):
+            continue
+        ts0 = pre_state[tid]
+        ts1 = post_state[tid]
+        v0 = ts0.verts_2x
+        v1 = ts1.verts_2x
+        dx0, dy0 = v0[1][0] - v0[0][0], v0[1][1] - v0[0][1]
+        ex0, ey0 = v0[2][0] - v0[0][0], v0[2][1] - v0[0][1]
+        det0 = dx0 * ey0 - dy0 * ex0
+        if det0 == 0:
+            continue
+        dx1, dy1 = v1[1][0] - v1[0][0], v1[1][1] - v1[0][1]
+        ex1, ey1 = v1[2][0] - v1[0][0], v1[2][1] - v1[0][1]
+        ma = int(round((dx1 * ey0 - ex1 * dy0) / det0))
+        mb = int(round((-dx1 * ex0 + ex1 * dx0) / det0))
+        mc = int(round((dy1 * ey0 - ey1 * dy0) / det0))
+        md = int(round((-dy1 * ex0 + ey1 * dx0) / det0))
+        tx = v1[0][0] - (ma * v0[0][0] + mb * v0[0][1])
+        ty = v1[0][1] - (mc * v0[0][0] + md * v0[0][1])
+        if (ma, mb, mc, md, tx, ty) == (1, 0, 0, 1, 0, 0):
+            continue
+        clusters[(ma, mb, mc, md, tx, ty)].append(tid)
+
+    cands: List[Tuple[int, int, float, float, float, float, float]] = []
+    for tids in clusters.values():
+        if len(tids) < 2:
+            continue
+        n = float(len(tids))
+        px = sum(pre_state[t].pos_4x[0] for t in tids) / (scale4 * n)
+        py = sum(pre_state[t].pos_4x[1] for t in tids) / (scale4 * n)
+        qx = sum(post_state[t].pos_4x[0] for t in tids) / (scale4 * n)
+        qy = sum(post_state[t].pos_4x[1] for t in tids) / (scale4 * n)
+        dist = math.hypot(qx - px, qy - py)
+        if dist < 0.45:
+            continue
+        vis_cnt = sum(1 for t in tids if t in visible_pre)
+        cands.append((vis_cnt, len(tids), dist, px, py, qx, qy))
+
+    cands.sort(key=lambda c: (-c[0], -c[1], -round(c[2], 3), round(c[3], 3), round(c[4], 3)))
+    max_arrows = 3 if step.fold_type in ("cp_collapse", "twist") else 2
+    chosen: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+    pad = 0.25
+    lo_x = min_gx + pad
+    hi_x = max(lo_x, max_gx - pad)
+    lo_y = min_gy + pad
+    hi_y = max(lo_y, max_gy - pad)
+
+    for _vis, _cnt, dist, px, py, qx, qy in cands:
+        ux, uy = (qx - px) / dist, (qy - py) / dist
+        alen = min(max(0.85, dist * 0.60), 1.65)
+        sx = min(hi_x, max(lo_x, px - ux * 0.12))
+        sy = min(hi_y, max(lo_y, py - uy * 0.12))
+        ex = min(hi_x, max(lo_x, sx + ux * alen))
+        ey = min(hi_y, max(lo_y, sy + uy * alen))
+        if math.hypot(ex - sx, ey - sy) < 0.45:
+            continue
+        dup = False
+        for (os_x, os_y), _oe, (oux, ouy) in chosen:
+            if math.hypot(sx - os_x, sy - os_y) < 1.35 and (ux * oux + uy * ouy) > 0.60:
+                dup = True
+                break
+        if dup:
+            continue
+        chosen.append(((sx, sy), (ex, ey), (ux, uy)))
+        if len(chosen) >= max_arrows:
+            break
+
+    if not chosen:
+        n = float(len(step.moved_tri_ids))
+        px = sum(pre_state[t].pos_4x[0] for t in step.moved_tri_ids) / (scale4 * n)
+        py = sum(pre_state[t].pos_4x[1] for t in step.moved_tri_ids) / (scale4 * n)
+        qx = sum(post_state[t].pos_4x[0] for t in step.moved_tri_ids) / (scale4 * n)
+        qy = sum(post_state[t].pos_4x[1] for t in step.moved_tri_ids) / (scale4 * n)
+        dist = math.hypot(qx - px, qy - py)
+        if dist >= 0.30:
+            ux, uy = (qx - px) / dist, (qy - py) / dist
+            alen = min(max(0.75, dist * 0.65), 1.55)
+            chosen.append(((px, py), (px + ux * alen, py + uy * alen), (ux, uy)))
+
+    return [(s, e) for s, e, _ in chosen]
+
+
+def _extract_collapse_pinch_vertices(
+    step: FoldStep,
+) -> List[Tuple[float, float]]:
+    """Return active interior crease intersection vertices (degree >= 4 or mixed-polarity degree >= 3)."""
+    if not step.crease_segments:
+        return []
+    inc: Dict[Tuple[int, int], List[str]] = defaultdict(list)
+    for (ax, ay), (bx, by), pol in step.crease_segments:
+        ka = (int(round(ax * 100.0)), int(round(ay * 100.0)))
+        kb = (int(round(bx * 100.0)), int(round(by * 100.0)))
+        if ka == kb:
+            continue
+        inc[ka].append(pol)
+        inc[kb].append(pol)
+    pts: List[Tuple[float, float]] = []
+    for (kx, ky), pols in sorted(inc.items()):
+        if len(pols) >= 4 or (len(pols) >= 3 and ("M" in pols) and ("V" in pols)):
+            pts.append((kx / 100.0, ky / 100.0))
+    return pts
+
+
 def _render_state_diagram(
     unfolded_clean: Image.Image,
     design: PuzzleDesign,
@@ -830,6 +971,8 @@ def _render_state_diagram(
     opts: PrintOptions,
     flip_back: bool = False,
     states_by_step: Optional[Sequence[Sequence[TriangleState]]] = None,
+    collapse_diagram: bool = False,
+    push_arrows_grid: Optional[Sequence[Tuple[Tuple[float, float], Tuple[float, float]]]] = None,
 ) -> Image.Image:
     """Render the folded paper state at `step_idx` inside a `W x H` reference frame,
     optionally overlaying `next_step`'s crease line(s), moving flap tint, and fold arrow.
@@ -872,6 +1015,8 @@ def _render_state_diagram(
     step_tint = (37, 99, 235, 52)
     if next_step is not None:
         _, step_rgb, step_tint = _step_style(next_step)
+        if collapse_diagram and step_tint[3] > 0:
+            step_tint = (step_tint[0], step_tint[1], step_tint[2], max(14, step_tint[3] // 2))
     moving_mask_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
 
     reverse_side_tile = Image.new("RGBA", (cell_s_sim, cell_s_sim), (241, 245, 249, 255))
@@ -1011,11 +1156,24 @@ def _render_state_diagram(
                     rot_deg=int(cp.get("rot_deg", 180)),  # type: ignore[arg-type]
                 )
         elif next_step.crease_segments:
-            is_mv_colored = next_step.fold_type in ("cp_collapse", "precrease", "weave_tuck", "miter_squash")
+            is_mv_colored = (
+                next_step.fold_type in ("precrease", "weave_tuck")
+                or next_step.fold_type in MULTI_CREASE_COLLAPSE_TYPES
+            )
+            if collapse_diagram:
+                for (ax, ay), (bx, by), pol in next_step.crease_segments:
+                    _draw_styled_line(
+                        cdraw,
+                        (ax * cell_s_vis, ay * cell_s_vis),
+                        (bx * cell_s_vis, by * cell_s_vis),
+                        (255, 255, 255, 210),
+                        lw + 2,
+                        valley=(pol == "V"),
+                    )
             for (ax, ay), (bx, by), pol in next_step.crease_segments:
                 seg_col = col
                 if is_mv_colored:
-                    seg_col = (29, 78, 216, 245) if pol == "V" else (190, 18, 60, 245)
+                    seg_col = (29, 78, 216, 248) if pol == "V" else (190, 18, 60, 248)
                 _draw_styled_line(
                     cdraw,
                     (ax * cell_s_vis, ay * cell_s_vis),
@@ -1024,26 +1182,50 @@ def _render_state_diagram(
                     lw,
                     valley=(pol == "V"),
                 )
-            mov_pts_pre = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
-            show_arrow = (
-                next_step.fold_type not in ("precrease", "turn_over", "rotate")
-                and not (next_step.fold_type == "cp_collapse" and len(next_step.moved_tri_ids) > 0.7 * len(state))
-            )
-            if show_arrow and mov_pts_pre and step_idx + 1 < len(active_states):
-                nxt_state = active_states[step_idx + 1]
-                mov_pts_post = [nxt_state[tid].pos_4x for tid in next_step.moved_tri_ids]
-                mx0 = sum(p[0] for p in mov_pts_pre) / len(mov_pts_pre)
-                my0 = sum(p[1] for p in mov_pts_pre) / len(mov_pts_pre)
-                mx1 = sum(p[0] for p in mov_pts_post) / len(mov_pts_post)
-                my1 = sum(p[1] for p in mov_pts_post) / len(mov_pts_post)
-                scale4 = 4.0 * subgrid
-                _draw_arrow(
-                    cdraw,
-                    ((mx0 / scale4) * cell_s_vis, (my0 / scale4) * cell_s_vis),
-                    ((mx1 / scale4) * cell_s_vis, (my1 / scale4) * cell_s_vis),
-                    col,
-                    max(2, lw),
+            if collapse_diagram:
+                for vx, vy in _extract_collapse_pinch_vertices(next_step):
+                    _draw_pinch_vertex_marker(
+                        cdraw,
+                        (vx * cell_s_vis, vy * cell_s_vis),
+                        max(4.5, lw * 1.45),
+                    )
+                arrows = (
+                    list(push_arrows_grid)
+                    if push_arrows_grid is not None
+                    else (
+                        _extract_collapse_push_arrows(state, active_states[step_idx + 1], next_step, subgrid)
+                        if step_idx + 1 < len(active_states)
+                        else []
+                    )
                 )
+                for (sx_g, sy_g), (ex_g, ey_g) in arrows:
+                    _draw_hollow_push_arrow(
+                        cdraw,
+                        (sx_g * cell_s_vis, sy_g * cell_s_vis),
+                        (ex_g * cell_s_vis, ey_g * cell_s_vis),
+                        max(2, lw),
+                    )
+            else:
+                mov_pts_pre = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
+                show_arrow = (
+                    next_step.fold_type not in ("precrease", "turn_over", "rotate")
+                    and not (next_step.fold_type == "cp_collapse" and len(next_step.moved_tri_ids) > 0.7 * len(state))
+                )
+                if show_arrow and mov_pts_pre and step_idx + 1 < len(active_states):
+                    nxt_state = active_states[step_idx + 1]
+                    mov_pts_post = [nxt_state[tid].pos_4x for tid in next_step.moved_tri_ids]
+                    mx0 = sum(p[0] for p in mov_pts_pre) / len(mov_pts_pre)
+                    my0 = sum(p[1] for p in mov_pts_pre) / len(mov_pts_pre)
+                    mx1 = sum(p[0] for p in mov_pts_post) / len(mov_pts_post)
+                    my1 = sum(p[1] for p in mov_pts_post) / len(mov_pts_post)
+                    scale4 = 4.0 * subgrid
+                    _draw_arrow(
+                        cdraw,
+                        ((mx0 / scale4) * cell_s_vis, (my0 / scale4) * cell_s_vis),
+                        ((mx1 / scale4) * cell_s_vis, (my1 / scale4) * cell_s_vis),
+                        col,
+                        max(2, lw),
+                    )
         else:
             (gx0, gy0), (gx1, gy1) = next_step.crease_endpoints_grid(gw, subgrid, grid_h=gh)
             lx0, ly0 = gx0 * cell_s_vis, gy0 * cell_s_vis
@@ -1051,15 +1233,29 @@ def _render_state_diagram(
             dashed = next_step.valley and (next_step.fold_type not in ("inside_reverse", "sink"))
             _draw_styled_line(cdraw, (lx0, ly0), (lx1, ly1), col, lw, valley=dashed)
 
-            mov_pts = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
-            if mov_pts:
-                mx4 = sum(p[0] for p in mov_pts) / len(mov_pts)
-                my4 = sum(p[1] for p in mov_pts) / len(mov_pts)
-                rx4, ry4 = reflect_4x(next_step.kind, next_step.param, int(round(mx4)), int(round(my4)))
-                scale4 = 4.0 * subgrid
-                sx, sy = (mx4 / scale4) * cell_s_vis, (my4 / scale4) * cell_s_vis
-                ex, ey = (rx4 / scale4) * cell_s_vis, (ry4 / scale4) * cell_s_vis
-                _draw_arrow(cdraw, (sx, sy), (ex, ey), col, max(2, lw))
+            if collapse_diagram and step_idx + 1 < len(active_states):
+                arrows = (
+                    list(push_arrows_grid)
+                    if push_arrows_grid is not None
+                    else _extract_collapse_push_arrows(state, active_states[step_idx + 1], next_step, subgrid)
+                )
+                for (sx_g, sy_g), (ex_g, ey_g) in arrows:
+                    _draw_hollow_push_arrow(
+                        cdraw,
+                        (sx_g * cell_s_vis, sy_g * cell_s_vis),
+                        (ex_g * cell_s_vis, ey_g * cell_s_vis),
+                        max(2, lw),
+                    )
+            else:
+                mov_pts = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
+                if mov_pts:
+                    mx4 = sum(p[0] for p in mov_pts) / len(mov_pts)
+                    my4 = sum(p[1] for p in mov_pts) / len(mov_pts)
+                    rx4, ry4 = reflect_4x(next_step.kind, next_step.param, int(round(mx4)), int(round(my4)))
+                    scale4 = 4.0 * subgrid
+                    sx, sy = (mx4 / scale4) * cell_s_vis, (my4 / scale4) * cell_s_vis
+                    ex, ey = (rx4 / scale4) * cell_s_vis, (ry4 / scale4) * cell_s_vis
+                    _draw_arrow(cdraw, (sx, sy), (ex, ey), col, max(2, lw))
 
     fdraw = ImageDraw.Draw(composed)
     fdraw.rectangle([(0, 0), (canvas_w - 1, canvas_h - 1)], outline=(148, 163, 184, 255), width=2)
@@ -1162,6 +1358,56 @@ def _draw_arrow(
     draw.polygon([e_pt, p_left, p_right], fill=color)
     r = max(2.5, width * 1.2)
     draw.ellipse([(s_pt[0] - r, s_pt[1] - r), (s_pt[0] + r, s_pt[1] + r)], fill=color)
+
+
+def _draw_hollow_push_arrow(
+    draw: ImageDraw.ImageDraw,
+    start: Tuple[float, float],
+    end: Tuple[float, float],
+    width: int,
+    outline_color: Tuple[int, int, int, int] = (15, 23, 42, 248),
+) -> None:
+    """Draw a standard Yoshizawa-Randlett hollow (white-filled) push/collapse arrow."""
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    dist = math.hypot(dx, dy)
+    if dist < 12.0:
+        return
+    ux, uy = dx / dist, dy / dist
+    px, py = -uy, ux
+
+    shaft_half = max(3.2, min(dist * 0.13, width * 1.25))
+    head_half = shaft_half * 2.15
+    head_len = min(dist * 0.44, max(head_half * 1.35, width * 3.6))
+    neck_len = max(2.0, dist - head_len)
+
+    p0 = (start[0] + px * shaft_half, start[1] + py * shaft_half)
+    p1 = (start[0] + ux * neck_len + px * shaft_half, start[1] + uy * neck_len + py * shaft_half)
+    p2 = (start[0] + ux * neck_len + px * head_half, start[1] + uy * neck_len + py * head_half)
+    p3 = end
+    p4 = (start[0] + ux * neck_len - px * head_half, start[1] + uy * neck_len - py * head_half)
+    p5 = (start[0] + ux * neck_len - px * shaft_half, start[1] + uy * neck_len - py * shaft_half)
+    p6 = (start[0] - px * shaft_half, start[1] - py * shaft_half)
+    poly = [p0, p1, p2, p3, p4, p5, p6]
+
+    out_w = max(2, int(round(width * 0.72)))
+    # Crisp outer white halo so the dark border pops over dark artwork
+    draw.line(poly + [poly[0]], fill=(255, 255, 255, 215), width=out_w + 3, joint="curve")
+    draw.polygon(poly, fill=(255, 255, 255, 248))
+    draw.line(poly + [poly[0]], fill=outline_color, width=out_w, joint="curve")
+
+
+def _draw_pinch_vertex_marker(
+    draw: ImageDraw.ImageDraw,
+    center: Tuple[float, float],
+    radius: float,
+) -> None:
+    """Draw a crisp Yoshizawa-Randlett pinch/intersection landmark ring at `center`."""
+    cx, cy = center
+    r_out = radius + 1.5
+    draw.ellipse([(cx - r_out, cy - r_out), (cx + r_out, cy + r_out)], fill=(255, 255, 255, 225))
+    draw.ellipse([(cx - radius, cy - radius), (cx + radius, cy + radius)], fill=(15, 23, 42, 240))
+    r_in = max(1.8, radius * 0.52)
+    draw.ellipse([(cx - r_in, cy - r_in), (cx + r_in, cy + r_in)], fill=(255, 255, 255, 252))
 
 
 def _draw_turn_over_icon(
@@ -1393,19 +1639,22 @@ def render_solution_image(
         legend_parts.append("AMBER/TEAL/PINK = COMPOUND")
     from .perspective3d import render_3d_step_diagram, should_render_3d
 
+    has_collapse_steps = any(s.fold_type in MULTI_CREASE_COLLAPSE_TYPES for s in g_steps)
     has_3d_steps = opts.show_3d_diagrams and any(should_render_3d(s) for s in g_steps)
     if any(s.fold_type == "cp_collapse" for s in g_steps):
         legend_parts.append("CYAN = CP COLLAPSE")
+    if has_collapse_steps:
+        legend_parts.append("HOLLOW ARROW = PUSH / COLLAPSE")
     if len(g_steps) > 1 or any(
         s.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse", "sink") for s in g_steps
     ):
         legend_parts.append("DOTTED = POCKET / HIDDEN LAYER")
     if has_3d_steps:
-        legend_parts.append("3D VIEW = COMPLEX FOLDS")
+        legend_parts.append("3D / IN PROGRESS = COMPLEX FOLDS" if has_collapse_steps else "3D VIEW = COMPLEX FOLDS")
     legend = "  •  ".join(legend_parts)
 
     legend_font = _load_font(max(9, int(0.095 * dpi)), mono=True)
-    for scale in (0.095, 0.082, 0.072, 0.064, 0.056):
+    for scale in (0.095, 0.082, 0.072, 0.064, 0.056, 0.050, 0.044):
         cand_font = _load_font(max(7, int(scale * dpi)), mono=True)
         lbox = draw.textbbox((0, 0), legend, font=cand_font)
         legend_font = cand_font
@@ -1426,23 +1675,72 @@ def render_solution_image(
         draw_overlays=False,
     )
 
-    # Cards include Step 1..S (each showing state before fold + crease & arrow) + Final Solved Front & Back
-    total_cards = len(g_steps) + 2
-    cols = 3 if total_cards <= 9 else 4
+    # Build ordered solution card list:
+    # Multi-crease collapses expand into a standard 2-panel Yoshizawa-Randlett sequence:
+    #   Na: 2D active M/V creases + pinch markers + hollow push-in arrows
+    #   Nb: Clean de-cluttered 3D "IN PROGRESS" collapse view
+    cards: List[Tuple[str, Optional[int]]] = []
+    for s_idx, st in enumerate(g_steps):
+        if (
+            opts.show_3d_diagrams
+            and st.fold_type in MULTI_CREASE_COLLAPSE_TYPES
+            and should_render_3d(st)
+            and (s_idx + 1 < len(g_states))
+        ):
+            cards.append(("collapse_creases", s_idx))
+            cards.append(("collapse_in_progress", s_idx))
+        else:
+            cards.append(("step", s_idx))
+    cards.append(("solved_front", None))
+    cards.append(("solved_back", None))
+
+    total_cards = len(cards)
+    cols = 3 if total_cards <= 9 else (4 if total_cards <= 16 else 5)
     rows = math.ceil(total_cards / cols)
 
     avail_h = ph - int(1.35 * dpi)
-    gap_x = int(0.18 * dpi)
-    gap_y = int(0.18 * dpi)
+    gap_x = int((0.18 if cols <= 3 else 0.14) * dpi)
+    gap_y = int((0.18 if rows <= 3 else 0.14) * dpi)
     card_w = (avail_w - (cols - 1) * gap_x) // cols
     card_h = (avail_h - (rows - 1) * gap_y) // rows
     card_h = min(card_h, int(card_w * 1.48))
     diag_px = min(card_w - int(0.16 * dpi), int(card_h * 0.66))
 
+    if cols >= 4:
+        f_step = _load_font(max(8, int(0.072 * dpi)), bold=False)
+    line_h = int((0.105 if cols <= 3 else 0.092) * dpi)
+    title_max_w = card_w - int(0.18 * dpi)
+    title_font_scales = (0.095, 0.086, 0.078, 0.070, 0.062) if cols <= 3 else (0.082, 0.074, 0.066, 0.058)
+
+    def _fit_title_font(text: str) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        chosen_f = f_step_b
+        for sc in title_font_scales:
+            cf = _load_font(max(8, int(sc * dpi)), bold=True)
+            tb = draw.textbbox((0, 0), text, font=cf)
+            chosen_f = cf
+            if (tb[2] - tb[0]) <= title_max_w:
+                break
+        return chosen_f
+
+    push_arrows_cache: Dict[int, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
+
+    def _get_push_arrows(s_idx: int) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+        if s_idx not in push_arrows_cache:
+            if s_idx + 1 < len(g_states):
+                push_arrows_cache[s_idx] = _extract_collapse_push_arrows(
+                    g_states[s_idx],
+                    g_states[s_idx + 1],
+                    g_steps[s_idx],
+                    design.subgrid,
+                )
+            else:
+                push_arrows_cache[s_idx] = []
+        return push_arrows_cache[s_idx]
+
     start_y = int(0.98 * dpi)
-    for idx in range(total_cards):
-        r = idx // cols
-        c = idx % cols
+    for card_idx, (card_kind, s_idx) in enumerate(cards):
+        r = card_idx // cols
+        c = card_idx % cols
         cx = margin_x + c * (card_w + gap_x)
         cy = start_y + r * (card_h + gap_y)
 
@@ -1457,44 +1755,98 @@ def render_solution_image(
         dx = cx + (card_w - diag_px) // 2
         dy = cy + int(0.08 * dpi)
 
-        if idx < len(g_steps):
-            st = g_steps[idx]
+        if card_kind in ("step", "collapse_creases", "collapse_in_progress") and s_idx is not None:
+            st = g_steps[s_idx]
             kind_tag, badge_col, badge_tint = _step_style(st)
-            if opts.show_3d_diagrams and should_render_3d(st) and (idx + 1 < len(g_states)):
-                diag = render_3d_step_diagram(
-                    unfolded_clean,
-                    design,
-                    g_states[idx],
-                    g_states[idx + 1],
-                    st,
-                    diag_px,
-                    badge_col,
-                    badge_tint,
-                    opts=opts,
-                )
-            else:
+            if card_kind == "collapse_creases":
+                p_arrows = _get_push_arrows(s_idx)
                 diag = _render_state_diagram(
                     unfolded_clean,
                     design,
-                    idx,
+                    s_idx,
                     st,
                     diag_px,
                     opts,
                     flip_back=False,
                     states_by_step=g_states,
+                    collapse_diagram=True,
+                    push_arrows_grid=p_arrows,
                 )
+                title_line = f"Step {st.step_index}a: {kind_tag} — CREASES"
+                if st.fold_type == "cp_collapse":
+                    desc_txt = (
+                        "Pinch M/V creases (red = mountain, blue = valley) "
+                        "and push flaps inward along hollow arrows."
+                    )
+                else:
+                    desc_txt = st.description.split(": ", 1)[-1]
+            elif card_kind == "collapse_in_progress":
+                p_arrows = _get_push_arrows(s_idx)
+                diag = render_3d_step_diagram(
+                    unfolded_clean,
+                    design,
+                    g_states[s_idx],
+                    g_states[s_idx + 1],
+                    st,
+                    diag_px,
+                    badge_col,
+                    badge_tint,
+                    opts=opts,
+                    in_progress=True,
+                    push_arrows_grid=p_arrows,
+                )
+                title_line = f"Step {st.step_index}b: {kind_tag} — IN PROGRESS"
+                if st.fold_type == "cp_collapse":
+                    desc_txt = (
+                        "In progress: bring pleated ridges together as shown, "
+                        "then press flat into the packet."
+                    )
+                else:
+                    desc_txt = "In progress: guide creases together as shown, then flatten cleanly."
+            else:
+                if opts.show_3d_diagrams and should_render_3d(st) and (s_idx + 1 < len(g_states)):
+                    diag = render_3d_step_diagram(
+                        unfolded_clean,
+                        design,
+                        g_states[s_idx],
+                        g_states[s_idx + 1],
+                        st,
+                        diag_px,
+                        badge_col,
+                        badge_tint,
+                        opts=opts,
+                    )
+                else:
+                    is_collapse_2d = st.fold_type in MULTI_CREASE_COLLAPSE_TYPES
+                    diag = _render_state_diagram(
+                        unfolded_clean,
+                        design,
+                        s_idx,
+                        st,
+                        diag_px,
+                        opts,
+                        flip_back=False,
+                        states_by_step=g_states,
+                        collapse_diagram=is_collapse_2d,
+                        push_arrows_grid=_get_push_arrows(s_idx) if is_collapse_2d else None,
+                    )
+                title_line = f"Step {st.step_index}: {kind_tag}"
+                desc_txt = st.description.split(": ", 1)[-1]
+
             page.paste(diag, (dx, dy))
-            title_line = f"Step {st.step_index}: {kind_tag}"
-            draw.text((cx + int(0.09 * dpi), dy + diag_px + int(0.05 * dpi)), title_line, fill=badge_col, font=f_step_b)
-            wrapped = _wrap_text(st.description.split(": ", 1)[-1], f_step, card_w - int(0.18 * dpi), draw)
+            t_font = _fit_title_font(title_line)
+            draw.text((cx + int(0.09 * dpi), dy + diag_px + int(0.05 * dpi)), title_line, fill=badge_col, font=t_font)
+            if desc_txt:
+                desc_txt = desc_txt[0].upper() + desc_txt[1:]
+            wrapped = _wrap_text(desc_txt, f_step, title_max_w, draw)
             for l_i, ln in enumerate(wrapped[:3]):
                 draw.text(
-                    (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi) + l_i * int(0.105 * dpi)),
+                    (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi) + l_i * line_h),
                     ln,
                     fill=(51, 65, 85),
                     font=f_step,
                 )
-        elif idx == len(g_steps):
+        elif card_kind == "solved_front":
             diag = _render_state_diagram(
                 unfolded_clean,
                 design,
@@ -1506,11 +1858,12 @@ def render_solution_image(
                 states_by_step=g_states,
             )
             page.paste(diag, (dx, dy))
+            t_font = _fit_title_font("Solved — Front Side")
             draw.text(
                 (cx + int(0.09 * dpi), dy + diag_px + int(0.05 * dpi)),
                 "Solved — Front Side",
                 fill=(21, 128, 61),
-                font=f_step_b,
+                font=t_font,
             )
             draw.text(
                 (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi)),
@@ -1530,11 +1883,12 @@ def render_solution_image(
                 states_by_step=g_states,
             )
             page.paste(diag, (dx, dy))
+            t_font = _fit_title_font("Solved — Reverse Side")
             draw.text(
                 (cx + int(0.09 * dpi), dy + diag_px + int(0.05 * dpi)),
                 "Solved — Reverse Side",
                 fill=(15, 23, 42),
-                font=f_step_b,
+                font=t_font,
             )
             draw.text(
                 (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi)),

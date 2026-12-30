@@ -2116,6 +2116,66 @@ def _solve_connected_sheet_xpbd(
                 break
     if kfs is None:
         return None
+    # Post-solve stacked-layer Z-ordering relaxation on shared vertices so overlapping
+    # sheets never pass through or bury upper layers during the closing half of the
+    # collapse, while preserving 0.000 seam tear and negligible edge strain.
+    post_stacks: Dict[Tuple[int, int], List[int]] = {}
+    for t_idx in range(num_tris):
+        vb = v_b[t_idx]
+        sk = (
+            int(math.floor((vb[0][0] + vb[1][0] + vb[2][0]) * 4.0 + 0.5)),
+            int(math.floor((vb[0][1] + vb[1][1] + vb[2][1]) * 4.0 + 0.5)),
+        )
+        post_stacks.setdefault(sk, []).append(t_idx)
+    sp_list: List[Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, ...], Tuple[int, ...], float, float]] = []
+    gap_scale = 0.08 / max(1e-6, max_zdist)
+    for sk in sorted(post_stacks):
+        tids_s = post_stacks[sk]
+        if len(tids_s) < 2:
+            continue
+        tids_s.sort(key=lambda ti: (z_b[ti], ti))
+        for si in range(len(tids_s) - 1):
+            t_lo = tids_s[si]
+            t_hi = tids_s[si + 1]
+            dzb = z_b[t_hi] - z_b[t_lo]
+            if dzb <= 1e-9:
+                continue
+            v_lo = tri_svs[t_lo]
+            v_hi = tri_svs[t_hi]
+            hi_only = tuple(v for v in v_hi if v not in v_lo and not pinned_arr[v])
+            lo_only = tuple(v for v in v_lo if v not in v_hi and not pinned_arr[v])
+            if not hi_only and not lo_only:
+                continue
+            min_gap = max(0.002, dzb * gap_scale)
+            inv_d = 3.0 / float(len(lo_only) + len(hi_only))
+            sp_list.append((v_lo, v_hi, lo_only, hi_only, min_gap, inv_d))
+    if sp_list:
+        n_kf = len(kfs)
+        for ki in range(1, n_kf):
+            u_k = ki / float(max(1, n_kf - 1))
+            if u_k < 0.45:
+                continue
+            kf = kfs[ki]
+            w_k = 1.0 if u_k >= 0.70 else ((u_k - 0.45) / 0.25)
+            stiff_z = 0.75 * w_k
+            for _ in range(24):
+                any_fix = False
+                for v_lo, v_hi, lo_only, hi_only, min_gap, inv_d in sp_list:
+                    l0, l1, l2 = kf[v_lo[0]], kf[v_lo[1]], kf[v_lo[2]]
+                    h0, h1, h2 = kf[v_hi[0]], kf[v_hi[1]], kf[v_hi[2]]
+                    dx_c = (h0[0] + h1[0] + h2[0] - l0[0] - l1[0] - l2[0]) * (1.0 / 3.0)
+                    dy_c = (h0[1] + h1[1] + h2[1] - l0[1] - l1[1] - l2[1]) * (1.0 / 3.0)
+                    if dx_c * dx_c + dy_c * dy_c < 0.28:
+                        dz_c = (h0[2] + h1[2] + h2[2] - l0[2] - l1[2] - l2[2]) * (1.0 / 3.0)
+                        if dz_c < min_gap:
+                            corr = stiff_z * (min_gap - dz_c) * inv_d
+                            for vh in hi_only:
+                                kf[vh][2] += corr
+                            for vl in lo_only:
+                                kf[vl][2] -= corr
+                            any_fix = True
+                if not any_fix:
+                    break
     return {
         "kfs": kfs,
         "tri_svs": tri_svs,
@@ -3577,6 +3637,7 @@ def _eval_cp_pose_chain_3d(
         ]
         w_a = 1.0 - _smooth_ramp(u, 0.04, 0.12)
         w_b = _smooth_ramp(u, 0.92, 1.0)
+        z_deflate = 1.0 - _smooth_ramp(u, 0.78, 0.98)
         xpbd_flat_ends = w_a >= 0.999999 or w_b >= 0.999999
         u_z = u * u * (3.0 - 2.0 * u)
         sh_z = math.sin(math.pi * u)
@@ -3592,7 +3653,7 @@ def _eval_cp_pose_chain_3d(
                 pv = p_v[sv_t[k]]
                 x = pv[0]
                 y = pv[1]
-                z = pv[2] + zb_lin
+                z = pv[2] * z_deflate + zb_lin
                 if w_a > 0.0:
                     x = x * (1.0 - w_a) + va_t[k][0] * w_a
                     y = y * (1.0 - w_a) + va_t[k][1] * w_a
@@ -10694,6 +10755,8 @@ def render_3d_step_diagram(
     step_tint: Tuple[int, int, int, int],
     opts: Optional[PrintOptions] = None,
     progress: Optional[float] = None,
+    in_progress: bool = False,
+    push_arrows_grid: Optional[Sequence[Tuple[Vec2, Vec2]]] = None,
 ) -> Image.Image:
     """Render a crisp 3D perspective illustration of a complex folding step."""
     # Slight internal supersampling for crisp edges & text
@@ -10930,20 +10993,56 @@ def render_3d_step_diagram(
 
     # 5. Overlay 3D crease lines along the active hinges
     odraw = ImageDraw.Draw(canvas)
-    is_mv_colored = step.fold_type in ("cp_collapse", "weave_tuck", "miter_squash", "twist")
+    is_mv_colored = step.fold_type in (
+        "cp_collapse",
+        "weave_tuck",
+        "miter_squash",
+        "twist",
+        "waterbomb",
+        "squash",
+        "swivel",
+    )
+    crease_lw = max(1, int(round(lw * 0.55))) if in_progress else lw
+    crease_alpha = 185 if in_progress else 240
     for p0_3d, p1_3d, pol in scene.creases_3d:
         q0 = cam.project(p0_3d)[:2]
         q1 = cam.project(p1_3d)[:2]
         seg_col = (
-            (29, 78, 216, 240) if pol == "V" else (190, 18, 60, 240)
-        ) if is_mv_colored else (*step_rgb, 240)
-        _draw_3d_dashed_line(odraw, q0, q1, seg_col, lw, valley=(pol == "V"))
+            (29, 78, 216, crease_alpha) if pol == "V" else (190, 18, 60, crease_alpha)
+        ) if is_mv_colored else (*step_rgb, crease_alpha)
+        _draw_3d_dashed_line(odraw, q0, q1, seg_col, crease_lw, valley=(pol == "V"))
 
     # 6. Overlay 3D curved motion/tuck arrow (when not already occluded under lifted flap) + upward LIFT arrow
     if scene.motion_arc_3d and not tuck_under_lifted:
         arc_2d = [cam.project(p)[:2] for p in scene.motion_arc_3d]
         aw = max(3, lw + 1)
         _draw_curved_3d_arrow(odraw, arc_2d, (*step_rgb, 250), aw)
+    elif in_progress and push_arrows_grid:
+        from .renderer import _draw_hollow_push_arrow
+
+        max_scene_z = max((v[2] for tri in scene.tris for v in tri.verts_3d), default=0.35)
+        for p0_g, p1_g in push_arrows_grid:
+            x0_raw = (float(gw) - p0_g[0]) if scene.folds_under else p0_g[0]
+            x1_raw = (float(gw) - p1_g[0]) if scene.folds_under else p1_g[0]
+            y0_raw, y1_raw = p0_g[1], p1_g[1]
+            # Shift forward slightly so the 3D arrow sits over the mid-collapse flap rather than empty tabletop
+            dx_a = x1_raw - x0_raw
+            dy_a = y1_raw - y0_raw
+            x0_a = x0_raw + 0.35 * dx_a
+            y0_a = y0_raw + 0.35 * dy_a
+            x1_a = x1_raw + 0.20 * dx_a
+            y1_a = y1_raw + 0.20 * dy_a
+            mx_a, my_a = 0.5 * (x0_a + x1_a), 0.5 * (y0_a + y1_a)
+            local_z = 0.0
+            for tri in scene.tris:
+                for vx, vy, vz in tri.verts_3d:
+                    if (vx - mx_a) * (vx - mx_a) + (vy - my_a) * (vy - my_a) <= 2.25:
+                        if vz > local_z:
+                            local_z = vz
+            z_arr = (local_z if local_z > 1e-4 else max_scene_z * 0.75) + 0.16
+            q0 = cam.project((x0_a, y0_a, z_arr))[:2]
+            q1 = cam.project((x1_a, y1_a, z_arr))[:2]
+            _draw_hollow_push_arrow(odraw, q0, q1, max(2, lw))
 
     if scene.lift_arrow_3d:
         la0 = cam.project(scene.lift_arrow_3d[0])[:2]
@@ -10951,9 +11050,14 @@ def render_3d_step_diagram(
         mid = (0.5 * (la0[0] + la1[0]), 0.5 * (la0[1] + la1[1]))
         _draw_curved_3d_arrow(odraw, [la0, mid, la1], (15, 118, 110, 240), max(2, lw))
 
-    # 7. Crisp "3D VIEW" / "3D UNDERSIDE" corner pill badge + frame border
+    # 7. Crisp "3D VIEW" / "IN PROGRESS" corner pill badge + frame border
     badge_font = _load_font(max(10, render_px // 30), bold=True)
-    badge_txt = "3D UNDERSIDE" if scene.folds_under else "3D VIEW"
+    if in_progress:
+        badge_txt = "IN PROGRESS • BACK" if scene.folds_under else "IN PROGRESS"
+        badge_bg = (3, 105, 161, 215)
+    else:
+        badge_txt = "3D UNDERSIDE" if scene.folds_under else "3D VIEW"
+        badge_bg = (15, 23, 42, 205)
     tb = odraw.textbbox((0, 0), badge_txt, font=badge_font)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
     pad_x, pad_y = max(6, render_px // 65), max(3, render_px // 110)
@@ -10961,7 +11065,7 @@ def render_3d_step_diagram(
     odraw.rounded_rectangle(
         [(bx, by), (bx + tw + 2 * pad_x, by + th + 2 * pad_y)],
         radius=max(4, render_px // 80),
-        fill=(15, 23, 42, 205),
+        fill=badge_bg,
     )
     odraw.text((bx + pad_x, by + pad_y - tb[1]), badge_txt, fill=(255, 255, 255, 248), font=badge_font)
 
