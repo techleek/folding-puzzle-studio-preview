@@ -465,7 +465,7 @@
     selectedSample: "red_panda",
     uploadedFile: null,
     difficulty: "medium",
-    backColor: "#1E293B",
+    backColor: "#BAE6FD",
     design: null,
     unfoldedCleanImg: null,
     simStep: 0,
@@ -2543,7 +2543,7 @@
     doneBtn.className = "step-item" + (state.simStep === gSteps.length ? " active" : "");
     doneBtn.innerHTML = `
       <span class="step-badge done">COMPLETED ${tw}×${th} ${tw === th ? "SQUARE" : "RECTANGLE"}</span>
-      <span class="step-desc">Picture reassembled on Front; solid dark squares on Reverse!</span>
+      <span class="step-desc">Picture reassembled on Front; solid back squares on Reverse!</span>
     `;
     doneBtn.addEventListener("click", () => {
       stopPlayback();

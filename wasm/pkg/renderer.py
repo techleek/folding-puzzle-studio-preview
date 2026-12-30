@@ -104,7 +104,7 @@ class PrintOptions:
     dpi: int = 300
     puzzle_inches: float = 6.0
     cell_px: int = 240  # Must be even; 240 * 8 = 1920 px crisp master square
-    back_color: str = "#1E293B"  # Rich slate-navy solid back squares
+    back_color: str = "#BAE6FD"  # Light sky-blue ink-saving solid back squares
     gray_color: str = "#CBD5E1"  # Neutral origami gray interior squares
     grid_color: str = "#64748B"
     show_grid: bool = True
@@ -659,7 +659,7 @@ def render_printable_puzzle_page(
             f"1. Cut cleanly along the outer {sheet_shape} border ({cut_w_in:.1f}\" × {cut_h_in:.1f}\").",
             f"2. Fold into a flat {design.target_w}×{design.target_h} {targ_shape} using horizontal, vertical, or 45° diagonal creases{half_note}:",
             "   • FRONT SIDE must show the complete reassembled picture.",
-            "   • BACK SIDE must show ONLY the solid dark-colored squares (all gray squares fold inside).",
+            "   • BACK SIDE must show ONLY the solid colored back squares (all gray squares fold inside).",
         ]
         f_sub = _load_font(max(12, int(0.11 * dpi)), bold=False)
         f_foot = _load_font(max(11, int(0.105 * dpi)), bold=False)
@@ -2601,7 +2601,7 @@ def render_solution_image(
             )
             draw.text(
                 (cx + int(0.09 * dpi), dy + diag_px + int(0.17 * dpi)),
-                f"Solid {design.target_w}×{design.target_h} dark squares.",
+                f"Solid {design.target_w}×{design.target_h} back squares.",
                 fill=(51, 65, 85),
                 font=f_step,
             )
