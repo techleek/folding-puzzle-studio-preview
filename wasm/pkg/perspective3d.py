@@ -10744,6 +10744,196 @@ def _sort_scene_tris(
     return [ordered_base[idx] for cid in ordered_cids for idx in sccs[cid]]
 
 
+def _find_tri_bary_for_grid_pt(
+    pre_state: Sequence[TriangleState],
+    pt_grid: Vec2,
+    subgrid: int = 1,
+) -> Optional[Tuple[int, Tuple[float, float, float]]]:
+    """Find the top-most triangle in `pre_state` containing `pt_grid` (with nearest-vertex fallback)."""
+    if not pre_state:
+        return None
+    px2 = pt_grid[0] * 2.0 * max(1, subgrid)
+    py2 = pt_grid[1] * 2.0 * max(1, subgrid)
+    best_in: Optional[Tuple[int, int, Tuple[float, float, float]]] = None
+    best_near: Optional[Tuple[float, int, int, Tuple[float, float, float]]] = None
+    for ts in pre_state:
+        v = ts.verts_2x
+        x0, y0 = float(v[0][0]), float(v[0][1])
+        x1, y1 = float(v[1][0]), float(v[1][1])
+        x2, y2 = float(v[2][0]), float(v[2][1])
+        den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(den) > 1e-9:
+            w0 = ((y1 - y2) * (px2 - x2) + (x2 - x1) * (py2 - y2)) / den
+            w1 = ((y2 - y0) * (px2 - x2) + (x0 - x2) * (py2 - y2)) / den
+            w2 = 1.0 - w0 - w1
+            if w0 >= -0.05 and w1 >= -0.05 and w2 >= -0.05:
+                cw0, cw1, cw2 = max(0.0, w0), max(0.0, w1), max(0.0, w2)
+                s = cw0 + cw1 + cw2
+                w = (cw0 / s, cw1 / s, cw2 / s) if s > 1e-9 else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+                if best_in is None or ts.z > best_in[0]:
+                    best_in = (ts.z, ts.tri_id, w)
+        for k, (vx, vy) in enumerate(v):
+            d2 = (vx - px2) ** 2 + (vy - py2) ** 2
+            w_v = (1.0 if k == 0 else 0.0, 1.0 if k == 1 else 0.0, 1.0 if k == 2 else 0.0)
+            cand_n = (d2, -ts.z, ts.tri_id, w_v)
+            if best_near is None or cand_n[:2] < best_near[:2]:
+                best_near = cand_n
+    if best_in is not None:
+        return best_in[1], best_in[2]
+    if best_near is not None:
+        return best_near[2], best_near[3]
+    return None
+
+
+def _eval_tri_3d(
+    tri_map: Mapping[int, ProjectedTri3D],
+    tid: int,
+    w: Tuple[float, float, float],
+) -> Optional[Vec3]:
+    tri = tri_map.get(tid)
+    if tri is None:
+        return None
+    pts = tri.verts_3d
+    return (
+        w[0] * pts[0][0] + w[1] * pts[1][0] + w[2] * pts[2][0],
+        w[0] * pts[0][1] + w[1] * pts[1][1] + w[2] * pts[2][1],
+        w[0] * pts[0][2] + w[1] * pts[1][2] + w[2] * pts[2][2],
+    )
+
+
+def _draw_phase_dashed_3d_line(
+    draw: ImageDraw.ImageDraw,
+    p0: Vec2,
+    p1: Vec2,
+    color: Tuple[int, int, int, int],
+    width: int,
+    valley: bool,
+) -> None:
+    """Draw a canonical-direction dashed (valley) or dash-dot (mountain) segment so adjacent triangles align."""
+    va, vb = (p0, p1) if (p0[0], p0[1]) <= (p1[0], p1[1]) else (p1, p0)
+    dx, dy = vb[0] - va[0], vb[1] - va[1]
+    dist = math.hypot(dx, dy)
+    if dist < 2.0:
+        return
+    ux, uy = dx / dist, dy / dist
+    dash = max(6.5, width * 3.0)
+    gap = max(4.0, width * 1.9)
+    if valley:
+        period = dash + gap
+        pos = 0.0
+        while pos < dist:
+            s1 = min(dist, pos + dash)
+            if s1 > pos + 0.8:
+                draw.line(
+                    [(va[0] + ux * pos, va[1] + uy * pos), (va[0] + ux * s1, va[1] + uy * s1)],
+                    fill=color,
+                    width=width,
+                )
+            pos += period
+    else:
+        period = dash + gap * 2.0
+        pos = 0.0
+        while pos < dist:
+            s1 = min(dist, pos + dash)
+            if s1 > pos + 0.8:
+                draw.line(
+                    [(va[0] + ux * pos, va[1] + uy * pos), (va[0] + ux * s1, va[1] + uy * s1)],
+                    fill=color,
+                    width=width,
+                )
+            dpos = pos + dash + gap * 0.5
+            if 0.5 <= dpos <= dist - 0.5:
+                r = max(1.3, width * 0.62)
+                cx, cy = va[0] + ux * dpos, va[1] + uy * dpos
+                draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], fill=color)
+            pos += period
+
+
+def _draw_smooth_3d_landmark_arrow(
+    draw: ImageDraw.ImageDraw,
+    pts: Sequence[Vec2],
+    color: Tuple[int, int, int, int],
+    width: int,
+) -> None:
+    if len(pts) < 2:
+        return
+    for i in range(len(pts) - 1):
+        draw.line([pts[i], pts[i + 1]], fill=(255, 255, 255, 235), width=width + 3)
+    for i in range(len(pts) - 1):
+        draw.line([pts[i], pts[i + 1]], fill=color, width=width)
+    p0, p1 = pts[-2], pts[-1]
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    length = math.hypot(dx, dy)
+    if length < 1.0:
+        return
+    ux, uy = dx / length, dy / length
+    px, py = -uy, ux
+    head = max(7.5, width * 3.3)
+    hw = head * 0.56
+    tip = (p1[0] + ux * 2.0, p1[1] + uy * 2.0)
+    b1 = (tip[0] - ux * head + px * hw, tip[1] - uy * head + py * hw)
+    b2 = (tip[0] - ux * head - px * hw, tip[1] - uy * head - py * hw)
+    draw.polygon([tip, b1, b2], fill=color, outline=(255, 255, 255, 235))
+
+
+def _classify_collapse_3d_edges(
+    topo: "SheetTopology",
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    folds_under: bool,
+    include_anchor: bool,
+) -> Tuple[Set[Tuple[int, int]], Dict[Tuple[int, int], str], Set[int], Set[Tuple[int, int]]]:
+    """Classify outer sheet boundaries, active fold creases, and stationary anchor edges using
+    exact unfolded `SheetTopology` edge-slot adjacency (immune to overlapping flat-folded layers)."""
+    from .renderer import _tri_rigid_sig
+
+    n_tris = len(pre_state)
+    outer_sheet_edges: Set[Tuple[int, int]] = set()
+    active_edge_pol: Dict[Tuple[int, int], str] = {}
+    anchor_tids: Set[int] = set()
+    anchor_perim_edges: Set[Tuple[int, int]] = set()
+    if n_tris == 0 or n_tris != len(post_state):
+        return outer_sheet_edges, active_edge_pol, anchor_tids, anchor_perim_edges
+
+    # Map each physical triangle edge slot (tri_id, k) -> adjacent tri_id via unfolded topology.
+    # For distinct vertex slots u, v in {0, 1, 2}, k = (4 - u - v) % 3 satisfies {k, (k+1)%3} == {u, v}.
+    edge_nb: Dict[Tuple[int, int], int] = {}
+    for eid, (t1, t2) in enumerate(topo.edges):
+        if t1 < n_tris and t2 < n_tris:
+            u1, v1 = topo.edge_v_idx_t1[eid]
+            u2, v2 = topo.edge_v_idx_t2[eid]
+            edge_nb[(t1, (4 - u1 - v1) % 3)] = t2
+            edge_nb[(t2, (4 - u2 - v2) % 3)] = t1
+
+    sigs = [_tri_rigid_sig(a, b) for a, b in zip(pre_state, post_state)]
+    for ta in range(n_tris):
+        for k in range(3):
+            tb = edge_nb.get((ta, k))
+            if tb is None:
+                outer_sheet_edges.add((ta, k))
+            elif sigs[ta] != sigs[tb]:
+                hi = ta if post_state[ta].z >= post_state[tb].z else tb
+                pol = "M" if post_state[hi].nz == pre_state[hi].nz else "V"
+                if folds_under:
+                    pol = "V" if pol == "M" else "M"
+                active_edge_pol[(ta, k)] = pol
+
+    if include_anchor:
+        anchor_tids = {
+            ts0.tri_id
+            for ts0 in pre_state
+            if ts0.verts_2x == post_state[ts0.tri_id].verts_2x
+            and ts0.nz == post_state[ts0.tri_id].nz
+        }
+        for ta in anchor_tids:
+            for k in range(3):
+                tb = edge_nb.get((ta, k))
+                if tb is None or tb not in anchor_tids:
+                    anchor_perim_edges.add((ta, k))
+
+    return outer_sheet_edges, active_edge_pol, anchor_tids, anchor_perim_edges
+
+
 def render_3d_step_diagram(
     unfolded_clean: Image.Image,
     design: PuzzleDesign,
@@ -10759,11 +10949,34 @@ def render_3d_step_diagram(
     push_arrows_grid: Optional[Sequence[Tuple[Vec2, Vec2]]] = None,
     badge_label: Optional[str] = None,
     crease_style: str = "normal",
+    collapse_landmarks: Optional[Sequence[Tuple[str, Vec2, Vec2]]] = None,
+    show_anchor_highlight: bool = False,
 ) -> Image.Image:
     """Render a crisp 3D perspective illustration of a complex folding step."""
     # Slight internal supersampling for crisp edges & text
     render_px = max(diagram_px, min(520, int(round(diagram_px * 1.4))))
+    is_collapse_early = crease_style == "in_progress_early"
+    is_collapse_late = crease_style == "in_progress_late"
+    is_collapse_panel = is_collapse_early or is_collapse_late
+    t_eff = _DEFAULT_PROGRESS.get(step.fold_type, 0.50) if progress is None else max(0.0, min(1.0, float(progress)))
+
     scene = build_step_3d_scene(design, pre_state, post_state, step, progress=progress)
+    scene_next: Optional[Step3DScene] = None
+    if is_collapse_early and collapse_landmarks:
+        scene_next = build_step_3d_scene(
+            design,
+            pre_state,
+            post_state,
+            step,
+            progress=min(0.92, t_eff + 0.14),
+        )
+
+    if is_collapse_panel:
+        # Keep top-of-sheet aligned with Panel A (never flipped 180° upside-down on BACK swivels)
+        el = 48.0 if is_collapse_early else 44.0
+        az = -22.0 if (step.fold_type == "swivel" and scene.folds_under) else -24.0
+        scene = replace(scene, elevation_deg=el, azimuth_deg=az)
+
     cam = _fit_camera(scene, render_px, render_px)
 
     gw = design.grid_w
@@ -10773,6 +10986,24 @@ def render_3d_step_diagram(
     sim_h = gh * subgrid
     uv_scale_x = unfolded_clean.width / (2.0 * sim_w)
     uv_scale_y = unfolded_clean.height / (2.0 * sim_h)
+
+    outer_sheet_edges: Set[Tuple[int, int]] = set()
+    active_edge_pol: Dict[Tuple[int, int], str] = {}
+    anchor_tids: Set[int] = set()
+    anchor_perim_edges: Set[Tuple[int, int]] = set()
+    tri_map_3d: Dict[int, ProjectedTri3D] = {t.tri_id: t for t in scene.tris}
+
+    if is_collapse_panel and len(pre_state) == len(post_state) and pre_state:
+        from .engine import get_topology
+
+        topo_c = get_topology(sim_w, sim_h)
+        outer_sheet_edges, active_edge_pol, anchor_tids, anchor_perim_edges = _classify_collapse_3d_edges(
+            topo_c,
+            pre_state,
+            post_state,
+            folds_under=scene.folds_under,
+            include_anchor=is_collapse_early and show_anchor_highlight,
+        )
 
     canvas = Image.new("RGBA", (render_px, render_px), (248, 250, 252, 255))
     draw = ImageDraw.Draw(canvas)
@@ -10806,7 +11037,7 @@ def render_3d_step_diagram(
             cam.project((p[0] + 0.16 * p[2], p[1] + 0.22 * p[2], 0.0))[:2]
             for p in tri.verts_3d
         ]
-        sdraw.polygon(spts, fill=(15, 23, 42, 28))
+        sdraw.polygon(spts, fill=(15, 23, 42, 24 if is_collapse_panel else 28))
     canvas = Image.alpha_composite(canvas, shadow_layer)
 
     # 3. Sort 3D triangles back-to-front via exact ray-plane depth + Tarjan SCC
@@ -10814,10 +11045,11 @@ def render_3d_step_diagram(
     projected_tris = _sort_scene_tris(scene, cam)
 
     # 4. Rasterize each textured + shaded 3D triangle (plus subtle vertical fold-spine strips at t > 0.5)
-    t_eff = _DEFAULT_PROGRESS.get(step.fold_type, 0.50) if progress is None else max(0.0, min(1.0, float(progress)))
     tint_r, tint_g, tint_b, _ = step_tint
     edge_draw = ImageDraw.Draw(canvas)
     lw = max(2, render_px // 115)
+    inpass_lw = max(2, int(round((render_px / 145.0) * (1.0 if is_collapse_early else 0.7))))
+    inpass_crease_alpha = 235 if is_collapse_early else 140
     tuck_under_lifted = (scene.lift_arrow_3d is not None) and (scene.motion_arc_3d is not None)
     arc_2d_tuck: Optional[List[Vec2]] = None
     arc_insert_idx = -1
@@ -10877,8 +11109,13 @@ def render_3d_step_diagram(
                     spine_draw.polygon(q_pts, fill=(216, 223, 232, 235))
 
     unfolded_rgb = unfolded_clean if unfolded_clean.mode == "RGB" else unfolded_clean.convert("RGB")
+    if is_collapse_early:
+        paper_wash = Image.new("RGB", unfolded_rgb.size, (250, 249, 246))
+        unfolded_rgb = Image.blend(unfolded_rgb, paper_wash, 0.18)
+
     _MOVING_TINT_ALPHA = 38.0 / 255.0
     _LIFTED_WHITE_ALPHA = 22.0 / 255.0
+    _ANCHOR_EMERALD_ALPHA = 0.22
 
     def _overlay_blend_params(overlay_mode: int) -> Tuple[float, Tuple[float, float, float]]:
         if overlay_mode == 1:
@@ -10888,6 +11125,9 @@ def render_3d_step_diagram(
             alpha = _LIFTED_WHITE_ALPHA
             ov_w = 255.0 * alpha
             return 1.0 - alpha, (ov_w, ov_w, ov_w)
+        if overlay_mode == 3:
+            alpha = _ANCHOR_EMERALD_ALPHA
+            return 1.0 - alpha, (16.0 * alpha, 185.0 * alpha, 129.0 * alpha)
         return 1.0, (0.0, 0.0, 0.0)
 
     lut_cache: Dict[Tuple[int, int], List[int]] = {}
@@ -10934,7 +11174,12 @@ def render_3d_step_diagram(
 
         orient_normal = normal if ndotv >= 0.0 else (-normal[0], -normal[1], -normal[2])
         diffuse = max(0.0, _v_dot(orient_normal, light_dir))
-        shade = 0.72 + 0.30 * diffuse
+        if is_collapse_early:
+            shade = 0.58 + 0.44 * diffuse
+        elif is_collapse_late:
+            shade = 0.68 + 0.34 * diffuse
+        else:
+            shade = 0.72 + 0.30 * diffuse
 
         xs_2d = (s0[0], s1[0], s2[0])
         ys_2d = (s0[1], s1[1], s2[1])
@@ -10947,11 +11192,14 @@ def render_3d_step_diagram(
         if bw <= 0 or bh <= 0:
             continue
 
-        overlay_mode = (
-            1
-            if tri.is_moving
-            else (2 if (tri.is_lifted_pocket and step.fold_type in ("weave_tuck", "pocket_tuck")) else 0)
-        )
+        if is_collapse_panel:
+            overlay_mode = 3 if (is_collapse_early and tri.tri_id in anchor_tids) else 0
+        else:
+            overlay_mode = (
+                1
+                if tri.is_moving
+                else (2 if (tri.is_lifted_pocket and step.fold_type in ("weave_tuck", "pocket_tuck")) else 0)
+            )
         spts = (s0[:2], s1[:2], s2[:2])
 
         if side_a_visible:
@@ -10976,56 +11224,87 @@ def render_3d_step_diagram(
                 patch = patch.point(_get_rgb_lut(shade, overlay_mode))
             canvas.paste(patch, (bx0, by0), mask)
         else:
-            r_base = min(255, int(round(242 * shade)))
-            g_base = min(255, int(round(246 * shade)))
-            b_base = min(255, int(round(251 * shade)))
+            if is_collapse_panel:
+                r_base = min(255.0, 246.0 * shade)
+                g_base = min(255.0, 242.0 * shade)
+                b_base = min(255.0, 234.0 * shade)
+            else:
+                r_base = min(255.0, 242.0 * shade)
+                g_base = min(255.0, 246.0 * shade)
+                b_base = min(255.0, 251.0 * shade)
             inv_a, ov = _overlay_blend_params(overlay_mode)
             r = min(255, max(0, int(round(r_base * inv_a + ov[0]))))
             g = min(255, max(0, int(round(g_base * inv_a + ov[1]))))
             b = min(255, max(0, int(round(b_base * inv_a + ov[2]))))
             edge_draw.polygon(spts, fill=(r, g, b, 255))
 
-        for k in range(3):
-            if tri.border_edges[k]:
-                ecol = (51, 65, 85, 165) if (tri.is_moving or tri.pocket_side != 0) else (71, 85, 105, 115)
-                edge_draw.line([spts[k], spts[(k + 1) % 3]], fill=ecol, width=1)
+        if is_collapse_panel:
+            for k in range(3):
+                p_a, p_b = spts[k], spts[(k + 1) % 3]
+                is_outer = (tri.tri_id, k) in outer_sheet_edges
+                pol = active_edge_pol.get((tri.tri_id, k))
+                if is_outer:
+                    edge_draw.line([p_a, p_b], fill=(30, 41, 59, 230), width=max(2, inpass_lw))
+                elif tri.border_edges[k]:
+                    edge_draw.line([p_a, p_b], fill=(71, 85, 105, 95), width=1)
+                if pol is not None:
+                    edge_draw.line(
+                        [p_a, p_b],
+                        fill=(71, 85, 105, 90 if is_collapse_early else 60),
+                        width=1,
+                    )
+                    seg_col = (
+                        (29, 78, 216, inpass_crease_alpha)
+                        if pol == "V"
+                        else (190, 18, 60, inpass_crease_alpha)
+                    )
+                    _draw_phase_dashed_3d_line(
+                        edge_draw,
+                        p_a,
+                        p_b,
+                        seg_col,
+                        max(2, inpass_lw) if is_collapse_early else max(1, inpass_lw),
+                        valley=(pol == "V"),
+                    )
+                elif is_collapse_early and (tri.tri_id, k) in anchor_perim_edges:
+                    edge_draw.line([p_a, p_b], fill=(5, 150, 105, 225), width=max(2, inpass_lw))
+        else:
+            for k in range(3):
+                if tri.border_edges[k]:
+                    ecol = (51, 65, 85, 165) if (tri.is_moving or tri.pocket_side != 0) else (71, 85, 105, 115)
+                    edge_draw.line([spts[k], spts[(k + 1) % 3]], fill=ecol, width=1)
 
     if arc_2d_tuck is not None and arc_insert_idx >= len(projected_tris):
         _draw_curved_3d_arrow(edge_draw, arc_2d_tuck, (*step_rgb, 250), max(3, lw + 1))
 
-    # 5. Overlay 3D crease lines along the active hinges
+    # 5. Overlay 3D crease lines along active hinges (skipped on collapse panels where creases are drawn depth-occluded in-pass)
     odraw = ImageDraw.Draw(canvas)
-    is_mv_colored = step.fold_type in (
-        "cp_collapse",
-        "weave_tuck",
-        "miter_squash",
-        "twist",
-        "waterbomb",
-        "squash",
-        "swivel",
-    )
-    if crease_style == "in_progress_late":
-        crease_lw = max(1, int(round(lw * 0.38)))
-        crease_alpha = 95
-    elif crease_style == "in_progress_early":
-        crease_lw = max(1, int(round(lw * 0.55)))
-        crease_alpha = 175
-    elif in_progress:
-        crease_lw = max(1, int(round(lw * 0.55)))
-        crease_alpha = 185
-    else:
-        crease_lw = lw
-        crease_alpha = 240
-    for p0_3d, p1_3d, pol in scene.creases_3d:
-        q0 = cam.project(p0_3d)[:2]
-        q1 = cam.project(p1_3d)[:2]
-        seg_col = (
-            (29, 78, 216, crease_alpha) if pol == "V" else (190, 18, 60, crease_alpha)
-        ) if is_mv_colored else (*step_rgb, crease_alpha)
-        _draw_3d_dashed_line(odraw, q0, q1, seg_col, crease_lw, valley=(pol == "V"))
+    if not is_collapse_panel:
+        is_mv_colored = step.fold_type in (
+            "cp_collapse",
+            "weave_tuck",
+            "miter_squash",
+            "twist",
+            "waterbomb",
+            "squash",
+            "swivel",
+        )
+        if in_progress:
+            crease_lw = max(1, int(round(lw * 0.55)))
+            crease_alpha = 185
+        else:
+            crease_lw = lw
+            crease_alpha = 240
+        for p0_3d, p1_3d, pol in scene.creases_3d:
+            q0 = cam.project(p0_3d)[:2]
+            q1 = cam.project(p1_3d)[:2]
+            seg_col = (
+                (29, 78, 216, crease_alpha) if pol == "V" else (190, 18, 60, crease_alpha)
+            ) if is_mv_colored else (*step_rgb, crease_alpha)
+            _draw_3d_dashed_line(odraw, q0, q1, seg_col, crease_lw, valley=(pol == "V"))
 
-    # 6. Overlay 3D curved motion/tuck arrow (suppressed on late closing panels so layers remain unobstructed)
-    suppress_arrows = crease_style == "in_progress_late"
+    # 6. Overlay 3D curved motion/tuck arrow or 3D landmark continuity badges
+    suppress_arrows = is_collapse_panel
     if (not suppress_arrows) and scene.motion_arc_3d and not tuck_under_lifted:
         arc_2d = [cam.project(p)[:2] for p in scene.motion_arc_3d]
         aw = max(3, lw + 1)
@@ -11062,6 +11341,123 @@ def render_3d_step_diagram(
         la1 = cam.project(scene.lift_arrow_3d[1])[:2]
         mid = (0.5 * (la0[0] + la1[0]), 0.5 * (la0[1] + la1[1]))
         _draw_curved_3d_arrow(odraw, [la0, mid, la1], (15, 118, 110, 240), max(2, lw))
+
+    avoid_pts_3d: List[Vec2] = []
+    if is_collapse_early and collapse_landmarks and scene_next is not None:
+        tri_map_next = {t.tri_id: t for t in scene_next.tris}
+        lm_font = _load_font(max(11, render_px // 28), bold=True)
+        rad = max(10, render_px // 38)
+        for label, src_pt, _dst_pt in collapse_landmarks:
+            bary = _find_tri_bary_for_grid_pt(pre_state, src_pt, subgrid=subgrid)
+            if bary is None:
+                continue
+            tid_b, w_b = bary
+            p_cur = _eval_tri_3d(tri_map_3d, tid_b, w_b)
+            p_nxt = _eval_tri_3d(tri_map_next, tid_b, w_b)
+            if p_cur is None or p_nxt is None:
+                continue
+            q_cur = cam.project(p_cur)[:2]
+            q_nxt = cam.project(p_nxt)[:2]
+            dx_l, dy_l = q_nxt[0] - q_cur[0], q_nxt[1] - q_cur[1]
+            dist_l = math.hypot(dx_l, dy_l)
+            if dist_l >= 9.0:
+                scale_a = min(1.0, (render_px * 0.14) / dist_l)
+                end_pt = (q_cur[0] + dx_l * scale_a, q_cur[1] + dy_l * scale_a)
+                mx_l, my_l = 0.5 * (q_cur[0] + end_pt[0]), 0.5 * (q_cur[1] + end_pt[1])
+                nx_l, ny_l = -dy_l / dist_l, dx_l / dist_l
+                bend = min(9.0, dist_l * scale_a * 0.16)
+                ctrl = (mx_l + nx_l * bend, my_l + ny_l * bend)
+                arc_pts: List[Vec2] = []
+                for step_i in range(9):
+                    u = step_i / 8.0
+                    ax_p = (1.0 - u) ** 2 * q_cur[0] + 2.0 * (1.0 - u) * u * ctrl[0] + u * u * end_pt[0]
+                    ay_p = (1.0 - u) ** 2 * q_cur[1] + 2.0 * (1.0 - u) * u * ctrl[1] + u * u * end_pt[1]
+                    arc_pts.append((ax_p, ay_p))
+                _draw_smooth_3d_landmark_arrow(
+                    odraw,
+                    arc_pts,
+                    (15, 23, 42, 235),
+                    max(2, render_px // 160),
+                )
+                avoid_pts_3d.append(end_pt)
+            cx_l = max(rad + 4.0, min(render_px - rad - 4.0, q_cur[0]))
+            cy_l = max(rad + 4.0, min(render_px - rad - 4.0, q_cur[1]))
+            avoid_pts_3d.append((cx_l, cy_l))
+            odraw.ellipse(
+                [(cx_l - rad - 1.5, cy_l - rad - 1.5), (cx_l + rad + 1.5, cy_l + rad + 1.5)],
+                fill=(255, 255, 255, 245),
+            )
+            odraw.ellipse(
+                [(cx_l - rad, cy_l - rad), (cx_l + rad, cy_l + rad)],
+                fill=(15, 23, 42, 245),
+            )
+            tb_l = odraw.textbbox((0, 0), label, font=lm_font)
+            tw_l, th_l = tb_l[2] - tb_l[0], tb_l[3] - tb_l[1]
+            odraw.text(
+                (cx_l - tw_l / 2.0 - tb_l[0], cy_l - th_l / 2.0 - tb_l[1]),
+                label,
+                fill=(255, 255, 255, 255),
+                font=lm_font,
+            )
+
+    if is_collapse_early and anchor_tids:
+        anchor_pts_3d = [p for tid in anchor_tids if tid in tri_map_3d for p in tri_map_3d[tid].verts_3d]
+        stat_area_vis = len(anchor_tids) / (4.0 * subgrid * subgrid)
+        if anchor_pts_3d and stat_area_vis >= 1.5:
+            ax_c = sum(p[0] for p in anchor_pts_3d) / len(anchor_pts_3d)
+            ay_c = sum(p[1] for p in anchor_pts_3d) / len(anchor_pts_3d)
+            az_c = sum(p[2] for p in anchor_pts_3d) / len(anchor_pts_3d)
+            qa = cam.project((ax_c, ay_c, az_c))[:2]
+            hf_font = _load_font(max(9, render_px // 42), bold=True)
+            hf_txt = "HOLD FLAT"
+            tb_h = odraw.textbbox((0, 0), hf_txt, font=hf_font)
+            tw_h, th_h = tb_h[2] - tb_h[0], tb_h[3] - tb_h[1]
+            pad_hx, pad_hy = 6, 3
+            pw_h, ph_h = tw_h + 2 * pad_hx, th_h + 2 * pad_hy
+            min_cx_h = pw_h / 2.0 + 6.0
+            max_cx_h = render_px - pw_h / 2.0 - 6.0
+            min_cy_h = max(36.0 + ph_h / 2.0, ph_h / 2.0 + 6.0)
+            max_cy_h = render_px - ph_h / 2.0 - 6.0
+            base_cx = max(min_cx_h, min(max_cx_h, qa[0]))
+            base_cy = max(min_cy_h, min(max_cy_h, qa[1]))
+            best_cx, best_cy = base_cx, base_cy
+            if avoid_pts_3d:
+                lm_r = max(10.0, render_px / 38.0) + 6.0
+                best_score: Optional[Tuple[int, float, float]] = None
+                for oy in (0.0, 18.0, -18.0, 34.0, -34.0):
+                    for ox in (0.0, 22.0, -22.0, 42.0, -42.0):
+                        cx_c = max(min_cx_h, min(max_cx_h, base_cx + ox))
+                        cy_c = max(min_cy_h, min(max_cy_h, base_cy + oy))
+                        overlaps = 0
+                        min_clear = 1e9
+                        for avx, avy in avoid_pts_3d:
+                            dx_c = abs(cx_c - avx) - (pw_h / 2.0 + lm_r)
+                            dy_c = abs(cy_c - avy) - (ph_h / 2.0 + lm_r)
+                            clear = max(dx_c, dy_c)
+                            if clear < 0.0:
+                                overlaps += 1
+                            if clear < min_clear:
+                                min_clear = clear
+                        dist0 = math.hypot(cx_c - base_cx, cy_c - base_cy)
+                        score = (overlaps, -min(0.0, min_clear), dist0)
+                        if best_score is None or score < best_score:
+                            best_score = score
+                            best_cx, best_cy = cx_c, cy_c
+            hx0 = best_cx - pw_h / 2.0
+            hy0 = best_cy - ph_h / 2.0
+            odraw.rounded_rectangle(
+                [(hx0, hy0), (hx0 + pw_h, hy0 + ph_h)],
+                radius=5,
+                fill=(236, 253, 245, 235),
+                outline=(5, 150, 105, 245),
+                width=2,
+            )
+            odraw.text(
+                (hx0 + pad_hx - tb_h[0], hy0 + pad_hy - tb_h[1]),
+                hf_txt,
+                fill=(6, 95, 70, 255),
+                font=hf_font,
+            )
 
     # 7. Crisp "3D VIEW" / "IN PROGRESS" corner pill badge + frame border
     badge_font = _load_font(max(10, render_px // 30), bold=True)

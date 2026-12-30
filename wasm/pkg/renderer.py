@@ -1491,12 +1491,21 @@ def _render_state_diagram(
                         min(max(p_e[0] * cell_s_vis, lm_pad), canvas_w - lm_pad),
                         min(max(p_e[1] * cell_s_vis, lm_pad), canvas_h - lm_pad),
                     ))
+                anchor_xs = [px * cell_s_vis for tri_pts in stat_tris for px, _py in tri_pts]
+                anchor_ys = [py * cell_s_vis for tri_pts in stat_tris for _px, py in tri_pts]
+                anchor_bounds = (
+                    min(anchor_xs),
+                    min(anchor_ys),
+                    max(anchor_xs),
+                    max(anchor_ys),
+                )
                 _draw_hold_flat_pill(
                     ImageDraw.Draw(composed),
                     (anchor_center[0] * cell_s_vis, anchor_center[1] * cell_s_vis),
                     canvas_w,
                     canvas_h,
                     avoid_pts=avoid_pts,
+                    anchor_bounds=anchor_bounds,
                 )
 
     if (not flip_back) and (next_step is not None) and (next_step.fold_type not in ("turn_over", "rotate")):
@@ -1877,6 +1886,7 @@ def _draw_hold_flat_pill(
     canvas_w: int,
     canvas_h: int,
     avoid_pts: Optional[Sequence[Tuple[float, float]]] = None,
+    anchor_bounds: Optional[Tuple[float, float, float, float]] = None,
 ) -> None:
     """Draw a compact emerald 'HOLD FLAT' pill badge centered inside the stationary anchor region."""
     txt = "HOLD FLAT"
@@ -1889,31 +1899,56 @@ def _draw_hold_flat_pill(
     pad_y = max(3, fsize // 4)
     pw = tw + 2 * pad_x
     ph = th + 2 * pad_y
-    cx = min(max(center[0], pw / 2.0 + 4.0), canvas_w - pw / 2.0 - 4.0)
-    cy = min(max(center[1], ph / 2.0 + 4.0), canvas_h - ph / 2.0 - 4.0)
+    min_cx = pw / 2.0 + 4.0
+    max_cx = canvas_w - pw / 2.0 - 4.0
+    min_cy = ph / 2.0 + 4.0
+    max_cy = canvas_h - ph / 2.0 - 4.0
+    base_cx = min(max(center[0], min_cx), max_cx)
+    base_cy = min(max(center[1], min_cy), max_cy)
+    cx, cy = base_cx, base_cy
 
     if avoid_pts:
         lm_rad = max(9.5, min(16.0, span * 0.037)) + 6.0
-        for _ in range(3):
-            pushed = False
+        cands: List[Tuple[float, float]] = [(base_cx, base_cy)]
+        if anchor_bounds is not None:
+            ax0, ay0, ax1, ay1 = anchor_bounds
+            ix0 = min(max(ax0 + pw / 2.0 + 3.0, min_cx), max_cx)
+            ix1 = min(max(ax1 - pw / 2.0 - 3.0, min_cx), max_cx)
+            iy0 = min(max(ay0 + ph / 2.0 + 3.0, min_cy), max_cy)
+            iy1 = min(max(ay1 - ph / 2.0 - 3.0, min_cy), max_cy)
+            if ix1 < ix0:
+                ix0 = ix1 = min(max(0.5 * (ax0 + ax1), min_cx), max_cx)
+            if iy1 < iy0:
+                iy0 = iy1 = min(max(0.5 * (ay0 + ay1), min_cy), max_cy)
+            for fy in (0.15, 0.32, 0.50, 0.68, 0.85):
+                for fx in (0.18, 0.50, 0.82):
+                    cands.append((ix0 + (ix1 - ix0) * fx, iy0 + (iy1 - iy0) * fy))
+        step_x = max(14.0, pw * 0.45)
+        step_y = max(14.0, ph * 1.15)
+        for ky in (-2, -1, 0, 1, 2):
+            for kx in (-1, 0, 1):
+                cands.append((
+                    min(max(base_cx + kx * step_x, min_cx), max_cx),
+                    min(max(base_cy + ky * step_y, min_cy), max_cy),
+                ))
+
+        best_score: Optional[Tuple[int, float, float]] = None
+        for ccx, ccy in cands:
+            overlaps = 0
+            min_clear = 1e9
             for ax, ay in avoid_pts:
-                dx = cx - ax
-                dy = cy - ay
-                min_x = pw / 2.0 + lm_rad
-                min_y = ph / 2.0 + lm_rad
-                if abs(dx) < min_x and abs(dy) < min_y:
-                    # Push along the axis requiring less shift to clear the badge cleanly
-                    need_x = min_x - abs(dx)
-                    need_y = min_y - abs(dy)
-                    if need_y <= need_x:
-                        cy += need_y if dy >= 0.0 else -need_y
-                    else:
-                        cx += need_x if dx >= 0.0 else -need_x
-                    cx = min(max(cx, pw / 2.0 + 4.0), canvas_w - pw / 2.0 - 4.0)
-                    cy = min(max(cy, ph / 2.0 + 4.0), canvas_h - ph / 2.0 - 4.0)
-                    pushed = True
-            if not pushed:
-                break
+                clear_x = abs(ccx - ax) - (pw / 2.0 + lm_rad)
+                clear_y = abs(ccy - ay) - (ph / 2.0 + lm_rad)
+                clear = max(clear_x, clear_y)
+                if clear < 0.0:
+                    overlaps += 1
+                if clear < min_clear:
+                    min_clear = clear
+            dist0 = math.hypot(ccx - base_cx, ccy - base_cy)
+            score = (overlaps, -min(0.0, min_clear), dist0)
+            if best_score is None or score < best_score:
+                best_score = score
+                cx, cy = ccx, ccy
 
     x0, y0 = cx - pw / 2.0, cy - ph / 2.0
     x1, y1 = cx + pw / 2.0, cy + ph / 2.0
@@ -2429,6 +2464,9 @@ def render_solution_image(
                 else:
                     desc_txt = st.description.split(": ", 1)[-1]
             elif card_kind == "collapse_early":
+                lms = _get_landmarks(s_idx)
+                has_anchor = anchor_cache.get(s_idx, False)
+                early_prog = 0.17 if st.fold_type == "cp_collapse" else 0.28
                 diag = render_3d_step_diagram(
                     unfolded_clean,
                     design,
@@ -2439,14 +2477,22 @@ def render_solution_image(
                     badge_col,
                     badge_tint,
                     opts=opts,
-                    progress=0.35,
+                    progress=early_prog,
                     in_progress=True,
                     push_arrows_grid=None,
                     badge_label="IN PROGRESS • 1/2",
                     crease_style="in_progress_early",
+                    collapse_landmarks=lms,
+                    show_anchor_highlight=has_anchor,
                 )
                 title_line = f"Step {st.step_index}b: {kind_tag} — START PINCH"
-                desc_txt = "1/2: Lift red mountain ridges and dip blue valleys into this open 3D shape."
+                lm_names = ", ".join(lbl for lbl, _, _ in lms)
+                if has_anchor and lm_names:
+                    desc_txt = f"1/2: Hold green base flat; pinch M/V ridges and guide {lm_names} into this open 3D shape."
+                elif lm_names:
+                    desc_txt = f"1/2: Pinch red mountain & blue valley ridges and guide {lm_names} into this open 3D shape."
+                else:
+                    desc_txt = "1/2: Lift red mountain ridges and dip blue valleys into this open 3D shape."
             elif card_kind == "collapse_late":
                 diag = render_3d_step_diagram(
                     unfolded_clean,
