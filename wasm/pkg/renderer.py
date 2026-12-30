@@ -941,14 +941,14 @@ def _extract_collapse_push_arrows(
     return [(s, e) for s, e, _ in chosen]
 
 
-def _extract_collapse_pinch_vertices(
-    step: FoldStep,
+def _extract_collapse_pinch_vertices_from_segments(
+    segments: Sequence[Tuple[Tuple[float, float], Tuple[float, float], str]],
 ) -> List[Tuple[float, float]]:
     """Return active interior crease intersection vertices (degree >= 4 or mixed-polarity degree >= 3)."""
-    if not step.crease_segments:
+    if not segments:
         return []
     inc: Dict[Tuple[int, int], List[str]] = defaultdict(list)
-    for (ax, ay), (bx, by), pol in step.crease_segments:
+    for (ax, ay), (bx, by), pol in segments:
         ka = (int(round(ax * 100.0)), int(round(ay * 100.0)))
         kb = (int(round(bx * 100.0)), int(round(by * 100.0)))
         if ka == kb:
@@ -962,6 +962,369 @@ def _extract_collapse_pinch_vertices(
     return pts
 
 
+def _extract_collapse_pinch_vertices(
+    step: FoldStep,
+) -> List[Tuple[float, float]]:
+    """Return active interior crease intersection vertices from `step.crease_segments`."""
+    return _extract_collapse_pinch_vertices_from_segments(step.crease_segments)
+
+
+def _tri_rigid_sig(
+    ts0: TriangleState,
+    ts1: TriangleState,
+) -> Optional[Tuple[int, int, int, int, int, int, bool]]:
+    """Exact integer 2D rigid-motion signature `(ma, mb, mc, md, tx, ty, nz_flipped)` from `ts0` to `ts1`."""
+    v0 = ts0.verts_2x
+    v1 = ts1.verts_2x
+    dx0, dy0 = v0[1][0] - v0[0][0], v0[1][1] - v0[0][1]
+    ex0, ey0 = v0[2][0] - v0[0][0], v0[2][1] - v0[0][1]
+    det0 = dx0 * ey0 - dy0 * ex0
+    if det0 == 0:
+        return None
+    dx1, dy1 = v1[1][0] - v1[0][0], v1[1][1] - v1[0][1]
+    ex1, ey1 = v1[2][0] - v1[0][0], v1[2][1] - v1[0][1]
+    ma = int(round((dx1 * ey0 - ex1 * dy0) / det0))
+    mb = int(round((-dx1 * ex0 + ex1 * dx0) / det0))
+    mc = int(round((dy1 * ey0 - ey1 * dy0) / det0))
+    md = int(round((-dy1 * ex0 + ey1 * dx0) / det0))
+    tx = v1[0][0] - (ma * v0[0][0] + mb * v0[0][1])
+    ty = v1[0][1] - (mc * v0[0][0] + md * v0[0][1])
+    return (ma, mb, mc, md, tx, ty, ts0.nz != ts1.nz)
+
+
+def _merge_collinear_2x_segments(
+    unit_segs: Sequence[Tuple[Tuple[int, int], Tuple[int, int], str]],
+    subgrid: int = 1,
+) -> List[Tuple[Tuple[float, float], Tuple[float, float], str]]:
+    """Merge touching collinear 2x integer crease segments with matching polarity."""
+    groups: Dict[Tuple[str, int, int, int], List[Tuple[int, int, Tuple[int, int], Tuple[int, int]]]] = defaultdict(list)
+    for p0, p1, pol in unit_segs:
+        if p0 == p1:
+            continue
+        a, b = (p0, p1) if p0 < p1 else (p1, p0)
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        g = math.gcd(abs(dx), abs(dy))
+        if g == 0:
+            continue
+        ux, uy = dx // g, dy // g
+        line_c = a[0] * uy - a[1] * ux
+        s0 = a[0] * ux + a[1] * uy
+        s1 = b[0] * ux + b[1] * uy
+        if s0 > s1:
+            s0, s1 = s1, s0
+            a, b = b, a
+        groups[(pol, ux, uy, line_c)].append((s0, s1, a, b))
+
+    inv_s = 1.0 / (2.0 * max(1, subgrid))
+    merged: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
+    for (pol, _ux, _uy, _c), items in sorted(groups.items()):
+        items.sort(key=lambda it: (it[0], it[1]))
+        cur_s0, cur_s1, cur_a, cur_b = items[0]
+        for s0, s1, a, b in items[1:]:
+            if s0 <= cur_s1:
+                if s1 > cur_s1:
+                    cur_s1 = s1
+                    cur_b = b
+            else:
+                merged.append(((cur_a[0] * inv_s, cur_a[1] * inv_s), (cur_b[0] * inv_s, cur_b[1] * inv_s), pol))
+                cur_s0, cur_s1, cur_a, cur_b = s0, s1, a, b
+        merged.append(((cur_a[0] * inv_s, cur_a[1] * inv_s), (cur_b[0] * inv_s, cur_b[1] * inv_s), pol))
+    return merged
+
+
+def _extract_collapse_layer_creases(
+    topo: Any,
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    step: FoldStep,
+    subgrid: int = 1,
+) -> Tuple[
+    List[Tuple[Tuple[float, float], Tuple[float, float], str]],
+    List[Tuple[Tuple[float, float], Tuple[float, float], str]],
+]:
+    """Classify active collapse creases into `(top_visible_segments, hidden_only_segments)`.
+
+    Top-layer creases connect two triangles that are both on the visible top surface of
+    `pre_state`. Hidden-layer creases lie exclusively on folded-under layers and never
+    collide with top-layer segments.
+    """
+    if len(pre_state) != len(post_state) or not pre_state:
+        return list(step.crease_segments), []
+
+    max_z: Dict[Tuple[int, int], int] = {}
+    for ts in pre_state:
+        cur = max_z.get(ts.pos_4x)
+        if cur is None or ts.z > cur:
+            max_z[ts.pos_4x] = ts.z
+    top_tids = {ts.tri_id for ts in pre_state if ts.z == max_z[ts.pos_4x]}
+
+    xfs: Dict[int, Optional[Tuple[int, int, int, int, int, int, bool]]] = {
+        ts.tri_id: _tri_rigid_sig(pre_state[ts.tri_id], post_state[ts.tri_id])
+        for ts in pre_state
+    }
+
+    top_unit: Dict[Tuple[Tuple[int, int], Tuple[int, int]], str] = {}
+    hidden_unit: Dict[Tuple[Tuple[int, int], Tuple[int, int]], str] = {}
+
+    for ta, tb in topo.edges:
+        if xfs.get(ta) == xfs.get(tb):
+            continue
+        va = pre_state[ta].verts_2x
+        vb = pre_state[tb].verts_2x
+        shared = [v for v in va if v in vb]
+        if len(shared) != 2:
+            continue
+        p0, p1 = (shared[0], shared[1]) if shared[0] < shared[1] else (shared[1], shared[0])
+        hi = ta if post_state[ta].z >= post_state[tb].z else tb
+        pol = "M" if post_state[hi].nz == pre_state[hi].nz else "V"
+        if (ta in top_tids) and (tb in top_tids):
+            top_unit[(p0, p1)] = pol
+        else:
+            hidden_unit.setdefault((p0, p1), pol)
+
+    top_segs = _merge_collinear_2x_segments(
+        [(p0, p1, pol) for (p0, p1), pol in top_unit.items()],
+        subgrid=subgrid,
+    )
+    hidden_segs = _merge_collinear_2x_segments(
+        [(p0, p1, pol) for (p0, p1), pol in hidden_unit.items() if (p0, p1) not in top_unit],
+        subgrid=subgrid,
+    )
+    if not top_segs and not hidden_segs:
+        return list(step.crease_segments), []
+    return top_segs, hidden_segs
+
+
+def _extract_collapse_anchor(
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    step: FoldStep,
+    subgrid: int = 1,
+) -> Tuple[
+    List[List[Tuple[float, float]]],
+    List[Tuple[Tuple[float, float], Tuple[float, float]]],
+    Optional[Tuple[float, float]],
+]:
+    """Identify the stationary top-visible anchor region ("HOLD FLAT") for a collapse step."""
+    if len(pre_state) != len(post_state) or not pre_state:
+        return [], [], None
+
+    max_z: Dict[Tuple[int, int], int] = {}
+    for ts in pre_state:
+        cur = max_z.get(ts.pos_4x)
+        if cur is None or ts.z > cur:
+            max_z[ts.pos_4x] = ts.z
+
+    inv_s = 1.0 / (2.0 * max(1, subgrid))
+    stat_tris: List[List[Tuple[float, float]]] = []
+    edge_counts: Dict[Tuple[Tuple[int, int], Tuple[int, int]], int] = defaultdict(int)
+    cell_stat_q: Dict[Tuple[int, int], int] = defaultdict(int)
+
+    for ts0 in pre_state:
+        if ts0.z != max_z[ts0.pos_4x]:
+            continue
+        ts1 = post_state[ts0.tri_id]
+        if ts0.verts_2x != ts1.verts_2x or ts0.nz != ts1.nz:
+            continue
+        v = ts0.verts_2x
+        stat_tris.append([(vx * inv_s, vy * inv_s) for vx, vy in v])
+        for k in range(3):
+            a, b = v[k], v[(k + 1) % 3]
+            ek = (a, b) if a < b else (b, a)
+            edge_counts[ek] += 1
+        cell_stat_q[(ts0.pos_4x[0] >> 2, ts0.pos_4x[1] >> 2)] += 1
+
+    if not stat_tris:
+        return [], [], None
+
+    boundary_edges = [
+        ((a[0] * inv_s, a[1] * inv_s), (b[0] * inv_s, b[1] * inv_s))
+        for (a, b), cnt in sorted(edge_counts.items())
+        if cnt == 1
+    ]
+
+    # Pick a clean label center inside the largest 4-connected stationary cell block
+    stat_area_vis = len(stat_tris) / (4.0 * max(1, subgrid) * max(1, subgrid))
+    label_center: Optional[Tuple[float, float]] = None
+    if stat_area_vis >= 1.5:
+        full_cells = {c for c, cnt in cell_stat_q.items() if cnt >= 3}
+        if not full_cells:
+            full_cells = set(cell_stat_q.keys())
+        visited: set[Tuple[int, int]] = set()
+        best_comp: List[Tuple[int, int]] = []
+        for c in sorted(full_cells):
+            if c in visited:
+                continue
+            comp: List[Tuple[int, int]] = []
+            q = [c]
+            visited.add(c)
+            while q:
+                cx, cy = q.pop()
+                comp.append((cx, cy))
+                for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                    if (nx, ny) in full_cells and (nx, ny) not in visited:
+                        visited.add((nx, ny))
+                        q.append((nx, ny))
+            if len(comp) > len(best_comp):
+                best_comp = comp
+        if best_comp:
+            mean_x = sum(c[0] + 0.5 for c in best_comp) / len(best_comp)
+            mean_y = sum(c[1] + 0.5 for c in best_comp) / len(best_comp)
+            # Snap to the interior cell closest to the component mean so the badge sits cleanly inside
+            best_c = min(
+                best_comp,
+                key=lambda c: (
+                    (c[0] + 0.5 - mean_x) ** 2 + (c[1] + 0.5 - mean_y) ** 2,
+                    c[1],
+                    c[0],
+                ),
+            )
+            # Use exact mean if it lies in a stationary cell; otherwise snapped interior cell
+            mean_cell = (int(math.floor(mean_x)), int(math.floor(mean_y)))
+            lx, ly = (mean_x, mean_y) if mean_cell in full_cells else (best_c[0] + 0.5, best_c[1] + 0.5)
+            label_center = (lx / float(max(1, subgrid)), ly / float(max(1, subgrid)))
+
+    return stat_tris, boundary_edges, label_center
+
+
+def _extract_collapse_landmarks(
+    pre_state: Sequence[TriangleState],
+    post_state: Sequence[TriangleState],
+    step: FoldStep,
+    subgrid: int = 1,
+) -> List[Tuple[str, Tuple[float, float], Tuple[float, float]]]:
+    """Select 1-3 Yoshizawa-Randlett registration landmarks `[('A', start, end), ...]`
+    on distinct outer moving flaps so the folder can match grab points to landing points."""
+    if not step.moved_tri_ids or len(pre_state) != len(post_state):
+        return []
+    inv_s = 1.0 / (2.0 * max(1, subgrid))
+
+    max_z: Dict[Tuple[int, int], int] = {}
+    for ts in pre_state:
+        cur = max_z.get(ts.pos_4x)
+        if cur is None or ts.z > cur:
+            max_z[ts.pos_4x] = ts.z
+    top_tids = {ts.tri_id for ts in pre_state if ts.z == max_z[ts.pos_4x]}
+
+    # Identify outer boundary edges and corners of the visible paper footprint
+    vis_edge_counts: Dict[Tuple[Tuple[int, int], Tuple[int, int]], int] = defaultdict(int)
+    for tid in top_tids:
+        v = pre_state[tid].verts_2x
+        for k in range(3):
+            a, b = v[k], v[(k + 1) % 3]
+            ek = (a, b) if a < b else (b, a)
+            vis_edge_counts[ek] += 1
+
+    outer_dirs: Dict[Tuple[int, int], set[Tuple[int, int]]] = defaultdict(set)
+    for (a, b), cnt in vis_edge_counts.items():
+        if cnt != 1:
+            continue
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        g = math.gcd(abs(dx), abs(dy))
+        if g > 0:
+            ux, uy = dx // g, dy // g
+            if (ux, uy) < (0, 0):
+                ux, uy = -ux, -uy
+            outer_dirs[a].add((ux, uy))
+            outer_dirs[b].add((ux, uy))
+
+    # Group visible moving triangles by exact 2D rigid motion
+    clusters: Dict[Tuple[int, int, int, int, int, int, bool], List[int]] = defaultdict(list)
+    for tid in step.moved_tri_ids:
+        if tid < 0 or tid >= len(pre_state) or tid not in top_tids:
+            continue
+        sig = _tri_rigid_sig(pre_state[tid], post_state[tid])
+        if sig is None or sig == (1, 0, 0, 1, 0, 0, False):
+            continue
+        clusters[sig].append(tid)
+
+    # Fallback to all moving triangles if none are top-visible
+    if not clusters:
+        for tid in step.moved_tri_ids:
+            if tid < 0 or tid >= len(pre_state):
+                continue
+            sig = _tri_rigid_sig(pre_state[tid], post_state[tid])
+            if sig is None or sig == (1, 0, 0, 1, 0, 0, False):
+                continue
+            clusters[sig].append(tid)
+
+    cands: List[Tuple[float, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+    min_tris = 4 if any(len(tids) >= 4 for tids in clusters.values()) else 2
+
+    for tids in clusters.values():
+        if len(tids) < min_tris:
+            continue
+        # Evaluate unique vertices of this rigid cluster
+        best_v: Optional[Tuple[float, Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = None
+        seen_v: set[Tuple[int, int]] = set()
+        for tid in tids:
+            ts0 = pre_state[tid]
+            ts1 = post_state[tid]
+            for k in range(3):
+                v0 = ts0.verts_2x[k]
+                if v0 in seen_v:
+                    continue
+                seen_v.add(v0)
+                v1 = ts1.verts_2x[k]
+                sx, sy = v0[0] * inv_s, v0[1] * inv_s
+                ex, ey = v1[0] * inv_s, v1[1] * inv_s
+                dist = math.hypot(ex - sx, ey - sy)
+                if dist < 0.85:
+                    continue
+                od = outer_dirs.get(v0)
+                is_outer = 1.0 if od else 0.0
+                is_corner = 1.0 if (od and len(od) >= 2) else 0.0
+                score = (
+                    is_outer * 5.0
+                    + is_corner * 3.5
+                    + min(len(tids), 36) * 0.16
+                    + min(dist, 5.0) * 0.65
+                )
+                ux, uy = (ex - sx) / dist, (ey - sy) / dist
+                cand = (score, (sx, sy), (ex, ey), (ux, uy))
+                if best_v is None or (
+                    round(cand[0], 4),
+                    -round(sx, 3),
+                    -round(sy, 3),
+                ) > (
+                    round(best_v[0], 4),
+                    -round(best_v[1][0], 3),
+                    -round(best_v[1][1], 3),
+                ):
+                    best_v = cand
+        if best_v is not None:
+            cands.append(best_v)
+
+    cands.sort(key=lambda c: (-round(c[0], 4), round(c[1][1], 3), round(c[1][0], 3)))
+    max_lm = 3 if step.fold_type in ("cp_collapse", "twist") else 2
+    chosen: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+    for _score, p_s, p_e, u_d in cands:
+        dup = False
+        for os_p, oe_p, ou_d in chosen:
+            ds = math.hypot(p_s[0] - os_p[0], p_s[1] - os_p[1])
+            de = math.hypot(p_e[0] - oe_p[0], p_e[1] - oe_p[1])
+            if ds < 1.75:
+                dup = True
+                break
+            if ds < 2.60 and (u_d[0] * ou_d[0] + u_d[1] * ou_d[1]) > 0.72:
+                dup = True
+                break
+            if de < 0.60 and ds < 2.40:
+                dup = True
+                break
+        if dup:
+            continue
+        chosen.append((p_s, p_e, u_d))
+        if len(chosen) >= max_lm:
+            break
+
+    # Deterministic reading order: top-to-bottom, left-to-right
+    chosen.sort(key=lambda item: (round(item[0][1], 2), round(item[0][0], 2)))
+    labels = ("A", "B", "C")
+    return [(labels[idx], p_s, p_e) for idx, (p_s, p_e, _u) in enumerate(chosen)]
+
+
+
 def _render_state_diagram(
     unfolded_clean: Image.Image,
     design: PuzzleDesign,
@@ -973,6 +1336,7 @@ def _render_state_diagram(
     states_by_step: Optional[Sequence[Sequence[TriangleState]]] = None,
     collapse_diagram: bool = False,
     push_arrows_grid: Optional[Sequence[Tuple[Tuple[float, float], Tuple[float, float]]]] = None,
+    landmarks_grid: Optional[Sequence[Tuple[str, Tuple[float, float], Tuple[float, float]]]] = None,
 ) -> Image.Image:
     """Render the folded paper state at `step_idx` inside a `W x H` reference frame,
     optionally overlaying `next_step`'s crease line(s), moving flap tint, and fold arrow.
@@ -1009,14 +1373,15 @@ def _render_state_diagram(
     from .engine import OFFSET_4X_TO_Q
 
     paper_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
-    hide_moving_tint = next_step is not None and next_step.fold_type in ("precrease", "turn_over", "rotate")
+    hide_moving_tint = (
+        collapse_diagram
+        or (next_step is not None and next_step.fold_type in ("precrease", "turn_over", "rotate"))
+    )
     moving_set = set(next_step.moved_tri_ids) if (next_step is not None and not hide_moving_tint) else set()
     step_rgb = (29, 78, 216)
     step_tint = (37, 99, 235, 52)
     if next_step is not None:
         _, step_rgb, step_tint = _step_style(next_step)
-        if collapse_diagram and step_tint[3] > 0:
-            step_tint = (step_tint[0], step_tint[1], step_tint[2], max(14, step_tint[3] // 2))
     moving_mask_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
 
     reverse_side_tile = Image.new("RGBA", (cell_s_sim, cell_s_sim), (241, 245, 249, 255))
@@ -1056,16 +1421,26 @@ def _render_state_diagram(
             tint_tile = Image.new("RGBA", (cell_s_sim, cell_s_sim), step_tint)
             moving_mask_layer.paste(tint_tile, (px0, py0), masks[q_slot])
 
-    # Subtle visual W x H grid over occupied paper slots
     alpha_mask = paper_layer.getchannel("A")
+
+    # On multi-crease collapse maps, wash out the busy photo artwork toward crisp off-white
+    # paper (~28% art retained) so Red Mountain & Blue Valley creases pop at 100% contrast.
+    if collapse_diagram:
+        wash_overlay = Image.new("RGBA", (canvas_w, canvas_h), (252, 253, 255, 184))
+        wash_overlay.putalpha(
+            Image.composite(wash_overlay.getchannel("A"), Image.new("L", (canvas_w, canvas_h), 0), alpha_mask)
+        )
+        paper_layer = Image.alpha_composite(paper_layer, wash_overlay)
+
+    # Subtle visual W x H grid over occupied paper slots
     grid_overlay = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(grid_overlay)
     for k in range(gw + 1):
         p = k * cell_s_vis
-        gdraw.line([(p, 0), (p, canvas_h - 1)], fill=(71, 85, 105, 95), width=1)
+        gdraw.line([(p, 0), (p, canvas_h - 1)], fill=(71, 85, 105, 85 if collapse_diagram else 95), width=1)
     for k in range(gh + 1):
         p = k * cell_s_vis
-        gdraw.line([(0, p), (canvas_w - 1, p)], fill=(71, 85, 105, 95), width=1)
+        gdraw.line([(0, p), (canvas_w - 1, p)], fill=(71, 85, 105, 85 if collapse_diagram else 95), width=1)
     grid_overlay.putalpha(Image.composite(grid_overlay.getchannel("A"), Image.new("L", (canvas_w, canvas_h), 0), alpha_mask))
 
     composed = Image.alpha_composite(bg, paper_layer)
@@ -1073,22 +1448,74 @@ def _render_state_diagram(
     composed = Image.alpha_composite(composed, moving_mask_layer)
 
     lw = max(2, max(canvas_w, canvas_h) // 95)
+
+    # Highlight stationary "HOLD FLAT" anchor region on collapse crease maps
+    resolved_lms: Optional[List[Tuple[str, Tuple[float, float], Tuple[float, float]]]] = None
+    if (
+        collapse_diagram
+        and (not flip_back)
+        and (next_step is not None)
+        and (step_idx + 1 < len(active_states))
+    ):
+        resolved_lms = (
+            list(landmarks_grid)
+            if landmarks_grid is not None
+            else _extract_collapse_landmarks(state, active_states[step_idx + 1], next_step, subgrid=subgrid)
+        )
+        stat_tris, anchor_edges, anchor_center = _extract_collapse_anchor(
+            state, active_states[step_idx + 1], next_step, subgrid=subgrid
+        )
+        if stat_tris:
+            anchor_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+            adraw = ImageDraw.Draw(anchor_layer)
+            for tri_pts in stat_tris:
+                poly = [(px * cell_s_vis, py * cell_s_vis) for px, py in tri_pts]
+                adraw.polygon(poly, fill=(16, 185, 129, 44))
+            for (ax, ay), (bx, by) in anchor_edges:
+                adraw.line(
+                    [(ax * cell_s_vis, ay * cell_s_vis), (bx * cell_s_vis, by * cell_s_vis)],
+                    fill=(5, 120, 87, 215),
+                    width=max(2, lw),
+                )
+            composed = Image.alpha_composite(composed, anchor_layer)
+            if anchor_center is not None:
+                lm_span = float(min(canvas_w, canvas_h))
+                lm_pad = max(9.5, min(16.0, lm_span * 0.037)) + 4.0
+                avoid_pts: List[Tuple[float, float]] = []
+                for _lbl, p_s, p_e in resolved_lms:
+                    avoid_pts.append((
+                        min(max(p_s[0] * cell_s_vis, lm_pad), canvas_w - lm_pad),
+                        min(max(p_s[1] * cell_s_vis, lm_pad), canvas_h - lm_pad),
+                    ))
+                    avoid_pts.append((
+                        min(max(p_e[0] * cell_s_vis, lm_pad), canvas_w - lm_pad),
+                        min(max(p_e[1] * cell_s_vis, lm_pad), canvas_h - lm_pad),
+                    ))
+                _draw_hold_flat_pill(
+                    ImageDraw.Draw(composed),
+                    (anchor_center[0] * cell_s_vis, anchor_center[1] * cell_s_vis),
+                    canvas_w,
+                    canvas_h,
+                    avoid_pts=avoid_pts,
+                )
+
     if (not flip_back) and (next_step is not None) and (next_step.fold_type not in ("turn_over", "rotate")):
         topo = get_topology(sim_w, sim_h)
-        hidden_segs = extract_hidden_layer_edges(topo, state, subgrid=subgrid)
-        if hidden_segs:
-            xray_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
-            xdraw = ImageDraw.Draw(xray_layer)
-            for (ax, ay), (bx, by) in hidden_segs:
-                _draw_dotted_xray_line(
-                    xdraw,
-                    (ax * cell_s_vis, ay * cell_s_vis),
-                    (bx * cell_s_vis, by * cell_s_vis),
-                    color=(51, 65, 85, 130),
-                    width=max(2, lw - 1),
-                    halo_color=(255, 255, 255, 110),
-                )
-            composed = Image.alpha_composite(composed, xray_layer)
+        if not collapse_diagram:
+            hidden_segs = extract_hidden_layer_edges(topo, state, subgrid=subgrid)
+            if hidden_segs:
+                xray_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+                xdraw = ImageDraw.Draw(xray_layer)
+                for (ax, ay), (bx, by) in hidden_segs:
+                    _draw_dotted_xray_line(
+                        xdraw,
+                        (ax * cell_s_vis, ay * cell_s_vis),
+                        (bx * cell_s_vis, by * cell_s_vis),
+                        color=(51, 65, 85, 130),
+                        width=max(2, lw - 1),
+                        halo_color=(255, 255, 255, 110),
+                    )
+                composed = Image.alpha_composite(composed, xray_layer)
 
         if next_step.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse", "sink") and (
             step_idx + 1 < len(active_states)
@@ -1129,7 +1556,7 @@ def _render_state_diagram(
                     )
                 composed = Image.alpha_composite(composed, pocket_layer)
 
-    # Draw crease line(s) + direction arrow (or turn-over / rotate icon) if next_step is provided
+    # Draw crease line(s) + direction arrow / landmarks (or turn-over / rotate icon)
     if next_step is not None:
         cdraw = ImageDraw.Draw(composed)
         col = (*step_rgb, 245)
@@ -1155,57 +1582,105 @@ def _render_state_diagram(
                     max(2, lw),
                     rot_deg=int(cp.get("rot_deg", 180)),  # type: ignore[arg-type]
                 )
-        elif next_step.crease_segments:
+        elif next_step.crease_segments or collapse_diagram:
             is_mv_colored = (
                 next_step.fold_type in ("precrease", "weave_tuck")
                 or next_step.fold_type in MULTI_CREASE_COLLAPSE_TYPES
             )
-            if collapse_diagram:
-                for (ax, ay), (bx, by), pol in next_step.crease_segments:
+            if collapse_diagram and (step_idx + 1 < len(active_states)):
+                topo_c = get_topology(sim_w, sim_h)
+                top_segs, hidden_only_segs = _extract_collapse_layer_creases(
+                    topo_c, state, active_states[step_idx + 1], next_step, subgrid=subgrid
+                )
+                # 1. Hidden-layer creases drawn faintly (dotted) so they never collide with top creases
+                if hidden_only_segs:
+                    h_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+                    hdraw = ImageDraw.Draw(h_layer)
+                    for (ax, ay), (bx, by), pol in hidden_only_segs:
+                        hcol = (29, 78, 216, 100) if pol == "V" else (190, 18, 60, 100)
+                        _draw_dotted_xray_line(
+                            hdraw,
+                            (ax * cell_s_vis, ay * cell_s_vis),
+                            (bx * cell_s_vis, by * cell_s_vis),
+                            color=hcol,
+                            width=max(1, lw - 1),
+                            halo_color=None,
+                        )
+                    composed = Image.alpha_composite(composed, h_layer)
+                    cdraw = ImageDraw.Draw(composed)
+                # 2. Top-layer creases drawn bold with crisp white halo
+                for (ax, ay), (bx, by), pol in top_segs:
                     _draw_styled_line(
                         cdraw,
                         (ax * cell_s_vis, ay * cell_s_vis),
                         (bx * cell_s_vis, by * cell_s_vis),
-                        (255, 255, 255, 210),
+                        (255, 255, 255, 232),
                         lw + 2,
                         valley=(pol == "V"),
                     )
-            for (ax, ay), (bx, by), pol in next_step.crease_segments:
-                seg_col = col
-                if is_mv_colored:
-                    seg_col = (29, 78, 216, 248) if pol == "V" else (190, 18, 60, 248)
-                _draw_styled_line(
-                    cdraw,
-                    (ax * cell_s_vis, ay * cell_s_vis),
-                    (bx * cell_s_vis, by * cell_s_vis),
-                    seg_col,
-                    lw,
-                    valley=(pol == "V"),
-                )
-            if collapse_diagram:
-                for vx, vy in _extract_collapse_pinch_vertices(next_step):
+                for (ax, ay), (bx, by), pol in top_segs:
+                    seg_col = (29, 78, 216, 252) if pol == "V" else (190, 18, 60, 252)
+                    _draw_styled_line(
+                        cdraw,
+                        (ax * cell_s_vis, ay * cell_s_vis),
+                        (bx * cell_s_vis, by * cell_s_vis),
+                        seg_col,
+                        lw,
+                        valley=(pol == "V"),
+                    )
+                # 3. Pinch vertex markers ONLY on active top-layer intersections
+                for vx, vy in _extract_collapse_pinch_vertices_from_segments(top_segs):
                     _draw_pinch_vertex_marker(
                         cdraw,
                         (vx * cell_s_vis, vy * cell_s_vis),
-                        max(4.5, lw * 1.45),
+                        max(4.0, lw * 1.35),
                     )
-                arrows = (
-                    list(push_arrows_grid)
-                    if push_arrows_grid is not None
+                # 4. Yoshizawa-Randlett A -> A' dot landmarks (fallback to push arrows only if empty)
+                lms = (
+                    resolved_lms
+                    if resolved_lms is not None
                     else (
-                        _extract_collapse_push_arrows(state, active_states[step_idx + 1], next_step, subgrid)
-                        if step_idx + 1 < len(active_states)
-                        else []
+                        list(landmarks_grid)
+                        if landmarks_grid is not None
+                        else _extract_collapse_landmarks(state, active_states[step_idx + 1], next_step, subgrid=subgrid)
                     )
                 )
-                for (sx_g, sy_g), (ex_g, ey_g) in arrows:
-                    _draw_hollow_push_arrow(
-                        cdraw,
-                        (sx_g * cell_s_vis, sy_g * cell_s_vis),
-                        (ex_g * cell_s_vis, ey_g * cell_s_vis),
-                        max(2, lw),
-                    )
+                if lms:
+                    lm_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+                    lmdraw = ImageDraw.Draw(lm_layer)
+                    for lbl, (sx_g, sy_g), (ex_g, ey_g) in lms:
+                        _draw_collapse_landmark(
+                            lmdraw,
+                            lbl,
+                            (sx_g * cell_s_vis, sy_g * cell_s_vis),
+                            (ex_g * cell_s_vis, ey_g * cell_s_vis),
+                            canvas_w,
+                            canvas_h,
+                            max(2, lw),
+                        )
+                    composed = Image.alpha_composite(composed, lm_layer)
+                    cdraw = ImageDraw.Draw(composed)
+                elif push_arrows_grid:
+                    for (sx_g, sy_g), (ex_g, ey_g) in push_arrows_grid:
+                        _draw_hollow_push_arrow(
+                            cdraw,
+                            (sx_g * cell_s_vis, sy_g * cell_s_vis),
+                            (ex_g * cell_s_vis, ey_g * cell_s_vis),
+                            max(2, lw),
+                        )
             else:
+                for (ax, ay), (bx, by), pol in next_step.crease_segments:
+                    seg_col = col
+                    if is_mv_colored:
+                        seg_col = (29, 78, 216, 248) if pol == "V" else (190, 18, 60, 248)
+                    _draw_styled_line(
+                        cdraw,
+                        (ax * cell_s_vis, ay * cell_s_vis),
+                        (bx * cell_s_vis, by * cell_s_vis),
+                        seg_col,
+                        lw,
+                        valley=(pol == "V"),
+                    )
                 mov_pts_pre = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
                 show_arrow = (
                     next_step.fold_type not in ("precrease", "turn_over", "rotate")
@@ -1233,29 +1708,15 @@ def _render_state_diagram(
             dashed = next_step.valley and (next_step.fold_type not in ("inside_reverse", "sink"))
             _draw_styled_line(cdraw, (lx0, ly0), (lx1, ly1), col, lw, valley=dashed)
 
-            if collapse_diagram and step_idx + 1 < len(active_states):
-                arrows = (
-                    list(push_arrows_grid)
-                    if push_arrows_grid is not None
-                    else _extract_collapse_push_arrows(state, active_states[step_idx + 1], next_step, subgrid)
-                )
-                for (sx_g, sy_g), (ex_g, ey_g) in arrows:
-                    _draw_hollow_push_arrow(
-                        cdraw,
-                        (sx_g * cell_s_vis, sy_g * cell_s_vis),
-                        (ex_g * cell_s_vis, ey_g * cell_s_vis),
-                        max(2, lw),
-                    )
-            else:
-                mov_pts = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
-                if mov_pts:
-                    mx4 = sum(p[0] for p in mov_pts) / len(mov_pts)
-                    my4 = sum(p[1] for p in mov_pts) / len(mov_pts)
-                    rx4, ry4 = reflect_4x(next_step.kind, next_step.param, int(round(mx4)), int(round(my4)))
-                    scale4 = 4.0 * subgrid
-                    sx, sy = (mx4 / scale4) * cell_s_vis, (my4 / scale4) * cell_s_vis
-                    ex, ey = (rx4 / scale4) * cell_s_vis, (ry4 / scale4) * cell_s_vis
-                    _draw_arrow(cdraw, (sx, sy), (ex, ey), col, max(2, lw))
+            mov_pts = [state[tid].pos_4x for tid in next_step.moved_tri_ids]
+            if mov_pts:
+                mx4 = sum(p[0] for p in mov_pts) / len(mov_pts)
+                my4 = sum(p[1] for p in mov_pts) / len(mov_pts)
+                rx4, ry4 = reflect_4x(next_step.kind, next_step.param, int(round(mx4)), int(round(my4)))
+                scale4 = 4.0 * subgrid
+                sx, sy = (mx4 / scale4) * cell_s_vis, (my4 / scale4) * cell_s_vis
+                ex, ey = (rx4 / scale4) * cell_s_vis, (ry4 / scale4) * cell_s_vis
+                _draw_arrow(cdraw, (sx, sy), (ex, ey), col, max(2, lw))
 
     fdraw = ImageDraw.Draw(composed)
     fdraw.rectangle([(0, 0), (canvas_w - 1, canvas_h - 1)], outline=(148, 163, 184, 255), width=2)
@@ -1408,6 +1869,152 @@ def _draw_pinch_vertex_marker(
     draw.ellipse([(cx - radius, cy - radius), (cx + radius, cy + radius)], fill=(15, 23, 42, 240))
     r_in = max(1.8, radius * 0.52)
     draw.ellipse([(cx - r_in, cy - r_in), (cx + r_in, cy + r_in)], fill=(255, 255, 255, 252))
+
+
+def _draw_hold_flat_pill(
+    draw: ImageDraw.ImageDraw,
+    center: Tuple[float, float],
+    canvas_w: int,
+    canvas_h: int,
+    avoid_pts: Optional[Sequence[Tuple[float, float]]] = None,
+) -> None:
+    """Draw a compact emerald 'HOLD FLAT' pill badge centered inside the stationary anchor region."""
+    txt = "HOLD FLAT"
+    span = float(min(canvas_w, canvas_h))
+    fsize = max(9, min(18, int(round(span * 0.036))))
+    font = _load_font(fsize, bold=True)
+    tb = draw.textbbox((0, 0), txt, font=font)
+    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+    pad_x = max(5, fsize // 2)
+    pad_y = max(3, fsize // 4)
+    pw = tw + 2 * pad_x
+    ph = th + 2 * pad_y
+    cx = min(max(center[0], pw / 2.0 + 4.0), canvas_w - pw / 2.0 - 4.0)
+    cy = min(max(center[1], ph / 2.0 + 4.0), canvas_h - ph / 2.0 - 4.0)
+
+    if avoid_pts:
+        lm_rad = max(9.5, min(16.0, span * 0.037)) + 6.0
+        for _ in range(3):
+            pushed = False
+            for ax, ay in avoid_pts:
+                dx = cx - ax
+                dy = cy - ay
+                min_x = pw / 2.0 + lm_rad
+                min_y = ph / 2.0 + lm_rad
+                if abs(dx) < min_x and abs(dy) < min_y:
+                    # Push along the axis requiring less shift to clear the badge cleanly
+                    need_x = min_x - abs(dx)
+                    need_y = min_y - abs(dy)
+                    if need_y <= need_x:
+                        cy += need_y if dy >= 0.0 else -need_y
+                    else:
+                        cx += need_x if dx >= 0.0 else -need_x
+                    cx = min(max(cx, pw / 2.0 + 4.0), canvas_w - pw / 2.0 - 4.0)
+                    cy = min(max(cy, ph / 2.0 + 4.0), canvas_h - ph / 2.0 - 4.0)
+                    pushed = True
+            if not pushed:
+                break
+
+    x0, y0 = cx - pw / 2.0, cy - ph / 2.0
+    x1, y1 = cx + pw / 2.0, cy + ph / 2.0
+    draw.rounded_rectangle(
+        [(x0 - 1.5, y0 - 1.5), (x1 + 1.5, y1 + 1.5)],
+        radius=max(4, ph // 2),
+        fill=(255, 255, 255, 225),
+    )
+    draw.rounded_rectangle(
+        [(x0, y0), (x1, y1)],
+        radius=max(4, ph // 2),
+        fill=(5, 120, 87, 228),
+    )
+    draw.text((x0 + pad_x - tb[0], y0 + pad_y - tb[1]), txt, fill=(255, 255, 255, 250), font=font)
+
+
+def _draw_collapse_landmark(
+    draw: ImageDraw.ImageDraw,
+    label: str,
+    start_px: Tuple[float, float],
+    end_px: Tuple[float, float],
+    canvas_w: int,
+    canvas_h: int,
+    width: int,
+) -> None:
+    """Draw a Yoshizawa-Randlett registration landmark pair: solid dot `A` -> curved arc -> hollow ring `A'`."""
+    span = float(min(canvas_w, canvas_h))
+    rad = max(9.5, min(16.0, span * 0.037))
+    pad = rad + 4.0
+
+    sx = min(max(start_px[0], pad), canvas_w - pad)
+    sy = min(max(start_px[1], pad), canvas_h - pad)
+    ex = min(max(end_px[0], pad), canvas_w - pad)
+    ey = min(max(end_px[1], pad), canvas_h - pad)
+
+    dx, dy = ex - sx, ey - sy
+    dist = math.hypot(dx, dy)
+    ink = (15, 23, 42, 245)
+    halo = (255, 255, 255, 235)
+
+    # 1. Curved thin trajectory arc from start rim to target rim with arrowhead
+    if dist > rad * 2.35:
+        ux, uy = dx / dist, dy / dist
+        # Gently bow away from diagram center so arc doesn't cut right over dense inner creases
+        px, py = -uy, ux
+        mx, my = 0.5 * (sx + ex), 0.5 * (sy + ey)
+        cx_c, cy_c = canvas_w * 0.5, canvas_h * 0.5
+        if (mx - cx_c) * px + (my - cy_c) * py < 0.0:
+            px, py = -px, -py
+        bow = min(dist * 0.16, span * 0.065)
+        ctrl_x = min(max(mx + px * bow, pad), canvas_w - pad)
+        ctrl_y = min(max(my + py * bow, pad), canvas_h - pad)
+
+        n_seg = 24
+        curve_pts: List[Tuple[float, float]] = []
+        for i in range(n_seg + 1):
+            t = i / float(n_seg)
+            omt = 1.0 - t
+            qx = omt * omt * sx + 2.0 * omt * t * ctrl_x + t * t * ex
+            qy = omt * omt * sy + 2.0 * omt * t * ctrl_y + t * t * ey
+            curve_pts.append((qx, qy))
+
+        # Trim arc ends cleanly to circle rims
+        trimmed = [
+            pt for pt in curve_pts
+            if math.hypot(pt[0] - sx, pt[1] - sy) >= rad * 0.95
+            and math.hypot(pt[0] - ex, pt[1] - ey) >= rad * 1.10
+        ]
+        if len(trimmed) >= 2:
+            arc_w = max(2, int(round(width * 0.85)))
+            draw.line(trimmed, fill=halo, width=arc_w + 3, joint="curve")
+            draw.line(trimmed, fill=ink, width=arc_w, joint="curve")
+            tip = trimmed[-1]
+            prev = trimmed[-2]
+            ang = math.atan2(tip[1] - prev[1], tip[0] - prev[0])
+            head_len = max(7.5, arc_w * 3.4)
+            # Extend tip slightly to touch outer ring of A'
+            tip_ext = (tip[0] + 2.0 * math.cos(ang), tip[1] + 2.0 * math.sin(ang))
+            h_l = (tip_ext[0] - head_len * math.cos(ang - 0.52), tip_ext[1] - head_len * math.sin(ang - 0.52))
+            h_r = (tip_ext[0] - head_len * math.cos(ang + 0.52), tip_ext[1] - head_len * math.sin(ang + 0.52))
+            draw.polygon([tip_ext, h_l, h_r], fill=ink)
+
+    font_s = _load_font(max(9, int(round(rad * 1.18))), bold=True)
+    font_t = _load_font(max(8, int(round(rad * 1.05))), bold=True)
+
+    # 2. Target hollow ring badge `A'`
+    r_out = rad + 2.0
+    draw.ellipse([(ex - r_out, ey - r_out), (ex + r_out, ey + r_out)], fill=halo)
+    draw.ellipse([(ex - rad, ey - rad), (ex + rad, ey + rad)], fill=(255, 255, 255, 252), outline=ink, width=max(2, width))
+    t_lbl = f"{label}'"
+    tb = draw.textbbox((0, 0), t_lbl, font=font_t)
+    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+    draw.text((ex - tw / 2.0 - tb[0], ey - th / 2.0 - tb[1]), t_lbl, fill=ink, font=font_t)
+
+    # 3. Start solid filled badge `A`
+    draw.ellipse([(sx - r_out, sy - r_out), (sx + r_out, sy + r_out)], fill=halo)
+    draw.ellipse([(sx - rad, sy - rad), (sx + rad, sy + rad)], fill=ink)
+    sb = draw.textbbox((0, 0), label, font=font_s)
+    sw, sh = sb[2] - sb[0], sb[3] - sb[1]
+    draw.text((sx - sw / 2.0 - sb[0], sy - sh / 2.0 - sb[1]), label, fill=(255, 255, 255, 252), font=font_s)
+
 
 
 def _draw_turn_over_icon(
@@ -1577,6 +2184,32 @@ def render_folded_check_images(
     return front, back
 
 
+def _collapse_close_flat_caption(
+    post_state: Sequence[TriangleState],
+    design: PuzzleDesign,
+) -> str:
+    """Return Panel C ('CLOSE FLAT') caption, naming target dimensions only when `post_state`
+    actually reaches the final target footprint (never on intermediate compound collapses)."""
+    if post_state:
+        inv_s = 1.0 / (2.0 * max(1, design.subgrid))
+        xs = [vx * inv_s for ts in post_state for vx, _ in ts.verts_2x]
+        ys = [vy * inv_s for ts in post_state for _, vy in ts.verts_2x]
+        if xs and ys:
+            span_w = max(xs) - min(xs)
+            span_h = max(ys) - min(ys)
+            tw, th = float(design.target_w), float(design.target_h)
+            matches_target = (
+                (abs(span_w - tw) < 1e-4 and abs(span_h - th) < 1e-4)
+                or (abs(span_w - th) < 1e-4 and abs(span_h - tw) < 1e-4)
+            )
+            if matches_target:
+                return (
+                    f"2/2: Stack the pleated layers in this order into the "
+                    f"{design.target_w}×{design.target_h} packet and press flat."
+                )
+    return "2/2: Stack the folded layers in this order and press flat before the next step."
+
+
 def render_solution_image(
     base_image: Image.Image,
     design: PuzzleDesign,
@@ -1644,17 +2277,18 @@ def render_solution_image(
     if any(s.fold_type == "cp_collapse" for s in g_steps):
         legend_parts.append("CYAN = CP COLLAPSE")
     if has_collapse_steps:
-        legend_parts.append("HOLLOW ARROW = PUSH / COLLAPSE")
+        legend_parts.append("GREEN = HOLD FLAT")
+        legend_parts.append("A→A' = MATCH POINTS")
     if len(g_steps) > 1 or any(
         s.fold_type in ("weave_tuck", "pocket_tuck", "inside_reverse", "sink") for s in g_steps
     ):
-        legend_parts.append("DOTTED = POCKET / HIDDEN LAYER")
+        legend_parts.append("DOTTED = HIDDEN LAYER")
     if has_3d_steps:
         legend_parts.append("3D / IN PROGRESS = COMPLEX FOLDS" if has_collapse_steps else "3D VIEW = COMPLEX FOLDS")
     legend = "  •  ".join(legend_parts)
 
     legend_font = _load_font(max(9, int(0.095 * dpi)), mono=True)
-    for scale in (0.095, 0.082, 0.072, 0.064, 0.056, 0.050, 0.044):
+    for scale in (0.095, 0.082, 0.072, 0.064, 0.056, 0.050, 0.044, 0.039):
         cand_font = _load_font(max(7, int(scale * dpi)), mono=True)
         lbox = draw.textbbox((0, 0), legend, font=cand_font)
         legend_font = cand_font
@@ -1676,9 +2310,10 @@ def render_solution_image(
     )
 
     # Build ordered solution card list:
-    # Multi-crease collapses expand into a standard 2-panel Yoshizawa-Randlett sequence:
-    #   Na: 2D active M/V creases + pinch markers + hollow push-in arrows
-    #   Nb: Clean de-cluttered 3D "IN PROGRESS" collapse view
+    # Multi-crease collapses expand into a 3-panel origami-book sequence:
+    #   Na: Faded-art Crease Map with HOLD FLAT anchor, top-vs-hidden creases, and A->A' landmarks
+    #   Nb: 3D 35% open pinch view (IN PROGRESS • 1/2)
+    #   Nc: 3D 78% closing/layering view (IN PROGRESS • 2/2)
     cards: List[Tuple[str, Optional[int]]] = []
     for s_idx, st in enumerate(g_steps):
         if (
@@ -1688,7 +2323,8 @@ def render_solution_image(
             and (s_idx + 1 < len(g_states))
         ):
             cards.append(("collapse_creases", s_idx))
-            cards.append(("collapse_in_progress", s_idx))
+            cards.append(("collapse_early", s_idx))
+            cards.append(("collapse_late", s_idx))
         else:
             cards.append(("step", s_idx))
     cards.append(("solved_front", None))
@@ -1722,20 +2358,29 @@ def render_solution_image(
                 break
         return chosen_f
 
-    push_arrows_cache: Dict[int, List[Tuple[Tuple[float, float], Tuple[float, float]]]] = {}
+    landmarks_cache: Dict[int, List[Tuple[str, Tuple[float, float], Tuple[float, float]]]] = {}
+    anchor_cache: Dict[int, bool] = {}
 
-    def _get_push_arrows(s_idx: int) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
-        if s_idx not in push_arrows_cache:
+    def _get_landmarks(s_idx: int) -> List[Tuple[str, Tuple[float, float], Tuple[float, float]]]:
+        if s_idx not in landmarks_cache:
             if s_idx + 1 < len(g_states):
-                push_arrows_cache[s_idx] = _extract_collapse_push_arrows(
+                landmarks_cache[s_idx] = _extract_collapse_landmarks(
                     g_states[s_idx],
                     g_states[s_idx + 1],
                     g_steps[s_idx],
                     design.subgrid,
                 )
+                stat_tris, _edges, _ctr = _extract_collapse_anchor(
+                    g_states[s_idx],
+                    g_states[s_idx + 1],
+                    g_steps[s_idx],
+                    design.subgrid,
+                )
+                anchor_cache[s_idx] = bool(stat_tris)
             else:
-                push_arrows_cache[s_idx] = []
-        return push_arrows_cache[s_idx]
+                landmarks_cache[s_idx] = []
+                anchor_cache[s_idx] = False
+        return landmarks_cache[s_idx]
 
     start_y = int(0.98 * dpi)
     for card_idx, (card_kind, s_idx) in enumerate(cards):
@@ -1755,11 +2400,11 @@ def render_solution_image(
         dx = cx + (card_w - diag_px) // 2
         dy = cy + int(0.08 * dpi)
 
-        if card_kind in ("step", "collapse_creases", "collapse_in_progress") and s_idx is not None:
+        if card_kind in ("step", "collapse_creases", "collapse_early", "collapse_late") and s_idx is not None:
             st = g_steps[s_idx]
             kind_tag, badge_col, badge_tint = _step_style(st)
             if card_kind == "collapse_creases":
-                p_arrows = _get_push_arrows(s_idx)
+                lms = _get_landmarks(s_idx)
                 diag = _render_state_diagram(
                     unfolded_clean,
                     design,
@@ -1770,18 +2415,20 @@ def render_solution_image(
                     flip_back=False,
                     states_by_step=g_states,
                     collapse_diagram=True,
-                    push_arrows_grid=p_arrows,
+                    landmarks_grid=lms,
                 )
-                title_line = f"Step {st.step_index}a: {kind_tag} — CREASES"
-                if st.fold_type == "cp_collapse":
-                    desc_txt = (
-                        "Pinch M/V creases (red = mountain, blue = valley) "
-                        "and push flaps inward along hollow arrows."
-                    )
+                title_line = f"Step {st.step_index}a: {kind_tag} — CREASE MAP"
+                lm_str = ", ".join(f"{lbl}→{lbl}'" for lbl, _, _ in lms)
+                has_anchor = anchor_cache.get(s_idx, False)
+                if has_anchor and lm_str:
+                    desc_txt = f"Hold green base flat. Pinch M/V creases and guide {lm_str}."
+                elif lm_str:
+                    desc_txt = f"Pinch red mountain & blue valley creases; guide {lm_str} inward."
+                elif st.fold_type == "cp_collapse":
+                    desc_txt = "Hold green base flat; pinch red mountain & blue valley creases together."
                 else:
                     desc_txt = st.description.split(": ", 1)[-1]
-            elif card_kind == "collapse_in_progress":
-                p_arrows = _get_push_arrows(s_idx)
+            elif card_kind == "collapse_early":
                 diag = render_3d_step_diagram(
                     unfolded_clean,
                     design,
@@ -1792,17 +2439,33 @@ def render_solution_image(
                     badge_col,
                     badge_tint,
                     opts=opts,
+                    progress=0.35,
                     in_progress=True,
-                    push_arrows_grid=p_arrows,
+                    push_arrows_grid=None,
+                    badge_label="IN PROGRESS • 1/2",
+                    crease_style="in_progress_early",
                 )
-                title_line = f"Step {st.step_index}b: {kind_tag} — IN PROGRESS"
-                if st.fold_type == "cp_collapse":
-                    desc_txt = (
-                        "In progress: bring pleated ridges together as shown, "
-                        "then press flat into the packet."
-                    )
-                else:
-                    desc_txt = "In progress: guide creases together as shown, then flatten cleanly."
+                title_line = f"Step {st.step_index}b: {kind_tag} — START PINCH"
+                desc_txt = "1/2: Lift red mountain ridges and dip blue valleys into this open 3D shape."
+            elif card_kind == "collapse_late":
+                diag = render_3d_step_diagram(
+                    unfolded_clean,
+                    design,
+                    g_states[s_idx],
+                    g_states[s_idx + 1],
+                    st,
+                    diag_px,
+                    badge_col,
+                    badge_tint,
+                    opts=opts,
+                    progress=0.78,
+                    in_progress=True,
+                    push_arrows_grid=None,
+                    badge_label="IN PROGRESS • 2/2",
+                    crease_style="in_progress_late",
+                )
+                title_line = f"Step {st.step_index}c: {kind_tag} — CLOSE FLAT"
+                desc_txt = _collapse_close_flat_caption(g_states[s_idx + 1], design)
             else:
                 if opts.show_3d_diagrams and should_render_3d(st) and (s_idx + 1 < len(g_states)):
                     diag = render_3d_step_diagram(
@@ -1828,7 +2491,7 @@ def render_solution_image(
                         flip_back=False,
                         states_by_step=g_states,
                         collapse_diagram=is_collapse_2d,
-                        push_arrows_grid=_get_push_arrows(s_idx) if is_collapse_2d else None,
+                        landmarks_grid=_get_landmarks(s_idx) if is_collapse_2d else None,
                     )
                 title_line = f"Step {st.step_index}: {kind_tag}"
                 desc_txt = st.description.split(": ", 1)[-1]

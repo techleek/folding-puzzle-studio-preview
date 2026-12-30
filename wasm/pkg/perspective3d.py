@@ -10757,6 +10757,8 @@ def render_3d_step_diagram(
     progress: Optional[float] = None,
     in_progress: bool = False,
     push_arrows_grid: Optional[Sequence[Tuple[Vec2, Vec2]]] = None,
+    badge_label: Optional[str] = None,
+    crease_style: str = "normal",
 ) -> Image.Image:
     """Render a crisp 3D perspective illustration of a complex folding step."""
     # Slight internal supersampling for crisp edges & text
@@ -11002,8 +11004,18 @@ def render_3d_step_diagram(
         "squash",
         "swivel",
     )
-    crease_lw = max(1, int(round(lw * 0.55))) if in_progress else lw
-    crease_alpha = 185 if in_progress else 240
+    if crease_style == "in_progress_late":
+        crease_lw = max(1, int(round(lw * 0.38)))
+        crease_alpha = 95
+    elif crease_style == "in_progress_early":
+        crease_lw = max(1, int(round(lw * 0.55)))
+        crease_alpha = 175
+    elif in_progress:
+        crease_lw = max(1, int(round(lw * 0.55)))
+        crease_alpha = 185
+    else:
+        crease_lw = lw
+        crease_alpha = 240
     for p0_3d, p1_3d, pol in scene.creases_3d:
         q0 = cam.project(p0_3d)[:2]
         q1 = cam.project(p1_3d)[:2]
@@ -11012,12 +11024,13 @@ def render_3d_step_diagram(
         ) if is_mv_colored else (*step_rgb, crease_alpha)
         _draw_3d_dashed_line(odraw, q0, q1, seg_col, crease_lw, valley=(pol == "V"))
 
-    # 6. Overlay 3D curved motion/tuck arrow (when not already occluded under lifted flap) + upward LIFT arrow
-    if scene.motion_arc_3d and not tuck_under_lifted:
+    # 6. Overlay 3D curved motion/tuck arrow (suppressed on late closing panels so layers remain unobstructed)
+    suppress_arrows = crease_style == "in_progress_late"
+    if (not suppress_arrows) and scene.motion_arc_3d and not tuck_under_lifted:
         arc_2d = [cam.project(p)[:2] for p in scene.motion_arc_3d]
         aw = max(3, lw + 1)
         _draw_curved_3d_arrow(odraw, arc_2d, (*step_rgb, 250), aw)
-    elif in_progress and push_arrows_grid:
+    elif (not suppress_arrows) and in_progress and push_arrows_grid:
         from .renderer import _draw_hollow_push_arrow
 
         max_scene_z = max((v[2] for tri in scene.tris for v in tri.verts_3d), default=0.35)
@@ -11044,7 +11057,7 @@ def render_3d_step_diagram(
             q1 = cam.project((x1_a, y1_a, z_arr))[:2]
             _draw_hollow_push_arrow(odraw, q0, q1, max(2, lw))
 
-    if scene.lift_arrow_3d:
+    if (not suppress_arrows) and scene.lift_arrow_3d:
         la0 = cam.project(scene.lift_arrow_3d[0])[:2]
         la1 = cam.project(scene.lift_arrow_3d[1])[:2]
         mid = (0.5 * (la0[0] + la1[0]), 0.5 * (la0[1] + la1[1]))
@@ -11052,7 +11065,10 @@ def render_3d_step_diagram(
 
     # 7. Crisp "3D VIEW" / "IN PROGRESS" corner pill badge + frame border
     badge_font = _load_font(max(10, render_px // 30), bold=True)
-    if in_progress:
+    if badge_label:
+        badge_txt = f"{badge_label} • BACK" if scene.folds_under else badge_label
+        badge_bg = (3, 105, 161, 215) if in_progress else (15, 23, 42, 205)
+    elif in_progress:
         badge_txt = "IN PROGRESS • BACK" if scene.folds_under else "IN PROGRESS"
         badge_bg = (3, 105, 161, 215)
     else:
