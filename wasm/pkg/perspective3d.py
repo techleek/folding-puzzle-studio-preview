@@ -8480,6 +8480,16 @@ def build_step_3d_scene(
         and (not step.valley)
         and step.fold_type != "inside_reverse"
     )
+    if not folds_under and step.fold_type in ("cp_collapse", "miter_squash") and moving_set:
+        stat_ids = [t for t in range(len(post_state)) if t not in moving_set]
+        if stat_ids:
+            z_counts: Dict[int, int] = defaultdict(int)
+            for t in stat_ids:
+                z_counts[post_state[t].z] += 1
+            z_anchor = min(z_counts.keys(), key=lambda z_val: (-z_counts[z_val], z_val))
+            below_cnt = sum(1 for t in moving_set if post_state[t].z < z_anchor)
+            if below_cnt * 10 >= len(moving_set) * 7:
+                folds_under = True
     # A mountain fold swings the flap BEHIND the sheet, i.e. below the tabletop, which cannot be
     # drawn from above. Show every hinged mountain fold from the active underside instead (paper
     # turned over left-to-right): there it swings up toward the camera, and for weaves & pocket

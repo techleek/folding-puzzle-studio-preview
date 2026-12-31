@@ -1657,16 +1657,16 @@ def _render_state_diagram(
                 if lms:
                     lm_layer = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
                     lmdraw = ImageDraw.Draw(lm_layer)
-                    for lbl, (sx_g, sy_g), (ex_g, ey_g) in lms:
-                        _draw_collapse_landmark(
-                            lmdraw,
-                            lbl,
-                            (sx_g * cell_s_vis, sy_g * cell_s_vis),
-                            (ex_g * cell_s_vis, ey_g * cell_s_vis),
-                            canvas_w,
-                            canvas_h,
-                            max(2, lw),
-                        )
+                    _draw_collapse_landmarks(
+                        lmdraw,
+                        [
+                            (lbl, (sx_g * cell_s_vis, sy_g * cell_s_vis), (ex_g * cell_s_vis, ey_g * cell_s_vis))
+                            for lbl, (sx_g, sy_g), (ex_g, ey_g) in lms
+                        ],
+                        canvas_w,
+                        canvas_h,
+                        max(2, lw),
+                    )
                     composed = Image.alpha_composite(composed, lm_layer)
                     cdraw = ImageDraw.Draw(composed)
                 elif push_arrows_grid:
@@ -2049,6 +2049,140 @@ def _draw_collapse_landmark(
     sb = draw.textbbox((0, 0), label, font=font_s)
     sw, sh = sb[2] - sb[0], sb[3] - sb[1]
     draw.text((sx - sw / 2.0 - sb[0], sy - sh / 2.0 - sb[1]), label, fill=(255, 255, 255, 252), font=font_s)
+
+
+def _draw_collapse_landmarks(
+    draw: ImageDraw.ImageDraw,
+    landmarks_px: Sequence[Tuple[str, Tuple[float, float], Tuple[float, float]]],
+    canvas_w: int,
+    canvas_h: int,
+    width: int,
+) -> None:
+    """Draw Yoshizawa-Randlett landmark pairs, merging colliding landing targets into combined pills (e.g. `B'/C'`)."""
+    if not landmarks_px:
+        return
+    span = float(min(canvas_w, canvas_h))
+    rad = max(9.5, min(16.0, span * 0.037))
+    pad = rad + 4.0
+    ink = (15, 23, 42, 245)
+    halo = (255, 255, 255, 235)
+    merge_dist = max(12.0, rad * 1.45)
+
+    font_s = _load_font(max(9, int(round(rad * 1.18))), bold=True)
+    font_t = _load_font(max(8, int(round(rad * 1.05))), bold=True)
+    font_t_multi = _load_font(max(8, int(round(rad * 0.94))), bold=True)
+
+    # Group landmarks whose landing points collide so a shared target draws one clean pill
+    groups: List[Tuple[float, float, List[Tuple[str, float, float]]]] = []
+    for label, start_px, end_px in landmarks_px:
+        sx = min(max(start_px[0], pad), canvas_w - pad)
+        sy = min(max(start_px[1], pad), canvas_h - pad)
+        ex = min(max(end_px[0], pad), canvas_w - pad)
+        ey = min(max(end_px[1], pad), canvas_h - pad)
+        placed = False
+        for gx, gy, items in groups:
+            if math.hypot(ex - gx, ey - gy) < merge_dist:
+                items.append((label, sx, sy))
+                placed = True
+                break
+        if not placed:
+            groups.append((ex, ey, [(label, sx, sy)]))
+
+    # Compute clamped target badge centers and radii for each group
+    resolved_groups: List[Tuple[float, float, float, float, str, List[Tuple[str, float, float]]]] = []
+    for ex, ey, items in groups:
+        if len(items) == 1:
+            t_lbl = f"{items[0][0]}'"
+            rx, ry = rad, rad
+        else:
+            t_lbl = "/".join(f"{it[0]}'" for it in items)
+            tb = draw.textbbox((0, 0), t_lbl, font=font_t_multi)
+            tw = float(tb[2] - tb[0])
+            rx = max(rad, tw * 0.5 + 6.0)
+            ry = max(8.5, rad - 0.5)
+        cx_t = min(max(ex, rx + 4.0), canvas_w - rx - 4.0)
+        cy_t = min(max(ey, ry + 4.0), canvas_h - ry - 4.0)
+        resolved_groups.append((cx_t, cy_t, rx, ry, t_lbl, items))
+
+    # 1. Draw all curved trajectory arcs first
+    for ex, ey, rx, ry, _t_lbl, items in resolved_groups:
+        stop_r = max(rx, ry) * 1.08
+        for _label, sx, sy in items:
+            dx, dy = ex - sx, ey - sy
+            dist = math.hypot(dx, dy)
+            if dist <= rad + stop_r + 4.0:
+                continue
+            ux, uy = dx / dist, dy / dist
+            px, py = -uy, ux
+            mx, my = 0.5 * (sx + ex), 0.5 * (sy + ey)
+            cx_c, cy_c = canvas_w * 0.5, canvas_h * 0.5
+            if (mx - cx_c) * px + (my - cy_c) * py < 0.0:
+                px, py = -px, -py
+            bow = min(dist * 0.16, span * 0.065)
+            ctrl_x = min(max(mx + px * bow, pad), canvas_w - pad)
+            ctrl_y = min(max(my + py * bow, pad), canvas_h - pad)
+
+            n_seg = 24
+            curve_pts: List[Tuple[float, float]] = []
+            for i in range(n_seg + 1):
+                t = i / float(n_seg)
+                omt = 1.0 - t
+                qx = omt * omt * sx + 2.0 * omt * t * ctrl_x + t * t * ex
+                qy = omt * omt * sy + 2.0 * omt * t * ctrl_y + t * t * ey
+                curve_pts.append((qx, qy))
+
+            trimmed = [
+                pt for pt in curve_pts
+                if math.hypot(pt[0] - sx, pt[1] - sy) >= rad * 0.95
+                and ((pt[0] - ex) / max(rx + 2.0, 1.0)) ** 2 + ((pt[1] - ey) / max(ry + 2.0, 1.0)) ** 2 >= 1.15
+            ]
+            if len(trimmed) >= 2:
+                arc_w = max(2, int(round(width * 0.85)))
+                draw.line(trimmed, fill=halo, width=arc_w + 3, joint="curve")
+                draw.line(trimmed, fill=ink, width=arc_w, joint="curve")
+                tip = trimmed[-1]
+                prev = trimmed[-2]
+                ang = math.atan2(tip[1] - prev[1], tip[0] - prev[0])
+                head_len = max(7.5, arc_w * 3.4)
+                tip_ext = (tip[0] + 2.0 * math.cos(ang), tip[1] + 2.0 * math.sin(ang))
+                h_l = (tip_ext[0] - head_len * math.cos(ang - 0.52), tip_ext[1] - head_len * math.sin(ang - 0.52))
+                h_r = (tip_ext[0] - head_len * math.cos(ang + 0.52), tip_ext[1] - head_len * math.sin(ang + 0.52))
+                draw.polygon([tip_ext, h_l, h_r], fill=ink)
+
+    # 2. Target hollow ring (`A'`) or combined pill (`B'/C'`)
+    r_out = rad + 2.0
+    for ex, ey, rx, ry, t_lbl, items in resolved_groups:
+        if len(items) == 1:
+            draw.ellipse([(ex - r_out, ey - r_out), (ex + r_out, ey + r_out)], fill=halo)
+            draw.ellipse([(ex - rad, ey - rad), (ex + rad, ey + rad)], fill=(255, 255, 255, 252), outline=ink, width=max(2, width))
+            tb = draw.textbbox((0, 0), t_lbl, font=font_t)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            draw.text((ex - tw / 2.0 - tb[0], ey - th / 2.0 - tb[1]), t_lbl, fill=ink, font=font_t)
+        else:
+            draw.rounded_rectangle(
+                [(ex - rx - 2.0, ey - ry - 2.0), (ex + rx + 2.0, ey + ry + 2.0)],
+                radius=ry + 2.0,
+                fill=halo,
+            )
+            draw.rounded_rectangle(
+                [(ex - rx, ey - ry), (ex + rx, ey + ry)],
+                radius=ry,
+                fill=(255, 255, 255, 252),
+                outline=ink,
+                width=max(2, width),
+            )
+            tb = draw.textbbox((0, 0), t_lbl, font=font_t_multi)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            draw.text((ex - tw / 2.0 - tb[0], ey - th / 2.0 - tb[1]), t_lbl, fill=ink, font=font_t_multi)
+
+    # 3. Start solid filled badges (`A`, `B`, `C`) on top
+    for _ex, _ey, _rx, _ry, _t_lbl, items in resolved_groups:
+        for label, sx, sy in items:
+            draw.ellipse([(sx - r_out, sy - r_out), (sx + r_out, sy + r_out)], fill=halo)
+            draw.ellipse([(sx - rad, sy - rad), (sx + rad, sy + rad)], fill=ink)
+            sb = draw.textbbox((0, 0), label, font=font_s)
+            sw, sh = sb[2] - sb[0], sb[3] - sb[1]
+            draw.text((sx - sw / 2.0 - sb[0], sy - sh / 2.0 - sb[1]), label, fill=(255, 255, 255, 252), font=font_s)
 
 
 
